@@ -1,3 +1,10 @@
+# [1.39.0](https://github.com/theBenForce/shelfd/compare/v1.38.0...v1.39.0) (2026-11-28)
+
+
+### Features
+
+* **plugin-auth:** verify library credentials before saving plugin config ([aaa4672](https://github.com/theBenForce/shelfd/commit/aaa4672a1b91d0ea53824e3f1039692228a25b33))
+
 # [1.38.0](https://github.com/theBenForce/shelfd/compare/v1.37.2...v1.38.0) (2026-11-28)
 
 
