@@ -464,6 +464,44 @@ func (h *PluginHandler) DisconnectAuth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+type testAuthBody struct {
+	Config map[string]any `json:"config"`
+	Index  *int           `json:"index"`
+}
+
+// TestAuth verifies a draft credentials form against the plugin without saving it.
+func (h *PluginHandler) TestAuth(w http.ResponseWriter, r *http.Request) {
+	if h.host == nil {
+		writeJSONError(w, http.StatusNotFound, "Plugin not found")
+		return
+	}
+	user := CurrentUser(r.Context())
+	if user == nil {
+		writeJSONError(w, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+	name := strings.TrimSpace(r.PathValue("name"))
+
+	var body testAuthBody
+	if r.ContentLength != 0 {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Invalid JSON request: %v", err))
+			return
+		}
+	}
+	if body.Config == nil {
+		writeJSONError(w, http.StatusBadRequest, "config is required")
+		return
+	}
+
+	res, err := h.host.TestAuth(r.Context(), name, user.ID, user.Username, body.Config, body.Index)
+	if err != nil {
+		h.writePluginError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (h *PluginHandler) PrepareAction(w http.ResponseWriter, r *http.Request) {
 	if h.host == nil {
 		writeJSONError(w, http.StatusNotFound, "Plugin not found")

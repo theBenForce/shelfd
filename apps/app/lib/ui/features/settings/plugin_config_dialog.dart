@@ -41,6 +41,18 @@ class _PluginConfigDialogState extends ConsumerState<PluginConfigDialog>
   final Map<String, TextEditingController> _itemControllers = {};
   final Set<String> _setItemSecretsLoaded = {};
 
+  // Per-item connection testing (auth/test with an index). Keys are "$key.$idx".
+  final Set<String> _testingItems = {};
+  final Map<String, String> _itemTestResults = {};
+  String? _payloadProblem;
+
+  bool get _isBusy =>
+      _isLoading ||
+      _isSaving ||
+      _isAuthBusy ||
+      _runningCommand != null ||
+      _testingItems.isNotEmpty;
+
   PluginAuthStatus? _authStatus;
   bool _isAuthBusy = false;
   bool _showTokenAuthFields = false;
@@ -569,13 +581,13 @@ class _PluginConfigDialogState extends ConsumerState<PluginConfigDialog>
     });
   }
 
-  Future<void> _handleSave() async {
-    setState(() {
-      _isSaving = true;
-      _errorMessage = null;
-      _commandResultMessage = null;
-    });
-
+  /// Builds the full config payload from field state, mirroring what save
+  /// would submit: form values, redacted-sentinel secrets left untouched,
+  /// cleared secrets as '', and serialized object arrays. Returns null when a
+  /// required field or numeric validation fails; the problem is stored in
+  /// [_payloadProblem].
+  Map<String, dynamic>? _buildConfigPayload() {
+    _payloadProblem = null;
     final payload = <String, dynamic>{};
     for (final entry in _visibleProperties.entries) {
       final key = entry.key;
@@ -602,11 +614,8 @@ class _PluginConfigDialogState extends ConsumerState<PluginConfigDialog>
         if (rawText.isNotEmpty) {
           final parsed = int.tryParse(rawText);
           if (parsed == null) {
-            setState(() {
-              _isSaving = false;
-              _errorMessage = 'Field "$key" must be a whole number.';
-            });
-            return;
+            _payloadProblem = 'Field "$key" must be a whole number.';
+            return null;
           }
           payload[key] = parsed;
         }
@@ -615,11 +624,8 @@ class _PluginConfigDialogState extends ConsumerState<PluginConfigDialog>
         if (rawText.isNotEmpty) {
           final parsed = double.tryParse(rawText);
           if (parsed == null) {
-            setState(() {
-              _isSaving = false;
-              _errorMessage = 'Field "$key" must be a valid number.';
-            });
-            return;
+            _payloadProblem = 'Field "$key" must be a valid number.';
+            return null;
           }
           payload[key] = parsed;
         }
@@ -635,13 +641,64 @@ class _PluginConfigDialogState extends ConsumerState<PluginConfigDialog>
             (v is String && v.isEmpty && !_secretFieldsSet.contains(key));
         if (isMissing) {
           final label = prop['title']?.toString() ?? key;
-          setState(() {
-            _isSaving = false;
-            _errorMessage = '$label is required.';
-          });
-          return;
+          _payloadProblem = '$label is required.';
+          return null;
         }
       }
+    }
+    return payload;
+  }
+
+  /// Runs auth/test against the draft form state for one array item. The host
+  /// materializes the candidate config (saved secrets merged with form state)
+  /// and the plugin verifies it without persisting anything.
+  Future<void> _handleTestArrayItem(String key, int index) async {
+    final itemKey = '$key.$index';
+    final payload = _buildConfigPayload();
+    if (payload == null) {
+      setState(() => _errorMessage = _payloadProblem);
+      return;
+    }
+    setState(() {
+      _testingItems.add(itemKey);
+      _itemTestResults.remove(itemKey);
+    });
+    try {
+      final result = await ref.read(apiServiceProvider).testPluginAuth(
+            widget.plugin.name,
+            config: payload,
+            index: index,
+          );
+      if (!mounted) return;
+      final message = result.message.trim();
+      final text = message.isEmpty
+          ? (result.ok ? 'Connection OK' : 'Test failed')
+          : '${result.ok ? '' : 'Failed: '}$message';
+      setState(() => _itemTestResults[itemKey] = text);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _itemTestResults[itemKey] = 'Failed: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _testingItems.remove(itemKey));
+      }
+    }
+  }
+
+  Future<void> _handleSave() async {
+    setState(() {
+      _isSaving = true;
+      _errorMessage = null;
+      _commandResultMessage = null;
+    });
+
+    final payload = _buildConfigPayload();
+    if (payload == null) {
+      setState(() {
+        _isSaving = false;
+        _errorMessage = _payloadProblem;
+      });
+      return;
     }
 
     try {
@@ -1325,7 +1382,9 @@ class _PluginConfigDialogState extends ConsumerState<PluginConfigDialog>
     );
   }
 
-  /// Renders a single array-item card with nested field widgets and a remove button.
+  /// Renders a single array-item card with nested field widgets, a per-item
+  /// connection Test button (auth/test with this item's index), and a remove
+  /// button.
   Widget _buildArrayItemCard(
     BuildContext context,
     ShelfdColors colors,
@@ -1333,6 +1392,9 @@ class _PluginConfigDialogState extends ConsumerState<PluginConfigDialog>
     Map<String, dynamic> itemProps,
     int idx,
   ) {
+    final itemKey = '$key.$idx';
+    final testResult = _itemTestResults[itemKey];
+    final isTesting = _testingItems.contains(itemKey);
     return Padding(
       padding: const EdgeInsets.only(top: AppTokens.space8),
       child: Container(
@@ -1357,10 +1419,17 @@ class _PluginConfigDialogState extends ConsumerState<PluginConfigDialog>
                   ),
                 ),
                 const Spacer(),
+                TextButton.icon(
+                  key: Key('array_test_$itemKey'),
+                  onPressed:
+                      _isBusy ? null : () => _handleTestArrayItem(key, idx),
+                  icon: const Icon(Icons.network_check_rounded, size: 16),
+                  label: Text(isTesting ? 'Testing…' : 'Test'),
+                ),
                 IconButton(
                   key: Key('array_remove_$key.$idx'),
                   icon: Icon(Icons.delete_outline, size: 20, color: colors.errorText),
-                  onPressed: () => _removeArrayItem(key, idx),
+                  onPressed: _isBusy ? null : () => _removeArrayItem(key, idx),
                   tooltip: 'Remove item',
                 ),
               ],
@@ -1380,6 +1449,39 @@ class _PluginConfigDialogState extends ConsumerState<PluginConfigDialog>
                 fieldProp,
               );
             }),
+            // Connection-test result for this item.
+            if (isTesting || testResult != null)
+              Padding(
+                padding: const EdgeInsets.only(top: AppTokens.space4),
+                child: Row(
+                  children: [
+                    if (isTesting)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: SizedBox(
+                          width: 12,
+                          height: 12,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: colors.mutedInk,
+                          ),
+                        ),
+                      ),
+                    Expanded(
+                      child: Text(
+                        isTesting ? 'Testing connection…' : (testResult ?? ''),
+                        style: AppTypography.captionSans(
+                          color: isTesting
+                              ? colors.mutedInk
+                              : (testResult?.startsWith('Failed') ?? false)
+                                  ? colors.errorText
+                                  : colors.accentSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
           ],
         ),
       ),

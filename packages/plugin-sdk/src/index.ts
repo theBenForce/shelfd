@@ -12,6 +12,7 @@ import type {
   AssetUploadRequest,
   AuthBeginRequest,
   AuthCompleteRequest,
+  AuthTestRequest,
   CatalogBrowseRequest,
   CatalogDescriptor,
   CatalogSearchRequest,
@@ -871,6 +872,15 @@ export function definePlugin<TConfig extends Record<string, unknown> = Record<st
         }
         const ctx = buildContext(params.auth as InvocationAuthWire | undefined);
         return await definition.auth.status(ctx);
+      }
+
+      case "auth/test": {
+        if (!definition.auth?.test) {
+          throw new PluginRPCError(-32601, `Plugin ${definition.name} does not implement auth/test`);
+        }
+        const ctx = buildContext(params.auth as InvocationAuthWire | undefined);
+        const req: AuthTestRequest = { index: typeof params.index === "number" ? params.index : undefined };
+        return await definition.auth.test(req, ctx);
       }
 
       case "auth/begin": {

@@ -1219,4 +1219,81 @@ void main() {
     expect(items.first['subdomain'], 'jocolibrary');
     expect(items.first['username'], '025746613');
   });
+
+  testWidgets('Per-item Test button posts auth/test with materialized draft and shows result', (tester) async {
+    setDesktopViewport(tester);
+    Map<String, dynamic>? testRequestBody;
+    final mockClient = MockClient((request) async {
+      if (request.url.path == '/api/v1/plugins/test-overdrive/config' && request.method == 'GET') {
+        return http.Response(jsonEncode({
+          'config': {'libraries': [{'subdomain': 'jocolibrary', 'username': '025746613', 'password': kPluginSecretRedactedSentinel}]},
+          'secret_fields_set': ['libraries[*].password'],
+        }), 200);
+      }
+      if (request.url.path == '/api/v1/plugins/test-overdrive/auth/test') {
+        testRequestBody = jsonDecode(request.body) as Map<String, dynamic>;
+        return http.Response(
+            jsonEncode({'ok': true, 'message': 'Connected to joco (3 loans)'}), 200);
+      }
+      if (request.url.path == '/api/v1/plugins') {
+        return http.Response(jsonEncode({'plugins': []}), 200);
+      }
+      return http.Response('Not Found', 404);
+    });
+    final api = ApiService(baseUrl: 'http://localhost:8080', token: 'test-token-123', client: mockClient);
+    const summary = PluginSummary(
+      name: 'test-overdrive',
+      displayName: 'Test OverDrive',
+      version: '1.0.0',
+      enabled: true,
+      status: 'idle',
+      capabilities: ['catalog'],
+      configSchema: {
+        'type': 'object',
+        'required': ['libraries'],
+        'properties': {
+          'libraries': {
+            'type': 'array',
+            'items': {
+              'type': 'object',
+              'properties': {
+                'subdomain': {'type': 'string', 'title': 'Library subdomain'},
+                'username': {'type': 'string', 'title': 'Card number'},
+                'password': {'type': 'string', 'title': 'Password', 'x-shelfd-secret': true, 'format': 'password'},
+              },
+              'required': ['subdomain', 'username', 'password'],
+            },
+          },
+        },
+      },
+    );
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        sharedPreferencesProvider.overrideWithValue(prefs),
+        apiServiceProvider.overrideWithValue(api),
+        queueProvider.overrideWith(_FakeQueueNotifier.new),
+      ],
+      child: MaterialApp(
+        theme: AppTheme.buildTheme(ReadingThemeMode.bone),
+        home: const Scaffold(body: PluginConfigDialog(plugin: summary)),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('array_test_libraries.0')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('array_test_libraries.0')));
+    await tester.pumpAndSettle();
+
+    expect(testRequestBody, isNotNull);
+    expect(testRequestBody!['index'], 0);
+    final config = testRequestBody!['config'] as Map<String, dynamic>;
+    final items = config['libraries'] as List;
+    expect(items.length, 1);
+    expect(items.first['subdomain'], 'jocolibrary');
+    expect(items.first['username'], '025746613');
+    // The untouched stored secret travels as the redaction sentinel so the
+    // host resolves it against the stored value; this client never sees it.
+    expect(items.first['password'], kPluginSecretRedactedSentinel);
+    expect(find.text('Connected to joco (3 loans)'), findsOneWidget);
+  });
 }

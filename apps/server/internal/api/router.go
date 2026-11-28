@@ -99,6 +99,7 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	mux.Handle("GET /api/v1/plugins/{name}/config", auth(http.HandlerFunc(pluginHandler.GetConfig)))
 	mux.Handle("PUT /api/v1/plugins/{name}/config", auth(http.HandlerFunc(pluginHandler.UpdateConfig)))
 	mux.Handle("GET /api/v1/plugins/{name}/auth/status", auth(http.HandlerFunc(pluginHandler.GetAuthStatus)))
+	mux.Handle("POST /api/v1/plugins/{name}/auth/test", auth(http.HandlerFunc(pluginHandler.TestAuth)))
 	mux.Handle("POST /api/v1/plugins/{name}/auth/begin", auth(http.HandlerFunc(pluginHandler.BeginAuth)))
 	mux.Handle("POST /api/v1/plugins/{name}/auth/complete", auth(http.HandlerFunc(pluginHandler.CompleteAuth)))
 	mux.Handle("POST /api/v1/plugins/{name}/auth/disconnect", auth(http.HandlerFunc(pluginHandler.DisconnectAuth)))

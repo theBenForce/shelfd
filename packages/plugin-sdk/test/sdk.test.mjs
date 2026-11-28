@@ -304,6 +304,10 @@ definePlugin<ActionConfig>({
       await ctx.patchConfig({ access_token: "" });
       return { connected: false, configured: false };
     },
+    async test(req, ctx) {
+      const cfg = ctx.config ?? {};
+      return { ok: true, message: \`test:\${req.index ?? -1}:\${String(cfg.library_name ?? "-")}\` };
+    },
   },
   actions: {
     demo_form: {
@@ -511,6 +515,18 @@ definePlugin<ActionConfig>({
 
     const disconnectRes = await callRpc("auth/disconnect", { auth: authEnv });
     assert.equal(disconnectRes.result.connected, false);
+
+    const testRes = await callRpc("auth/test", {
+      index: 1,
+      auth: { user_id: "u-1", invocation_token: "expired-token", api_base: apiBase, config: { library_name: "joco" } },
+    });
+    assert.equal(testRes.result.ok, true);
+    assert.equal(testRes.result.message, "test:1:joco");
+
+    const testNoIndexRes = await callRpc("auth/test", {
+      auth: { user_id: "u-1", invocation_token: "expired-token", api_base: apiBase, config: {} },
+    });
+    assert.equal(testNoIndexRes.result.message, "test:-1:-");
 
     const optRes = await callRpc("actions/options", {
       action: "demo_form",

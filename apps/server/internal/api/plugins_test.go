@@ -696,6 +696,13 @@ rl.on('line', async (line) => {
     process.exit(0);
   } else if (msg.method === 'auth/status') {
     send({ jsonrpc: '2.0', id: msg.id, result: { linked: true, account_label: 'demo-user' } });
+  } else if (msg.method === 'auth/test') {
+    const cfg = msg.params?.auth?.config || {};
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { ok: true, message: 'idx=' + (msg.params?.index ?? -1) + '|library_name=' + (cfg.library_name ?? '-') + '|api_key=' + (cfg.api_key ?? '-') }
+    });
   } else if (msg.method === 'auth/begin') {
     send({ jsonrpc: '2.0', id: msg.id, result: { authorize_url: 'https://example.com/auth?state=' + (msg.params?.state || '') } });
   } else if (msg.method === 'auth/complete') {
@@ -760,7 +767,14 @@ rl.on('line', async (line) => {
   "display_name": "Demo Actions",
   "entrypoint": { "command": "node", "args": ["index.mjs"] },
   "capabilities": ["actions", "events"],
-  "api_scopes": ["books:read"]
+  "api_scopes": ["books:read"],
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "library_name": { "type": "string" },
+      "api_key": { "type": "string", "x-shelfd-secret": true }
+    }
+  }
 }`
 	_ = os.WriteFile(filepath.Join(pDir, "plugin.json"), []byte(manifestJSON), 0644)
 	_ = os.WriteFile(filepath.Join(pDir, "index.mjs"), []byte(pluginScript), 0644)
@@ -816,6 +830,62 @@ rl.on('line', async (line) => {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200 OK on %s %s, got %d: %s", step.method, step.path, rec.Code, rec.Body.String())
 		}
+	}
+
+	// auth/test: draft materialization against stored config, without persisting.
+	putCfg := httptest.NewRequest(http.MethodPut, "/api/v1/plugins/demo-actions/config", strings.NewReader(`{"library_name":"joco","api_key":"stored-secret-abc"}`))
+	putCfg.Header.Set("Authorization", "Bearer "+userToken)
+	cfgRec := httptest.NewRecorder()
+	router.ServeHTTP(cfgRec, putCfg)
+	if cfgRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK saving demo-actions config, got %d: %s", cfgRec.Code, cfgRec.Body.String())
+	}
+
+	testAuthCases := []struct {
+		body       string
+		wantStatus int
+		wantFragments []string
+	}{
+		{
+			// Draft overrides win; index passes through.
+			`{"config":{"library_name":"lawrencepl","api_key":"NEW-password-xyz"},"index":0}`,
+			http.StatusOK,
+			[]string{`"ok":true`, "idx=0", "library_name=lawrencepl", "api_key=NEW-password-xyz"},
+		},
+		{
+			// Sentinel on the secret preserves the stored value; omitted non-secret falls back to stored.
+			`{"config":{"api_key":"__SHELFD_REDACTED__"}}`,
+			http.StatusOK,
+			[]string{`"ok":true`, "idx=-1", "library_name=joco", "api_key=stored-secret-abc"},
+		},
+		{
+			// Missing config is a client error.
+			`{"index":3}`,
+			http.StatusBadRequest,
+			nil,
+		},
+	}
+	for i, tc := range testAuthCases {
+		reqT := httptest.NewRequest(http.MethodPost, "/api/v1/plugins/demo-actions/auth/test", strings.NewReader(tc.body))
+		reqT.Header.Set("Authorization", "Bearer "+userToken)
+		recT := httptest.NewRecorder()
+		router.ServeHTTP(recT, reqT)
+		if recT.Code != tc.wantStatus {
+			t.Fatalf("auth/test case %d: expected status %d, got %d: %s", i, tc.wantStatus, recT.Code, recT.Body.String())
+		}
+		for _, frag := range tc.wantFragments {
+			if !strings.Contains(recT.Body.String(), frag) {
+				t.Fatalf("auth/test case %d: body missing %q in %s", i, frag, recT.Body.String())
+			}
+		}
+	}
+
+	ghostTest := httptest.NewRequest(http.MethodPost, "/api/v1/plugins/ghost-plugin/auth/test", strings.NewReader(`{"config":{"a":"b"}}`))
+	ghostTest.Header.Set("Authorization", "Bearer "+userToken)
+	ghostRec := httptest.NewRecorder()
+	router.ServeHTTP(ghostRec, ghostTest)
+	if ghostRec.Code != http.StatusNotFound {
+		t.Fatalf("auth/test on unknown plugin: expected 404, got %d: %s", ghostRec.Code, ghostRec.Body.String())
 	}
 
 	prepReq := httptest.NewRequest(http.MethodPost, "/api/v1/plugins/demo-actions/actions/send_card/prepare", strings.NewReader(`{"target":{"type":"book","id":"`+book.ID+`","title":"Solaris"}}`))

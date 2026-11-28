@@ -215,6 +215,20 @@ class PluginAuthStatus {
   }
 }
 
+class PluginAuthTestResult {
+  final bool ok;
+  final String message;
+
+  const PluginAuthTestResult({required this.ok, required this.message});
+
+  factory PluginAuthTestResult.fromJson(Map<String, dynamic> json) {
+    return PluginAuthTestResult(
+      ok: (json['ok'] as bool?) ?? false,
+      message: (json['message'] as String?) ?? '',
+    );
+  }
+}
+
 class PluginAuthBeginResult {
   final String authorizeUrl;
   final String? clientId;

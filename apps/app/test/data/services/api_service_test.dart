@@ -722,6 +722,7 @@ void main() {
     });
 
     test('plugin auth and jobs endpoints parse status, begin result, and jobs list', () async {
+      Map<String, dynamic>? testRequestBody;
       final mockClient = MockClient((request) async {
         if (request.url.path == '/api/v1/plugins/shelfd.yoto/auth/status') {
           return http.Response(
@@ -762,6 +763,18 @@ void main() {
             headers: {'content-type': 'application/json'},
           );
         }
+        if (request.url.path == '/api/v1/plugins/shelfd.yoto/auth/test') {
+          testRequestBody =
+              jsonDecode(request.body) as Map<String, dynamic>;
+          return http.Response(
+            jsonEncode({
+              'ok': true,
+              'message': 'Connected to Joco (3 loans)',
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
         return http.Response('{}', 200);
       });
 
@@ -785,6 +798,24 @@ void main() {
       expect(jobs.single.id, 'job-1');
       expect(jobs.single.current, 1);
       expect(jobs.single.total, 3);
+
+      final tested = await apiService.testPluginAuth(
+        'shelfd.yoto',
+        config: {
+          'library_name': 'joco',
+          'password': '__SHELFD_REDACTED__'
+        },
+        index: 2,
+      );
+      expect(tested.ok, isTrue);
+      expect(tested.message, 'Connected to Joco (3 loans)');
+      // The draft passes through untouched: sentinels stay literal for the
+      // host to resolve against stored secrets.
+      expect(testRequestBody?['config'], {
+        'library_name': 'joco',
+        'password': '__SHELFD_REDACTED__'
+      });
+      expect(testRequestBody?['index'], 2);
     });
   });
 }

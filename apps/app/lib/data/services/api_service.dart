@@ -1583,6 +1583,27 @@ class ApiService {
     return PluginAuthStatus.fromJson(data);
   }
 
+  Future<PluginAuthTestResult> testPluginAuth(
+    String pluginName, {
+    required Map<String, dynamic> config,
+    int? index,
+  }) async {
+    final encoded = Uri.encodeComponent(pluginName);
+    final response = await client.post(
+      _uri('/api/v1/plugins/$encoded/auth/test'),
+      headers: _headers(),
+      body: jsonEncode(<String, dynamic>{
+        'config': config,
+        if (index != null) 'index': index,
+      }),
+    );
+    if (response.statusCode >= 400) {
+      _throwPluginError(response);
+    }
+    final data = jsonDecode(response.body) as Map<String, dynamic>;
+    return PluginAuthTestResult.fromJson(data);
+  }
+
   Future<PluginActionFormSpec> preparePluginAction(
     String pluginName,
     String actionName, {

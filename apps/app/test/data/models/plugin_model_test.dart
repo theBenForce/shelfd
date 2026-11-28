@@ -609,4 +609,23 @@ void main() {
       ]);
     });
   });
+
+  group('PluginAuthTestResult', () {
+    test('parses ok and message fields with defaults', () {
+      final ok = PluginAuthTestResult.fromJson({
+        'ok': true,
+        'message': 'Connected to Joco (3 loans)',
+      });
+      expect(ok.ok, isTrue);
+      expect(ok.message, 'Connected to Joco (3 loans)');
+
+      final failed = PluginAuthTestResult.fromJson(const {'ok': false});
+      expect(failed.ok, isFalse);
+      expect(failed.message, isEmpty);
+
+      final empty = PluginAuthTestResult.fromJson(const {});
+      expect(empty.ok, isFalse);
+      expect(empty.message, isEmpty);
+    });
+  });
 }

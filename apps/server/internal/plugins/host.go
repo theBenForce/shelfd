@@ -31,6 +31,10 @@ const (
 	handshakeTimeout          = 30 * time.Second
 	shutdownGracePeriod       = 5 * time.Second
 	defaultCallTimeout        = 60 * time.Second
+	// auth/test performs a real sign-in against the service with the draft credentials;
+	// OverDrive's redirecting sign-in can chain ~9 hops of up to 45 s each, so this
+	// method gets a dedicated, larger budget. All other auth methods stay at defaultCallTimeout.
+	authTestTimeout           = 180 * time.Second
 	stageCallTimeout          = 5 * time.Minute
 	defaultJobWatchdogTimeout = 5 * time.Minute
 )
@@ -1235,6 +1239,49 @@ func (h *Host) GetAuthStatus(ctx context.Context, pluginName, userID, username s
 	var res AuthStatusResult
 	if err := json.Unmarshal(raw, &res); err != nil {
 		return nil, fmt.Errorf("decoding auth/status response: %w", err)
+	}
+	return &res, nil
+}
+
+// TestAuth verifies a draft configuration against the plugin without persisting it. The
+// draft is materialized with the exact same PrepareConfigForStorage pipeline UpdateUserConfig
+// uses, so the plugin sees byte-identical values to what saving would store; only the write
+// and cache invalidation are skipped.
+func (h *Host) TestAuth(ctx context.Context, pluginName, userID, username string, draft map[string]any, index *int) (*AuthTestResult, error) {
+	mp := h.getManaged(pluginName)
+	if mp == nil {
+		return nil, ErrPluginNotFound
+	}
+	mp.mu.Lock()
+	schema := mp.manifest.ConfigSchema
+	mp.mu.Unlock()
+
+	auth, err := h.buildInvocationAuth(ctx, mp, userID, username)
+	if err != nil {
+		return nil, err
+	}
+	// Re-read the raw stored row (enc:v1 blobs) for the merge; buildInvocationAuth's
+	// decrypted config cannot feed PrepareConfigForStorage. Cheap local read.
+	existing := make(map[string]any)
+	if row, err := h.repo.GetPluginUserConfig(ctx, userID, pluginName); err == nil && row != nil && row.ConfigJSON != "" {
+		_ = json.Unmarshal([]byte(row.ConfigJSON), &existing)
+	}
+	if _, decrypted, err := PrepareConfigForStorage(h.masterSecret, pluginName, schema, draft, existing); err != nil {
+		return nil, fmt.Errorf("preparing draft config: %w", err)
+	} else {
+		auth.Config = decrypted
+	}
+
+	raw, err := h.invokeRPC(ctx, mp, authTestTimeout, "auth/test", AuthTestParams{
+		Auth:  auth,
+		Index: index,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var res AuthTestResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, fmt.Errorf("decoding auth/test response: %w", err)
 	}
 	return &res, nil
 }

@@ -1,3 +1,6 @@
+// Protocol version, unchanged for additive methods: optional auth methods
+// (begin/complete/disconnect/test) may be missing from older plugins or hosts;
+// dispatch answers -32601 for a method a plugin does not implement.
 export const PROTOCOL_VERSION = "2026-11-01";
 
 export type PluginCapability = "tools" | "commands" | "events" | "catalog" | "actions";
@@ -91,6 +94,17 @@ export interface AuthCompleteRequest {
   credentials?: Record<string, string>;
   values?: Record<string, string>;
 }
+
+/** Request for `auth/test`: verifies a candidate configuration before it is saved.
+ *  The host materializes the draft form state against stored values and passes the
+ *  result through `ctx.config`; `index` optionally identifies which item of an
+ *  array-of-groups field the test button targeted. The method is optional and
+ *  additive (no protocol version bump): old hosts never send it, and a new host
+ *  calling an old plugin receives a -32601 error surfaced to the UI. */
+export interface AuthTestRequest { index?: number; }
+
+/** Result of an `auth/test` call. `ok: false` with a message is a normal result, not an RPC error. */
+export interface AuthTestResult { ok: boolean; message?: string; }
 
 export interface ActionDef {
   name: string;
@@ -441,6 +455,8 @@ export interface CatalogHandlers<TConfig extends Record<string, unknown> = Recor
 export interface PluginAuthHandlers<TConfig extends Record<string, unknown> = Record<string, unknown>> {
   spec?: AuthSpec;
   status: (ctx: PluginContext<TConfig>) => Promise<AuthStatusResult> | AuthStatusResult;
+  /** Optional pre-save credential check against a candidate configuration (see AuthTestRequest). */
+  test?: (req: AuthTestRequest, ctx: PluginContext<TConfig>) => Promise<AuthTestResult> | AuthTestResult;
   begin?: (req: AuthBeginRequest, ctx: PluginContext<TConfig>) => Promise<AuthBeginResult> | AuthBeginResult;
   complete?: (req: AuthCompleteRequest, ctx: PluginContext<TConfig>) => Promise<AuthStatusResult> | AuthStatusResult;
   disconnect?: (ctx: PluginContext<TConfig>) => Promise<AuthStatusResult> | AuthStatusResult;

@@ -82,6 +82,23 @@ type AuthStatusResult struct {
 	Extra        map[string]any `json:"extra,omitempty"`
 }
 
+// AuthTestParams is the RPC frame for auth/test. Auth.Config carries the host-materialized
+// candidate configuration (stored values merged with the unsaved form state, secrets in
+// plaintext); Index optionally identifies which item of an array-of-groups field the test
+// button targeted. The method is additive and optional: plugins without a handler answer
+// -32601, which the API layer surfaces as a 502 with the plugin's message.
+type AuthTestParams struct {
+	Auth  InvocationAuth `json:"auth"`
+	Index *int           `json:"index,omitempty"`
+}
+
+// AuthTestResult is returned by a plugin's auth/test handler. Ok=false with a Message
+// is a normal result, not an error.
+type AuthTestResult struct {
+	Ok      bool   `json:"ok"`
+	Message string `json:"message,omitempty"`
+}
+
 // AuthBeginParams initiates an OAuth 2.0 PKCE or interactive authorization flow.
 type AuthBeginParams struct {
 	Method        string         `json:"method,omitempty"` // "oauth_pkce"
