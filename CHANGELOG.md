@@ -1,3 +1,10 @@
+## [1.40.2](https://github.com/theBenForce/shelfd/compare/v1.40.1...v1.40.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **epub:** detect fixed layout via inline style blocks and ExtractPageDimensions ([ef3ea59](https://github.com/theBenForce/shelfd/commit/ef3ea596523aeb7fd9e91da51818893666331e80))
+
 ## [1.40.1](https://github.com/theBenForce/shelfd/compare/v1.40.0...v1.40.1) (2026-11-29)
 
 
