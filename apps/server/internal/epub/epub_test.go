@@ -750,6 +750,136 @@ func TestExtractChapters_EPUB3_FixedLayout_NamedChapters(t *testing.T) {
 	}
 }
 
+func TestFixedLayoutCSSOnlyDetection(t *testing.T) {
+	// EPUB with NO rendition:layout meta tag or spine properties, but CSS on body
+	// sets fixed pixel dimensions. This matches Spidey/Hoopla books.
+	containerXML := `<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`
+
+	// OPF without any rendition:layout or rendition:layout-pre-paginated markers
+	opfNoLayout := `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="BookId">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Spider-Man and The Infinity Watch</dc:title>
+  </metadata>
+  <manifest>
+    <item id="nav" href="text/nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="p01" href="text/p01.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p02" href="text/p02.xhtml" media-type="application/xhtml+xml"/>
+    <item id="style" href="css/style.css" media-type="text/css"/>
+  </manifest>
+  <spine page-progression-direction="ltr">
+    <itemref idref="p01"/>
+    <itemref idref="p02"/>
+  </spine>
+</package>`
+
+	// XHTML with linked CSS stylesheet (no inline viewport)
+	p01HTML := `<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <meta charset="utf-8"/>
+  <link href="../css/style.css" type="text/css" rel="stylesheet"/>
+</head>
+<body>
+  <div class="page">
+    <h1>Chapter One</h1>
+    <p>Spider-Man swung through the city.</p>
+  </div>
+</body>
+</html>`
+
+	p02HTML := `<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <meta charset="utf-8"/>
+  <link href="../css/style.css" type="text/css" rel="stylesheet"/>
+</head>
+<body>
+  <div class="page">
+    <p>The story continues here.</p>
+  </div>
+</body>
+</html>`
+
+	cssContent := `body {
+  width: 855px;
+  height: 1166px;
+  margin: 0;
+}
+div.page {
+  width: 855px;
+  height: 1166px;
+}`
+
+	// Minimal valid JPEG (1x1 red pixel) — enough bytes to pass as a real image
+	jpeg1x1 := []byte{
+		0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01,
+		0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x0B,
+		0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xC4, 0x00, 0x1F,
+		0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+		0x07, 0x08, 0x09, 0x0A, 0x0B, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00,
+		0x00, 0x3F, 0x00, 0xFB, 0xD9,
+	}
+
+	epubBytes := createTestEPUB(map[string][]byte{
+		"META-INF/container.xml": []byte(containerXML),
+		"OEBPS/content.opf":      []byte(opfNoLayout),
+		"OEBPS/text/nav.xhtml":   []byte(p01HTML), // minimal nav, not used by IsPrePaginated
+		"OEBPS/text/p01.xhtml":   []byte(p01HTML),
+		"OEBPS/text/p02.xhtml":   []byte(p02HTML),
+		"OEBPS/css/style.css":    []byte(cssContent),
+		"OEBPS/images/001.jpg":   jpeg1x1,
+	})
+
+	zr, err := zip.NewReader(bytes.NewReader(epubBytes), int64(len(epubBytes)))
+	if err != nil {
+		t.Fatalf("zip new reader error: %v", err)
+	}
+
+	reader, err := epub.NewReader(zr)
+	if err != nil {
+		t.Fatalf("epub new reader error: %v", err)
+	}
+
+	// 1. IsPrePaginated must return true based on CSS detection alone
+	if !reader.IsPrePaginated() {
+		t.Errorf("expected IsPrePaginated() == true (CSS-only detection)")
+	}
+
+	// 2. ParseBook().Layout should reflect pre-paginated
+	book, err := reader.ParseBook()
+	if err != nil {
+		t.Fatalf("parse book error: %v", err)
+	}
+	if book.Layout != "pre-paginated" {
+		t.Errorf("expected book.Layout == 'pre-paginated', got '%s'", book.Layout)
+	}
+
+	// 3. Extracted chapters should carry page dimensions from CSS
+	chapters, err := reader.ExtractChapters()
+	if err != nil {
+		t.Fatalf("extract chapters error: %v", err)
+	}
+
+	if len(chapters) < 2 {
+		t.Fatalf("expected at least 2 chapters, got %d", len(chapters))
+	}
+
+	// First chapter should have CSS-detected dimensions
+	if chapters[0].PageWidth == nil || *chapters[0].PageWidth != 855 {
+		t.Errorf("expected chapter 0 PageWidth == 855, got %v", chapters[0].PageWidth)
+	}
+	if chapters[0].PageHeight == nil || *chapters[0].PageHeight != 1166 {
+		t.Errorf("expected chapter 0 PageHeight == 1166, got %v", chapters[0].PageHeight)
+	}
+}
+
 func TestExtractChapters_EPUB2_NCX_TOC(t *testing.T) {
 	containerXML := `<?xml version="1.0"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">

@@ -311,6 +311,72 @@ func (r *Reader) IsPrePaginated() bool {
 		}
 	}
 
+	// 3. Fallback: detect fixed layout via CSS pixel dimensions in content documents.
+	// Some EPUBs (e.g. Hoopla/OverDrive) use hardcoded body/div dimensions but
+	// lack OPF-level rendition:layout declarations.
+	if r.zip != nil {
+		// Build manifest map keyed by item id.
+		manifestMap := make(map[string]opfItem)
+		for _, item := range r.opf.Manifest.Items {
+			manifestMap[item.ID] = item
+		}
+
+		for _, itemref := range r.opf.Spine.Itemrefs {
+			idref := itemref.IDRef
+			mi, ok := manifestMap[idref]
+			if !ok {
+				continue
+			}
+			mt := strings.ToLower(mi.MediaType)
+			if !strings.Contains(mt, "xhtml") && !strings.Contains(mt, "html") {
+				continue
+			}
+			href := mi.Href
+			zf := r.findFile(href)
+			if zf == nil && r.rootBase != "" {
+				zf = r.findFile(path.Join(r.rootBase, href))
+			}
+			if zf == nil {
+				continue
+			}
+			rawHTML, err := readZipFile(zf)
+			if err != nil {
+				continue
+			}
+			baseDir := path.Dir(href)
+			for _, lm := range linkHrefRegex.FindAllStringSubmatch(string(rawHTML), -1) {
+				if len(lm) < 3 {
+					continue
+				}
+				cssHref := strings.TrimSpace(lm[2])
+				if idx := strings.IndexByte(cssHref, '?'); idx >= 0 {
+					cssHref = cssHref[:idx]
+				}
+				if idx := strings.IndexByte(cssHref, '#'); idx >= 0 {
+					cssHref = cssHref[:idx]
+				}
+				if !strings.HasSuffix(strings.ToLower(cssHref), ".css") {
+					continue
+				}
+				cssPath := path.Clean(path.Join(baseDir, cssHref))
+				czf := r.findFile(cssPath)
+				if czf == nil && r.rootBase != "" {
+					czf = r.findFile(path.Join(r.rootBase, cssPath))
+				}
+				if czf == nil {
+					continue
+				}
+				cssBytes, err := readZipFile(czf)
+				if err != nil {
+					continue
+				}
+				if w, h := ExtractCSSPageDimensions(string(cssBytes)); w != nil && h != nil {
+					return true
+				}
+			}
+		}
+	}
+
 	return false
 }
 
