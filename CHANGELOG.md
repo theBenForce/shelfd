@@ -1,3 +1,10 @@
+## [1.40.1](https://github.com/theBenForce/shelfd/compare/v1.40.0...v1.40.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **epub:** detect fixed layout via CSS dimensions in IsPrePaginated ([06b53c7](https://github.com/theBenForce/shelfd/commit/06b53c7308577bedb004708554a253bbd669012a))
+
 # [1.40.0](https://github.com/theBenForce/shelfd/compare/v1.39.0...v1.40.0) (2026-11-29)
 
 
