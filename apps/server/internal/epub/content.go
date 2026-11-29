@@ -617,10 +617,52 @@ func RewritePageHTML(rawHTML, bookID, chapterHref string, pageWidth, pageHeight 
     }
   }
 
+  function postMessageEverywhere(payload) {
+    if (window.parent && window.parent !== window) {
+      try {
+        window.parent.postMessage(payload, '*');
+      } catch (_) {}
+    }
+    postToShelfdBridge(payload);
+  }
+
+  window.__shelfdGestureBridgeInstalled = true;
+  var touchStartX = 0;
+  var touchStartY = 0;
+  var touchStartTime = 0;
+  var lastSwipeAt = 0;
+
+  document.addEventListener('touchstart', function(ev) {
+    if (!ev.touches || ev.touches.length !== 1) return;
+    touchStartX = ev.touches[0].clientX;
+    touchStartY = ev.touches[0].clientY;
+    touchStartTime = Date.now();
+  }, { passive: true });
+
+  document.addEventListener('touchend', function(ev) {
+    if (!ev.changedTouches || ev.changedTouches.length !== 1 || !touchStartTime) return;
+    var dx = ev.changedTouches[0].clientX - touchStartX;
+    var dy = ev.changedTouches[0].clientY - touchStartY;
+    var dt = Date.now() - touchStartTime;
+    touchStartTime = 0;
+    if (Math.abs(dx) >= 40 && Math.abs(dx) > Math.abs(dy) * 1.3 && dt < 800) {
+      lastSwipeAt = Date.now();
+      postMessageEverywhere({
+        type: 'shelfd:swipe',
+        direction: dx < 0 ? 'next' : 'prev',
+        bookId: currentBookId,
+        chapterHref: currentChapterHref
+      });
+    }
+  }, { passive: true });
+
   document.addEventListener('click', function(ev) {
+    if (Date.now() - lastSwipeAt < 350) return;
     var sel = window.getSelection ? String(window.getSelection()).trim() : '';
     var targetEl = ev.target && ev.target.nodeType === 1 ? ev.target : (ev.target ? ev.target.parentElement : null);
     var isInteractive = targetEl && targetEl.closest && targetEl.closest('a, button, input, select, textarea, audio, video, [data-shelfd-readalong-id]');
+    var vw = window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 0) || 1;
+    var relX = Math.max(0, Math.min(1, ev.clientX / vw));
 
     var node = targetEl;
     var sentReadalong = false;
@@ -630,12 +672,10 @@ func RewritePageHTML(rawHTML, bookID, chapterHref string, pageWidth, pageHeight 
           type: 'shelfd:readalong-click',
           bookId: currentBookId,
           chapterHref: currentChapterHref,
-          fragmentId: node.id
+          fragmentId: node.id,
+          relX: relX
         };
-        if (window.parent && window.parent !== window) {
-          window.parent.postMessage(clickPayload, '*');
-        }
-        postToShelfdBridge(clickPayload);
+        postMessageEverywhere(clickPayload);
         sentReadalong = true;
         break;
       }
@@ -643,10 +683,11 @@ func RewritePageHTML(rawHTML, bookID, chapterHref string, pageWidth, pageHeight 
     }
 
     if (!sentReadalong && !isInteractive && sel.length === 0) {
-      postToShelfdBridge({
+      postMessageEverywhere({
         type: 'shelfd:toggle-controls',
         bookId: currentBookId,
-        chapterHref: currentChapterHref
+        chapterHref: currentChapterHref,
+        relX: relX
       });
     }
   });

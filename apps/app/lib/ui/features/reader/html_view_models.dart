@@ -1,7 +1,9 @@
 import 'package:flutter/foundation.dart';
 
-typedef OnReadalongClick = void Function(String fragmentId);
+typedef OnReadalongClick = void Function(String fragmentId, [double? relX]);
 typedef OnToggleControls = VoidCallback;
+typedef OnPageTap = void Function(double relX);
+typedef OnSwipePage = void Function(int delta);
 typedef OnPageDimensions = void Function(double width, double height);
 
 class ReadalongFrameHighlight {

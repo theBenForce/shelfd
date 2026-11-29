@@ -13,6 +13,9 @@ final Set<String> _registeredViews = <String>{};
 final Map<String, web.HTMLIFrameElement> _activeIframes = <String, web.HTMLIFrameElement>{};
 final Map<String, String> _iframeViewKeys = <String, String>{};
 final Map<String, OnReadalongClick?> _readalongClickCallbacks = <String, OnReadalongClick?>{};
+final Map<String, OnToggleControls?> _toggleControlsCallbacks = <String, OnToggleControls?>{};
+final Map<String, OnPageTap?> _pageTapCallbacks = <String, OnPageTap?>{};
+final Map<String, OnSwipePage?> _swipePageCallbacks = <String, OnSwipePage?>{};
 final Map<String, OnPageDimensions?> _pageDimensionsCallbacks = <String, OnPageDimensions?>{};
 bool _windowMessageListenerAttached = false;
 ReadalongFrameHighlight? _lastHighlight;
@@ -65,12 +68,39 @@ void _ensureWindowMessageListener() {
         }
         if (matchedViewKey == null) return;
 
+        double? parseRelX() {
+          final relXAny = obj.getProperty<JSAny?>('relX'.toJS);
+          if (relXAny != null && relXAny.isA<JSNumber>()) {
+            return (relXAny as JSNumber).toDartDouble;
+          }
+          return null;
+        }
+
         if (type == 'shelfd:readalong-click') {
           final fragAny = obj.getProperty<JSAny?>('fragmentId'.toJS);
+          final relX = parseRelX();
           if (fragAny != null && fragAny.isA<JSString>()) {
             final frag = (fragAny as JSString).toDart.trim();
             if (frag.isNotEmpty) {
-              _readalongClickCallbacks[matchedViewKey]?.call(frag);
+              _readalongClickCallbacks[matchedViewKey]?.call(frag, relX);
+            }
+          }
+        } else if (type == 'shelfd:toggle-controls') {
+          final relX = parseRelX();
+          final pageTap = _pageTapCallbacks[matchedViewKey];
+          if (relX != null && pageTap != null) {
+            pageTap(relX);
+          } else {
+            _toggleControlsCallbacks[matchedViewKey]?.call();
+          }
+        } else if (type == 'shelfd:swipe') {
+          final dirAny = obj.getProperty<JSAny?>('direction'.toJS);
+          if (dirAny != null && dirAny.isA<JSString>()) {
+            final dir = (dirAny as JSString).toDart;
+            if (dir == 'next') {
+              _swipePageCallbacks[matchedViewKey]?.call(1);
+            } else if (dir == 'prev') {
+              _swipePageCallbacks[matchedViewKey]?.call(-1);
             }
           }
         } else if (type == 'shelfd:page-dimensions') {
@@ -118,10 +148,15 @@ Widget buildHtmlFrame({
   required double height,
   OnReadalongClick? onReadalongClick,
   OnToggleControls? onToggleControls,
+  OnPageTap? onPageTap,
+  OnSwipePage? onSwipePage,
   OnPageDimensions? onPageDimensions,
 }) {
   _ensureWindowMessageListener();
   _readalongClickCallbacks[viewKey] = onReadalongClick;
+  _toggleControlsCallbacks[viewKey] = onToggleControls;
+  _pageTapCallbacks[viewKey] = onPageTap;
+  _swipePageCallbacks[viewKey] = onSwipePage;
   _pageDimensionsCallbacks[viewKey] = onPageDimensions;
 
   final uniqueKey = '${viewKey}_${url.hashCode}';

@@ -1297,6 +1297,8 @@ func TestRewritePageHTMLShelfdBridge(t *testing.T) {
 		"window.ShelfdBridge",
 		"shelfd:readalong-click",
 		"shelfd:toggle-controls",
+		"shelfd:swipe",
+		"relX:",
 	} {
 		if !strings.Contains(rewritten, needle) {
 			t.Errorf("expected rewritten HTML to contain %q", needle)
