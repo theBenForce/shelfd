@@ -1,3 +1,10 @@
+# [1.40.0](https://github.com/theBenForce/shelfd/compare/v1.39.0...v1.40.0) (2026-11-29)
+
+
+### Features
+
+* **reader:** borderless fullscreen landscape fixed-layout reader with tap/swipe navigation ([#125](https://github.com/theBenForce/shelfd/issues/125)) ([e2404f1](https://github.com/theBenForce/shelfd/commit/e2404f1a255d26f7842563cd4edef1f19d434fe5))
+
 # [1.39.0](https://github.com/theBenForce/shelfd/compare/v1.38.0...v1.39.0) (2026-11-28)
 
 
