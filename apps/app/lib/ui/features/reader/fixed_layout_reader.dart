@@ -103,6 +103,7 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
   final Map<String, Size> _detectedPageSizes = <String, Size>{};
   ScreenWakeLock? _wakeLock;
   bool _wakeLockActive = false;
+  double _horizontalDragDelta = 0.0;
 
   bool get _hasReadalong =>
       widget.book.canReadAlong ||
@@ -120,6 +121,7 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
   @override
   void initState() {
     super.initState();
+    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky));
     _wakeLock = ref.read(screenWakeLockProvider);
     _readalongManifest = widget.initialReadalongManifest;
     _cookieReady = !requiresNativeMediaCookie;
@@ -387,10 +389,19 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
     );
   }
 
-  Future<void> _handleReadalongClick(String fragmentId) async {
+  Future<void> _handleReadalongClick(
+    String fragmentId, {
+    double? pageRelX,
+    bool isSinglePage = true,
+    bool isLeftPage = false,
+  }) async {
     final manifest = _readalongManifest;
     if (manifest == null || manifest.segments.isEmpty || fragmentId.isEmpty) {
-      _toggleControls();
+      if (pageRelX != null) {
+        _handlePageTap(pageRelX, isSinglePage: isSinglePage, isLeftPage: isLeftPage);
+      } else {
+        _toggleControls();
+      }
       return;
     }
     ReadalongSegment? matched;
@@ -408,7 +419,11 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
         .where((seg) => seg.fragmentId == fragmentId)
         .firstOrNull;
     if (matched == null) {
-      _toggleControls();
+      if (pageRelX != null) {
+        _handlePageTap(pageRelX, isSinglePage: isSinglePage, isLeftPage: isLeftPage);
+      } else {
+        _toggleControls();
+      }
       return;
     }
 
@@ -486,8 +501,54 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
     });
   }
 
+  void _goToNextSpread() {
+    if (_currentSpreadIndex < _currentSpreads.length - 1) {
+      _goToSpread(_currentSpreadIndex + 1, _currentSpreads.length);
+    }
+  }
+
+  void _goToPrevSpread() {
+    if (_currentSpreadIndex > 0) {
+      _goToSpread(_currentSpreadIndex - 1, _currentSpreads.length);
+    }
+  }
+
+  void _handleNormalizedTap(double normalizedX) {
+    if (normalizedX < 0.25) {
+      _goToPrevSpread();
+    } else if (normalizedX > 0.75) {
+      _goToNextSpread();
+    } else {
+      _toggleControls();
+    }
+  }
+
+  void _handlePageTap(
+    double pageRelX, {
+    required bool isSinglePage,
+    required bool isLeftPage,
+  }) {
+    final clamped = pageRelX.clamp(0.0, 1.0);
+    if (isSinglePage) {
+      _handleNormalizedTap(clamped);
+    } else if (isLeftPage) {
+      _handleNormalizedTap(clamped * 0.5);
+    } else {
+      _handleNormalizedTap(0.5 + clamped * 0.5);
+    }
+  }
+
+  void _handleSwipeDelta(int delta) {
+    if (delta > 0) {
+      _goToNextSpread();
+    } else if (delta < 0) {
+      _goToPrevSpread();
+    }
+  }
+
   @override
   void dispose() {
+    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     if (_wakeLockActive) {
       _wakeLockActive = false;
       unawaited(_wakeLock?.setEnabled(false));
@@ -667,12 +728,12 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
         }
 
         final currentSpread = spreads.isNotEmpty ? spreads[_currentSpreadIndex] : null;
-        final canPrev = _currentSpreadIndex > 0;
-        final canNext = _currentSpreadIndex < spreads.length - 1;
-
         final colors = ShelfdColors.of(context);
         final isCompactHeader = screenWidth < 640;
         final topBarHeight = (isCompactHeader && _hasReadalong) ? 96.0 : 60.0;
+        final mediaPadding = MediaQuery.paddingOf(context);
+        final topSafePadding = mediaPadding.top;
+        final bottomSafePadding = mediaPadding.bottom;
 
         return Focus(
           focusNode: _focusNode,
@@ -680,97 +741,88 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
           onKeyEvent: _handleKeyEvent,
           child: Scaffold(
             backgroundColor: colors.background,
-            body: SafeArea(
-              child: Stack(
-                children: [
-                  // Stage / Reading Viewport
-                  Positioned.fill(
-                    child: currentSpread == null
-                        ? Center(
-                            child: Text(
-                              'No pages found',
-                              style: AppTypography.bodySans(color: colors.mutedInk),
-                            ),
-                          )
-                        : GestureDetector(
-                            behavior: HitTestBehavior.translucent,
-                            onTap: _toggleControls,
-                            child: _buildSpreadStage(
-                              context,
-                              currentSpread,
-                              screenWidth,
-                              screenHeight - (_controlsVisible ? (topBarHeight + 64.0) : 0),
-                            ),
+            body: Stack(
+              children: [
+                // Stage / Reading Viewport (true edge-to-edge full screen)
+                Positioned.fill(
+                  child: LayoutBuilder(
+                    builder: (context, stageConstraints) {
+                      final stageWidth = stageConstraints.maxWidth;
+                      final stageHeight = stageConstraints.maxHeight;
+                      if (currentSpread == null) {
+                        return Center(
+                          child: Text(
+                            'No pages found',
+                            style: AppTypography.bodySans(color: colors.mutedInk),
                           ),
-                  ),
-
-                  // Left & Right Edge Chevrons
-                  if (canPrev)
-                    Positioned(
-                      left: 16,
-                      top: 0,
-                      bottom: 0,
-                      child: Center(
-                        child: Material(
-                          color: Colors.black54,
-                          shape: const CircleBorder(),
-                          clipBehavior: Clip.antiAlias,
-                          child: IconButton(
-                            iconSize: 28,
-                            padding: const EdgeInsets.all(12),
-                            icon: const Icon(Icons.chevron_left_rounded, color: Colors.white),
-                            tooltip: 'Previous Page',
-                            onPressed: () => _goToSpread(_currentSpreadIndex - 1, spreads.length),
-                          ),
+                        );
+                      }
+                      return GestureDetector(
+                        key: const Key('fixed-layout-stage-gesture'),
+                        behavior: HitTestBehavior.opaque,
+                        onTapUp: (details) {
+                          if (stageWidth > 0) {
+                            _handleNormalizedTap(details.localPosition.dx / stageWidth);
+                          } else {
+                            _toggleControls();
+                          }
+                        },
+                        onHorizontalDragStart: (_) {
+                          _horizontalDragDelta = 0.0;
+                        },
+                        onHorizontalDragUpdate: (details) {
+                          _horizontalDragDelta += details.primaryDelta ?? 0.0;
+                        },
+                        onHorizontalDragEnd: (details) {
+                          final velocity = details.primaryVelocity ?? 0.0;
+                          if (velocity < -200 || _horizontalDragDelta < -48) {
+                            _goToNextSpread();
+                          } else if (velocity > 200 || _horizontalDragDelta > 48) {
+                            _goToPrevSpread();
+                          }
+                          _horizontalDragDelta = 0.0;
+                        },
+                        child: _buildSpreadStage(
+                          context,
+                          currentSpread,
+                          stageWidth,
+                          stageHeight,
                         ),
-                      ),
-                    ),
-                  if (canNext)
-                    Positioned(
-                      right: 16,
-                      top: 0,
-                      bottom: 0,
-                      child: Center(
-                        child: Material(
-                          color: Colors.black54,
-                          shape: const CircleBorder(),
-                          clipBehavior: Clip.antiAlias,
-                          child: IconButton(
-                            iconSize: 28,
-                            padding: const EdgeInsets.all(12),
-                            icon: const Icon(Icons.chevron_right_rounded, color: Colors.white),
-                            tooltip: 'Next Page',
-                            onPressed: () => _goToSpread(_currentSpreadIndex + 1, spreads.length),
-                          ),
-                        ),
-                      ),
-                    ),
-
-                  // Top Header Bar
-                  AnimatedPositioned(
-                    duration: const Duration(milliseconds: 200),
-                    top: _controlsVisible ? 0 : -(topBarHeight + 10),
-                    left: 0,
-                    right: 0,
-                    child: _buildTopBar(
-                      context,
-                      currentSpread,
-                      spreads.length,
-                      isThisBookPlaying,
-                      screenWidth,
-                    ),
+                      );
+                    },
                   ),
+                ),
 
-                  // Bottom Navigation Bar
-                  AnimatedPositioned(
-                    duration: const Duration(milliseconds: 200),
-                    bottom: _controlsVisible ? 0 : -80,
-                    left: 0,
-                    right: 0,
-                    child: _buildBottomBar(context, currentSpread, spreads.length),
+                // Top Header Bar
+                AnimatedPositioned(
+                  duration: const Duration(milliseconds: 200),
+                  top: _controlsVisible ? 0 : -(topBarHeight + topSafePadding + 10),
+                  left: 0,
+                  right: 0,
+                  child: _buildTopBar(
+                    context,
+                    currentSpread,
+                    spreads.length,
+                    isThisBookPlaying,
+                    screenWidth,
+                    topSafePadding: topSafePadding,
                   ),
-                ],
-              ),
+                ),
+
+                // Bottom Navigation Bar
+                AnimatedPositioned(
+                  duration: const Duration(milliseconds: 200),
+                  bottom: _controlsVisible ? 0 : -(64.0 + bottomSafePadding + 16),
+                  left: 0,
+                  right: 0,
+                  child: _buildBottomBar(
+                    context,
+                    currentSpread,
+                    spreads.length,
+                    bottomSafePadding: bottomSafePadding,
+                  ),
+                ),
+              ],
             ),
             endDrawer: _buildTocDrawer(context, spreads),
           ),
@@ -784,8 +836,9 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
     FixedSpread? spread,
     int totalSpreads,
     bool isThisBookPlaying,
-    double availWidth,
-  ) {
+    double availWidth, {
+    double topSafePadding = 0.0,
+  }) {
     final colors = ShelfdColors.of(context);
     final pipState = ref.watch(readalongPipProvider);
     final isPipOpen = pipState.isOpen && pipState.bookId == widget.book.id;
@@ -998,8 +1051,8 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
 
     if (isCompact && _hasReadalong) {
       return Container(
-        height: 96,
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        height: 96 + topSafePadding,
+        padding: EdgeInsets.fromLTRB(8, 4 + topSafePadding, 8, 4),
         decoration: BoxDecoration(
           color: colors.surface.withValues(alpha: 0.95),
           border: Border(bottom: BorderSide(color: colors.subtleBorder)),
@@ -1035,8 +1088,13 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
     }
 
     return Container(
-      height: 60,
-      padding: EdgeInsets.symmetric(horizontal: isCompact ? 8 : 16),
+      height: 60 + topSafePadding,
+      padding: EdgeInsets.fromLTRB(
+        isCompact ? 8 : 16,
+        topSafePadding,
+        isCompact ? 8 : 16,
+        0,
+      ),
       decoration: BoxDecoration(
         color: colors.surface.withValues(alpha: 0.95),
         border: Border(bottom: BorderSide(color: colors.subtleBorder)),
@@ -1055,14 +1113,19 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
     );
   }
 
-  Widget _buildBottomBar(BuildContext context, FixedSpread? spread, int totalSpreads) {
+  Widget _buildBottomBar(
+    BuildContext context,
+    FixedSpread? spread,
+    int totalSpreads, {
+    double bottomSafePadding = 0.0,
+  }) {
     final colors = ShelfdColors.of(context);
     final canPrev = _currentSpreadIndex > 0;
     final canNext = _currentSpreadIndex < totalSpreads - 1;
 
     return Container(
-      height: 64,
-      padding: const EdgeInsets.symmetric(horizontal: 20),
+      height: 64 + bottomSafePadding,
+      padding: EdgeInsets.fromLTRB(20, 0, 20, bottomSafePadding),
       decoration: BoxDecoration(
         color: colors.surface.withValues(alpha: 0.95),
         border: Border(top: BorderSide(color: colors.subtleBorder)),
@@ -1191,8 +1254,9 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
       );
     }
 
-    final horizMargin = availWidth < 600 ? 16.0 : 80.0;
-    final vertMargin = availHeight < 600 ? 16.0 : 40.0;
+    final isLandscape = availWidth > availHeight;
+    final horizMargin = isLandscape ? 0.0 : (_controlsVisible && availWidth < 600 ? 16.0 : 0.0);
+    final vertMargin = isLandscape ? 0.0 : (_controlsVisible && availHeight < 600 ? 16.0 : 0.0);
     final stageW = max(40.0, availWidth - horizMargin);
     final stageH = max(40.0, availHeight - vertMargin);
 
@@ -1214,15 +1278,17 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
           height: displayH,
           decoration: BoxDecoration(
             color: Colors.white,
-            boxShadow: const [
-              BoxShadow(
-                color: Colors.black87,
-                blurRadius: 24,
-                spreadRadius: 4,
-                offset: Offset(0, 8),
-              ),
-            ],
-            borderRadius: BorderRadius.circular(4),
+            boxShadow: isLandscape
+                ? null
+                : const [
+                    BoxShadow(
+                      color: Colors.black87,
+                      blurRadius: 24,
+                      spreadRadius: 4,
+                      offset: Offset(0, 8),
+                    ),
+                  ],
+            borderRadius: isLandscape ? BorderRadius.zero : BorderRadius.circular(4),
           ),
           clipBehavior: Clip.antiAlias,
           child: FittedBox(
@@ -1232,8 +1298,18 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
               url: url,
               width: renderW,
               height: renderH,
-              onReadalongClick: _handleReadalongClick,
+              onReadalongClick: (fid, [relX]) => _handleReadalongClick(
+                fid,
+                pageRelX: relX,
+                isSinglePage: true,
+              ),
               onToggleControls: _toggleControls,
+              onPageTap: (relX) => _handlePageTap(
+                relX,
+                isSinglePage: true,
+                isLeftPage: false,
+              ),
+              onSwipePage: _handleSwipeDelta,
               onPageDimensions: (w, h) => _recordDetectedPageDimensions(page, w, h),
             ),
           ),
@@ -1246,14 +1322,18 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
       final (leftW, leftH) = _effectivePageDimensions(leftPage);
       final (rightW, rightH) = _effectivePageDimensions(rightPage);
 
+      const spineDividerWidth = 2.0;
       final combinedW = leftW + rightW;
       final combinedH = max(leftH, rightH);
+      final usableStageW = max(40.0, stageW - spineDividerWidth);
 
-      final scale = min(stageW / combinedW, stageH / combinedH).clamp(0.05, 2.0);
+      final scale = min(usableStageW / combinedW, stageH / combinedH).clamp(0.05, 2.0);
 
       final leftDisplayW = leftW * scale;
+      final leftDisplayH = leftH * scale;
       final rightDisplayW = rightW * scale;
-      final displayH = combinedH * scale;
+      final rightDisplayH = rightH * scale;
+      final displayH = max(leftDisplayH, rightDisplayH);
       final (leftRenderW, leftRenderH) = _frameRenderDimensions(leftW, leftH);
       final (rightRenderW, rightRenderH) = _frameRenderDimensions(rightW, rightH);
 
@@ -1265,25 +1345,29 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
       return Center(
         child: Container(
           decoration: BoxDecoration(
-            boxShadow: const [
-              BoxShadow(
-                color: Colors.black87,
-                blurRadius: 28,
-                spreadRadius: 6,
-                offset: Offset(0, 10),
-              ),
-            ],
-            borderRadius: BorderRadius.circular(4),
+            boxShadow: isLandscape
+                ? null
+                : const [
+                    BoxShadow(
+                      color: Colors.black87,
+                      blurRadius: 28,
+                      spreadRadius: 6,
+                      offset: Offset(0, 10),
+                    ),
+                  ],
+            borderRadius: isLandscape ? BorderRadius.zero : BorderRadius.circular(4),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               Container(
                 width: leftDisplayW,
-                height: displayH,
-                decoration: const BoxDecoration(
+                height: leftDisplayH,
+                decoration: BoxDecoration(
                   color: Colors.white,
-                  borderRadius: BorderRadius.horizontal(left: Radius.circular(4)),
+                  borderRadius: isLandscape
+                      ? BorderRadius.zero
+                      : const BorderRadius.horizontal(left: Radius.circular(4)),
                 ),
                 clipBehavior: Clip.antiAlias,
                 child: FittedBox(
@@ -1293,15 +1377,26 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
                     url: leftUrl,
                     width: leftRenderW,
                     height: leftRenderH,
-                    onReadalongClick: _handleReadalongClick,
+                    onReadalongClick: (fid, [relX]) => _handleReadalongClick(
+                      fid,
+                      pageRelX: relX,
+                      isSinglePage: false,
+                      isLeftPage: true,
+                    ),
                     onToggleControls: _toggleControls,
+                    onPageTap: (relX) => _handlePageTap(
+                      relX,
+                      isSinglePage: false,
+                      isLeftPage: true,
+                    ),
+                    onSwipePage: _handleSwipeDelta,
                     onPageDimensions: (w, h) =>
                         _recordDetectedPageDimensions(leftPage, w, h),
                   ),
                 ),
               ),
               Container(
-                width: 2,
+                width: spineDividerWidth,
                 height: displayH,
                 decoration: const BoxDecoration(
                   gradient: LinearGradient(
@@ -1315,10 +1410,12 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
               ),
               Container(
                 width: rightDisplayW,
-                height: displayH,
-                decoration: const BoxDecoration(
+                height: rightDisplayH,
+                decoration: BoxDecoration(
                   color: Colors.white,
-                  borderRadius: BorderRadius.horizontal(right: Radius.circular(4)),
+                  borderRadius: isLandscape
+                      ? BorderRadius.zero
+                      : const BorderRadius.horizontal(right: Radius.circular(4)),
                 ),
                 clipBehavior: Clip.antiAlias,
                 child: FittedBox(
@@ -1328,8 +1425,19 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
                     url: rightUrl,
                     width: rightRenderW,
                     height: rightRenderH,
-                    onReadalongClick: _handleReadalongClick,
+                    onReadalongClick: (fid, [relX]) => _handleReadalongClick(
+                      fid,
+                      pageRelX: relX,
+                      isSinglePage: false,
+                      isLeftPage: false,
+                    ),
                     onToggleControls: _toggleControls,
+                    onPageTap: (relX) => _handlePageTap(
+                      relX,
+                      isSinglePage: false,
+                      isLeftPage: false,
+                    ),
+                    onSwipePage: _handleSwipeDelta,
                     onPageDimensions: (w, h) =>
                         _recordDetectedPageDimensions(rightPage, w, h),
                   ),

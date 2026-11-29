@@ -34,6 +34,8 @@ Widget buildHtmlFrame({
   required double height,
   OnReadalongClick? onReadalongClick,
   OnToggleControls? onToggleControls,
+  OnPageTap? onPageTap,
+  OnSwipePage? onSwipePage,
   OnPageDimensions? onPageDimensions,
 }) {
   return Container(

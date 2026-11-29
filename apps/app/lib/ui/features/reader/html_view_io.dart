@@ -116,6 +116,8 @@ Widget buildHtmlFrame({
   required double height,
   OnReadalongClick? onReadalongClick,
   OnToggleControls? onToggleControls,
+  OnPageTap? onPageTap,
+  OnSwipePage? onSwipePage,
   OnPageDimensions? onPageDimensions,
 }) {
   if (shouldUseHtmlViewStubForCurrentEnvironment()) {
@@ -126,6 +128,8 @@ Widget buildHtmlFrame({
       height: height,
       onReadalongClick: onReadalongClick,
       onToggleControls: onToggleControls,
+      onPageTap: onPageTap,
+      onSwipePage: onSwipePage,
       onPageDimensions: onPageDimensions,
     );
   }
@@ -142,6 +146,8 @@ Widget buildHtmlFrame({
       height: height,
       onReadalongClick: onReadalongClick,
       onToggleControls: onToggleControls,
+      onPageTap: onPageTap,
+      onSwipePage: onSwipePage,
       onPageDimensions: onPageDimensions,
     ),
   );
@@ -193,6 +199,8 @@ class _ManagedWebViewEntry {
   double targetHeight;
   OnReadalongClick? onReadalongClick;
   OnToggleControls? onToggleControls;
+  OnPageTap? onPageTap;
+  OnSwipePage? onSwipePage;
   OnPageDimensions? onPageDimensions;
 
   _ManagedWebViewEntry({
@@ -203,6 +211,8 @@ class _ManagedWebViewEntry {
     required this.targetHeight,
     this.onReadalongClick,
     this.onToggleControls,
+    this.onPageTap,
+    this.onSwipePage,
     this.onPageDimensions,
   });
 
@@ -215,6 +225,42 @@ class _ManagedWebViewEntry {
     final script = '''
 (function(tw, th) {
   if (!document || !document.documentElement) return;
+  if (!window.__shelfdGestureBridgeInstalled) {
+    window.__shelfdGestureBridgeInstalled = true;
+    var sx = 0, sy = 0, st = 0, lastSwipe = 0;
+    var postBridge = function(payload) {
+      if (window.ShelfdBridge && typeof window.ShelfdBridge.postMessage === 'function') {
+        try { window.ShelfdBridge.postMessage(JSON.stringify(payload)); } catch (_) {}
+      }
+    };
+    document.addEventListener('touchstart', function(ev) {
+      if (!ev.touches || ev.touches.length !== 1) return;
+      sx = ev.touches[0].clientX;
+      sy = ev.touches[0].clientY;
+      st = Date.now();
+    }, { passive: true });
+    document.addEventListener('touchend', function(ev) {
+      if (!ev.changedTouches || ev.changedTouches.length !== 1 || !st) return;
+      var dx = ev.changedTouches[0].clientX - sx;
+      var dy = ev.changedTouches[0].clientY - sy;
+      var dt = Date.now() - st;
+      st = 0;
+      if (Math.abs(dx) >= 40 && Math.abs(dx) > Math.abs(dy) * 1.3 && dt < 800) {
+        lastSwipe = Date.now();
+        postBridge({ type: 'shelfd:swipe', direction: dx < 0 ? 'next' : 'prev' });
+      }
+    }, { passive: true });
+    document.addEventListener('click', function(ev) {
+      if (Date.now() - lastSwipe < 350) return;
+      var sel = window.getSelection ? String(window.getSelection()).trim() : '';
+      if (sel.length > 0) return;
+      var el = ev.target && ev.target.nodeType === 1 ? ev.target : (ev.target ? ev.target.parentElement : null);
+      if (el && el.closest && el.closest('a, button, input, select, textarea, audio, video, [data-shelfd-readalong-id]')) return;
+      var vw = window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 0) || 1;
+      var relX = Math.max(0, Math.min(1, ev.clientX / vw));
+      postBridge({ type: 'shelfd:page-tap', relX: relX });
+    }, true);
+  }
   window.__shelfdTargetWidth = tw;
   window.__shelfdTargetHeight = th;
   if (typeof window.__shelfdFitPage === 'function') {
@@ -323,6 +369,8 @@ class _NativeEpubWebViewFrame extends StatefulWidget {
   final double height;
   final OnReadalongClick? onReadalongClick;
   final OnToggleControls? onToggleControls;
+  final OnPageTap? onPageTap;
+  final OnSwipePage? onSwipePage;
   final OnPageDimensions? onPageDimensions;
 
   const _NativeEpubWebViewFrame({
@@ -333,6 +381,8 @@ class _NativeEpubWebViewFrame extends StatefulWidget {
     required this.height,
     this.onReadalongClick,
     this.onToggleControls,
+    this.onPageTap,
+    this.onSwipePage,
     this.onPageDimensions,
   });
 
@@ -354,6 +404,8 @@ class _NativeEpubWebViewFrameState extends State<_NativeEpubWebViewFrame> {
     super.didUpdateWidget(oldWidget);
     _entry.onReadalongClick = widget.onReadalongClick;
     _entry.onToggleControls = widget.onToggleControls;
+    _entry.onPageTap = widget.onPageTap;
+    _entry.onSwipePage = widget.onSwipePage;
     _entry.onPageDimensions = widget.onPageDimensions;
     final sizeChanged = (oldWidget.width - widget.width).abs() > 0.5 ||
         (oldWidget.height - widget.height).abs() > 0.5;
@@ -381,6 +433,8 @@ class _NativeEpubWebViewFrameState extends State<_NativeEpubWebViewFrame> {
     if (existing != null) {
       existing.onReadalongClick = widget.onReadalongClick;
       existing.onToggleControls = widget.onToggleControls;
+      existing.onPageTap = widget.onPageTap;
+      existing.onSwipePage = widget.onSwipePage;
       existing.onPageDimensions = widget.onPageDimensions;
       final sizeChanged = (existing.targetWidth - widget.width).abs() > 0.5 ||
           (existing.targetHeight - widget.height).abs() > 0.5;
@@ -419,6 +473,7 @@ class _NativeEpubWebViewFrameState extends State<_NativeEpubWebViewFrame> {
     }
 
     late final _ManagedWebViewEntry created;
+    int lastFallbackPageTapMs = 0;
     controller.addJavaScriptChannel(
       'ShelfdBridge',
       onMessageReceived: (JavaScriptMessage msg) {
@@ -426,16 +481,41 @@ class _NativeEpubWebViewFrameState extends State<_NativeEpubWebViewFrame> {
           final decoded = jsonDecode(msg.message);
           if (decoded is! Map<String, dynamic>) return;
           final type = decoded['type']?.toString() ?? '';
+          final relX = (decoded['relX'] as num?)?.toDouble();
           if (type == 'shelfd:readalong-click') {
             final fragmentId = decoded['fragmentId']?.toString() ?? '';
             final cb = created.onReadalongClick;
             if (cb != null && fragmentId.isNotEmpty) {
-              cb(fragmentId);
+              cb(fragmentId, relX);
+            } else if (relX != null && created.onPageTap != null) {
+              created.onPageTap!(relX);
+            } else {
+              created.onToggleControls?.call();
+            }
+          } else if (type == 'shelfd:page-tap') {
+            lastFallbackPageTapMs = DateTime.now().millisecondsSinceEpoch;
+            if (relX != null && created.onPageTap != null) {
+              created.onPageTap!(relX);
             } else {
               created.onToggleControls?.call();
             }
           } else if (type == 'shelfd:toggle-controls') {
-            created.onToggleControls?.call();
+            if (relX == null &&
+                DateTime.now().millisecondsSinceEpoch - lastFallbackPageTapMs < 150) {
+              return;
+            }
+            if (relX != null && created.onPageTap != null) {
+              created.onPageTap!(relX);
+            } else {
+              created.onToggleControls?.call();
+            }
+          } else if (type == 'shelfd:swipe') {
+            final direction = decoded['direction']?.toString() ?? '';
+            if (direction == 'next') {
+              created.onSwipePage?.call(1);
+            } else if (direction == 'prev') {
+              created.onSwipePage?.call(-1);
+            }
           } else if (type == 'shelfd:page-dimensions') {
             final w = (decoded['width'] as num?)?.toDouble() ?? 0;
             final h = (decoded['height'] as num?)?.toDouble() ?? 0;
@@ -473,6 +553,8 @@ class _NativeEpubWebViewFrameState extends State<_NativeEpubWebViewFrame> {
       targetHeight: widget.height,
       onReadalongClick: widget.onReadalongClick,
       onToggleControls: widget.onToggleControls,
+      onPageTap: widget.onPageTap,
+      onSwipePage: widget.onSwipePage,
       onPageDimensions: widget.onPageDimensions,
     );
     _liveControllers[widget.viewKey] = created;

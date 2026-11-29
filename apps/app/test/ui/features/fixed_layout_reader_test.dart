@@ -112,7 +112,7 @@ void main() {
     expect(whiteContainer, findsWidgets);
   });
 
-  testWidgets('FixedLayoutReader navigates to facing spread (Pages 2-3) on Next click', (tester) async {
+  testWidgets('FixedLayoutReader navigates to facing spread (Pages 2-3) on right-zone tap without edge arrows', (tester) async {
     tester.view.physicalSize = const Size(1200, 800);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(() => tester.view.resetPhysicalSize());
@@ -129,17 +129,25 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Click Next Page button
-    final nextBtn = find.byTooltip('Next Page');
-    expect(nextBtn, findsOneWidget);
-    await tester.tap(nextBtn);
+    // Floating edge arrow buttons are removed
+    expect(find.byTooltip('Next Page'), findsNothing);
+    expect(find.byTooltip('Previous Page'), findsNothing);
+
+    // Tap right-side tap zone to advance
+    await tester.tapAt(const Offset(1100, 400));
     await tester.pumpAndSettle();
 
     // Facing two pages are paired: Pages 2–3
     expect(find.text('Pages 2–3 of 6'), findsOneWidget);
+
+    // Tap left-side tap zone to go back to cover
+    await tester.tapAt(const Offset(100, 400));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Page 1 of 6'), findsWidgets);
   });
 
-  testWidgets('FixedLayoutReader in portrait mode renders single page', (tester) async {
+  testWidgets('FixedLayoutReader in portrait mode renders single page and navigates by tap/swipe', (tester) async {
     // Narrow portrait screen
     tester.view.physicalSize = const Size(400, 800);
     tester.view.devicePixelRatio = 1.0;
@@ -159,14 +167,31 @@ void main() {
 
     // Initial page: Page 1
     expect(find.text('Page 1 of 6'), findsWidgets);
+    expect(find.byTooltip('Next Page'), findsNothing);
 
-    // Click Next Page button
-    final nextBtn = find.byTooltip('Next Page');
-    expect(nextBtn, findsOneWidget);
-    await tester.tap(nextBtn);
+    // Tap right-side tap zone to advance 1 page
+    await tester.tapAt(const Offset(360, 400));
     await tester.pumpAndSettle();
 
     // In portrait mode, it advances 1 page at a time (Page 2, not Pages 2-3)
+    expect(find.text('Page 2 of 6'), findsWidgets);
+
+    // Swipe left to advance to Page 3
+    await tester.fling(
+      find.byKey(const Key('fixed-layout-stage-gesture')),
+      const Offset(-200, 0),
+      800,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Page 3 of 6'), findsWidgets);
+
+    // Swipe right to return to Page 2
+    await tester.fling(
+      find.byKey(const Key('fixed-layout-stage-gesture')),
+      const Offset(200, 0),
+      800,
+    );
+    await tester.pumpAndSettle();
     expect(find.text('Page 2 of 6'), findsWidgets);
   });
 
@@ -283,5 +308,73 @@ void main() {
     final renderedRect = tester.getRect(frameFinder);
     expect(renderedRect.width, closeTo(374.0, 0.5));
     expect(renderedRect.height, closeTo(374.0, 0.5));
+  });
+
+  testWidgets(
+      'FixedLayoutReader landscape spread fills full screen without white border letterboxing even with system padding',
+      (tester) async {
+    tester.view.physicalSize = const Size(1024, 459);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() => tester.view.resetPhysicalSize());
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          sharedPreferencesProvider.overrideWithValue(prefs),
+        ],
+        child: MaterialApp(
+          home: MediaQuery(
+            data: const MediaQueryData(
+              size: Size(1024, 459),
+              padding: EdgeInsets.only(top: 28, bottom: 24),
+            ),
+            child: FixedLayoutReader(book: testFixedBook),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Advance to two-page spread (Pages 2-3) via swipe left
+    await tester.fling(
+      find.byKey(const Key('fixed-layout-stage-gesture')),
+      const Offset(-250, 0),
+      900,
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Pages 2–3 of 6'), findsOneWidget);
+    expect(find.byTooltip('Next Page'), findsNothing);
+    expect(find.byTooltip('Previous Page'), findsNothing);
+
+    // Tap center to hide controls
+    await tester.tapAt(const Offset(512, 230));
+    await tester.pumpAndSettle();
+
+    final leftFrame = find.byKey(const Key('html-frame-fixed_coco-book-1_2'));
+    final rightFrame = find.byKey(const Key('html-frame-fixed_coco-book-1_3'));
+    expect(leftFrame, findsOneWidget);
+    expect(rightFrame, findsOneWidget);
+
+    // Each 999x999 square page must fill full height (459) with exact 1:1 aspect ratio
+    // and zero horizontal white-border squish.
+    final leftRect = tester.getRect(leftFrame);
+    final rightRect = tester.getRect(rightFrame);
+    expect(leftRect.height, closeTo(459.0, 1.0));
+    expect(leftRect.width, closeTo(459.0, 1.0));
+    expect(rightRect.height, closeTo(459.0, 1.0));
+    expect(rightRect.width, closeTo(459.0, 1.0));
+
+    // Left container around leftFrame must also match exact 459x459 (no white border)
+    final leftContainer = find.ancestor(
+      of: leftFrame,
+      matching: find.byWidgetPredicate(
+        (w) => w is Container && (w.decoration as BoxDecoration?)?.color == Colors.white,
+      ),
+    );
+    expect(leftContainer, findsOneWidget);
+    final leftContainerRect = tester.getRect(leftContainer);
+    expect(leftContainerRect.width, closeTo(leftRect.width, 0.5));
+    expect(leftContainerRect.height, closeTo(leftRect.height, 0.5));
   });
 }
