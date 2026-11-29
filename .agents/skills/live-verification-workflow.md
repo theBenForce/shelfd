@@ -2,6 +2,8 @@
 
 This technical manual instructs the `@qa` and `@reader` personas on conducting live, end-to-end stack verification for **Shelfd** using Go watch mode (`air`), Flutter Web development mode, and Chrome DevTools MCP automation.
 
+> Scope: **local dev servers only**. For deployed release builds (CanvasKit rendering, JSON-encoded localStorage auth) see `flutter-web-prod-testing.md`; for the minidata deployment itself see `minidata-deployment.md`.
+
 ---
 
 ## Invariants

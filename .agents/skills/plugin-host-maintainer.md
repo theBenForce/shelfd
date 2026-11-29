@@ -17,6 +17,7 @@ Use this guide when modifying Shelfd's Go plugin host (`apps/server/internal/plu
    - Fields marked `"x-shelfd-hidden": true` stay in `config_schema` for server-side encryption/redaction and `config/patch` persistence while being omitted from `PluginConfigDialog`.
    - `GET /api/v1/plugins/{name}/config` masks stored secrets with `"__SHELFD_REDACTED__"`.
    - `PUT /api/v1/plugins/{name}/config` preserves existing ciphertext when receiving `"__SHELFD_REDACTED__"`, extracts cookies or Bearer tokens when `"x-shelfd-curl-paste": true`, and encrypts new values.
+   - **Positional quirk (array-of-object secrets)**: sentinel preservation for `libraries[*].password`-style fields matches entries **by array position**, not by key. Appending new cards is safe; inserting/reordering cards before stored ones materializes a stored encrypted secret onto the wrong row. API/UI config writers must append, never reorder.
    - `config/patch` (`plugin -> host`) merges and encrypts rotated tokens for the active user.
 
 4. **Scale-to-zero idle reaping**:

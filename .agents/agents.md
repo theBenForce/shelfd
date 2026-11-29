@@ -158,6 +158,20 @@ All toolchain commands (`go`, `flutter`, `pnpm`, `node`) MUST be executed throug
    * Inspect page targets: `list_pages`
    * Navigate to URLs: `navigate_page(pageId, type="url", url="http://localhost:3000/...")`
    * Audit console & network errors: `list_console_messages(pageId)`
-   * Verify DOM / a11y nodes: `take_snapshot(pageId)`
-   * Capture visual proof: `take_screenshot(pageId)` and copy the saved media artifact into the brain directory to embed into `walkthrough.md`.
+   * Verify DOM / a11y nodes: `take_snapshot(pageId)` (built releases render via CanvasKit — see `flutter-web-prod-testing.md`)
+   * Capture visual proof: `take_screenshot(pageId)` and copy the saved media artifact into the brain directory to embed in `walkthrough.md`.
+
+---
+
+## Documentation & Skills Maintenance
+
+Agent documentation lives in `.agents/skills/` (how-tos) and `.agents/rules/` (standards). **Start from the index** — read `.agents/skills/INDEX.md` first to pick the file(s) that match the task; never read all of them.
+
+1. **Atomic docs**: one doc = one topic, ~1–2 screens max. If a doc grows past that, split it into separate files and add index rows. Never append unrelated notes to an existing doc, and keep this index updated whenever a file is added, removed, or retitled.
+2. **Update in the same change**: when a commit alters behavior a doc describes, update that doc in the same commit:
+   - Plugin host protocol, config encryption/redaction, invocation JWTs, zip install lifecycle → `plugin-host-maintainer.md`
+   - minidata topology, env vars, container names, API auth and deploy recipes → `minidata-deployment.md`
+   - Flutter Web storage keys, renderer/automation quirks → `flutter-web-prod-testing.md`; local dev stack, CORS/SSE gotchas → `live-verification-workflow.md`
+   - New durable knowledge from multi-turn debugging → new atomic skill file + INDEX row (architectural decisions go to MADRs in `docs/decisions/` per Step 5 instead)
+3. **Verified facts only**: commands in skills must have been executed against the live system before being written down; mark anything unverified explicitly. When details go stale, delete them rather than hedging — a wrong doc costs more than no doc.
 
