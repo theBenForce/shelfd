@@ -374,6 +374,11 @@ func (r *Reader) IsPrePaginated() bool {
 					return true
 				}
 			}
+
+			// Also check inline style blocks, style="" attrs on body/div, and viewport meta tags.
+			if w, h := ExtractPageDimensions(string(rawHTML)); w != nil && h != nil {
+				return true
+			}
 		}
 	}
 

@@ -880,6 +880,81 @@ div.page {
 	}
 }
 
+func TestFixedLayoutInlineStyleDetection(t *testing.T) {
+	// EPUB with NO rendition:layout meta tag, NO external CSS file — but inline <style>
+	// block sets fixed pixel dimensions on body/div. This matches Hoopla books that embed
+	// styles directly in XHTML documents instead of using separate .css files.
+	containerXML := `<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`
+
+	opfNoCSS := `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="BookId">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Hoopla Read Along Comic</dc:title>
+  </metadata>
+  <manifest>
+    <item id="nav" href="text/nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="p01" href="text/p01.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine page-progression-direction="ltr">
+    <itemref idref="p01"/>
+  </spine>
+</package>`
+
+	// XHTML with INLINE <style> block (no external CSS link) — Hoopla pattern
+	p01HTMLWithStyle := `<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <meta charset="utf-8"/>
+  <style type="text/css">
+    @page { size: 855px 1166px; }
+    body { width: 855px; height: 1166px; margin: 0; padding: 0; background: #fff; }
+    div.page { width: 855px; height: 1166px; position: relative; overflow: hidden; }
+  </style>
+</head>
+<body>
+  <div class="page" id="spread-0">
+    <img src="../images/plate.jpg" alt="Cover illustration"/>
+  </div>
+</body>
+</html>`
+
+	epubBytes := createTestEPUB(map[string][]byte{
+		"META-INF/container.xml": []byte(containerXML),
+		"OEBPS/content.opf":      []byte(opfNoCSS),
+		"OEBPS/text/nav.xhtml":   []byte(p01HTMLWithStyle),
+		"OEBPS/text/p01.xhtml":   []byte(p01HTMLWithStyle),
+	})
+
+	zr, err := zip.NewReader(bytes.NewReader(epubBytes), int64(len(epubBytes)))
+	if err != nil {
+		t.Fatalf("zip new reader error: %v", err)
+	}
+
+	reader, err := epub.NewReader(zr)
+	if err != nil {
+		t.Fatalf("epub new reader error: %v", err)
+	}
+
+	// IsPrePaginated must detect via inline <style> block dimensions
+	if !reader.IsPrePaginated() {
+		t.Errorf("expected IsPrePaginated() == true (inline style detection)")
+	}
+
+	// ParseBook().Layout should reflect pre-paginated
+	book, err := reader.ParseBook()
+	if err != nil {
+		t.Fatalf("parse book error: %v", err)
+	}
+	if book.Layout != "pre-paginated" {
+		t.Errorf("expected book.Layout == 'pre-paginated', got '%s'", book.Layout)
+	}
+}
+
 func TestExtractChapters_EPUB2_NCX_TOC(t *testing.T) {
 	containerXML := `<?xml version="1.0"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
