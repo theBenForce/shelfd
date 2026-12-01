@@ -376,5 +376,12 @@ void main() {
     final leftContainerRect = tester.getRect(leftContainer);
     expect(leftContainerRect.width, closeTo(leftRect.width, 0.5));
     expect(leftContainerRect.height, closeTo(leftRect.height, 0.5));
+
+    // Facing pages must meet flush with no center spine divider between them
+    expect(rightRect.left, closeTo(leftRect.right, 0.1));
+    final gradientDivider = find.byWidgetPredicate(
+      (w) => w is Container && (w.decoration as BoxDecoration?)?.gradient != null,
+    );
+    expect(gradientDivider, findsNothing);
   });
 }
