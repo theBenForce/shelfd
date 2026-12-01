@@ -1,3 +1,10 @@
+# [1.41.0](https://github.com/theBenForce/shelfd/compare/v1.40.2...v1.41.0) (2026-12-01)
+
+
+### Features
+
+* **pdf:** add end-to-end PDF support across server, reader, and plugins ([#127](https://github.com/theBenForce/shelfd/issues/127)) ([d818eae](https://github.com/theBenForce/shelfd/commit/d818eae1c1e42d6c9f8442059ccfbec974915e10))
+
 ## [1.40.2](https://github.com/theBenForce/shelfd/compare/v1.40.1...v1.40.2) (2026-11-29)
 
 
