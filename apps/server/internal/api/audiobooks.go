@@ -69,25 +69,11 @@ func getAudioMimeType(filePath string) string {
 }
 
 func (h *AudiobookHandler) resolveFilePath(relOrAbsPath string) (string, error) {
-	if filepath.IsAbs(relOrAbsPath) {
-		if _, err := os.Stat(relOrAbsPath); err == nil {
-			return relOrAbsPath, nil
+	resolved := resolveStoredPath(h.libraryDir, h.dataDir, relOrAbsPath)
+	if resolved != "" {
+		if _, err := os.Stat(resolved); err == nil {
+			return resolved, nil
 		}
-	}
-	if h.libraryDir != "" {
-		p := filepath.Join(h.libraryDir, relOrAbsPath)
-		if _, err := os.Stat(p); err == nil {
-			return p, nil
-		}
-	}
-	if h.dataDir != "" {
-		p := filepath.Join(h.dataDir, relOrAbsPath)
-		if _, err := os.Stat(p); err == nil {
-			return p, nil
-		}
-	}
-	if _, err := os.Stat(relOrAbsPath); err == nil {
-		return relOrAbsPath, nil
 	}
 	return "", fmt.Errorf("file not found: %s", relOrAbsPath)
 }
@@ -213,15 +199,13 @@ func (h *AudiobookHandler) StreamBookFile(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	mimeType := "application/octet-stream"
-	if bf.MimeType != nil && *bf.MimeType != "" {
-		mimeType = *bf.MimeType
-	} else {
-		mimeType = getAudioMimeType(resolvedPath)
-	}
+	mimeType := inferBookFileMimeType(bf, resolvedPath)
+	etag := fmt.Sprintf("\"%x-%x\"", stat.Size(), stat.ModTime().UTC().UnixNano())
 
 	w.Header().Set("Content-Type", mimeType)
 	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, max-age=86400, no-transform")
 
 	http.ServeContent(w, r, stat.Name(), stat.ModTime(), file)
 }

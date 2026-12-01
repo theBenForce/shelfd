@@ -14,6 +14,7 @@ import (
 	"github.com/shelfd/shelfd/internal/events"
 	"github.com/shelfd/shelfd/internal/metadata"
 	"github.com/shelfd/shelfd/internal/repository"
+	"github.com/shelfd/shelfd/internal/scanner"
 )
 
 // MetadataHandler handles search and auto-population of book metadata from external providers.
@@ -145,35 +146,33 @@ func (h *MetadataHandler) FetchBookCover(w http.ResponseWriter, r *http.Request)
 		ext = ".webp"
 	}
 
-	// 1. Audiobookshelf convention: Save cover file adjacent to EPUB in book directory
-	epubPath := h.resolveBookFilePath(book)
-	var relCoverPath string
-	if epubPath != "" {
-		bookDir := filepath.Dir(epubPath)
-		coverFilename := "cover" + ext
-		fullCoverPath := filepath.Join(bookDir, coverFilename)
-		if err := os.WriteFile(fullCoverPath, coverData, 0644); err == nil {
-			if strings.HasPrefix(fullCoverPath, h.libraryDir) {
-				relCoverPath, _ = filepath.Rel(h.libraryDir, fullCoverPath)
-			}
+	// Format-aware cover persistence: PDF-backed books store covers in /data/covers/<book_id><ext>
+	// without writing cover.* sidecars to /library or mutating non-EPUB binaries.
+	files, _ := h.repo.GetBookFilesByBookID(r.Context(), book.ID)
+	hasPDF, _ := resolvePDFFields(book, files)
+	hasEpub := strings.HasSuffix(strings.ToLower(book.FilePath), ".epub")
+	for _, f := range files {
+		if f != nil && (f.FileType == "epub" || strings.HasSuffix(strings.ToLower(f.FilePath), ".epub")) {
+			hasEpub = true
+			break
 		}
+	}
+	isPDFBacked := book.Layout == "pdf" || (hasPDF && !hasEpub)
 
-		// Update internal EPUB embedded cover
+	bookDirRel := filepath.Dir(book.FilePath)
+	persisted, persistErr := scanner.PersistBookCover(h.libraryDir, h.dataDir, book.ID, bookDirRel, isPDFBacked, coverData, ext)
+	if persistErr != nil || persisted == nil {
+		writeJSONError(w, http.StatusInternalServerError, "Failed to save cover image")
+		return
+	}
+	relCoverPath := *persisted
+
+	// Update internal EPUB embedded cover only when primary file is an EPUB
+	epubPath := h.resolveBookFilePath(book)
+	if epubPath != "" && strings.HasSuffix(strings.ToLower(epubPath), ".epub") {
 		if err := epub.UpdateCover(epubPath, coverData, contentType); err != nil {
 			h.logger.Warn("Failed to update EPUB embedded cover", "book_id", book.ID, "error", err)
 		}
-	}
-
-	// 2. Fallback save in private dataDir/covers/<bookID>.<ext>
-	if relCoverPath == "" {
-		coversDir := filepath.Join(h.dataDir, "covers")
-		_ = os.MkdirAll(coversDir, 0755)
-		fullCoverPath := filepath.Join(coversDir, bookID+ext)
-		if err := os.WriteFile(fullCoverPath, coverData, 0644); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "Failed to save cover image")
-			return
-		}
-		relCoverPath = filepath.Join("covers", bookID+ext)
 	}
 
 	book.CoverPath = &relCoverPath
@@ -257,7 +256,7 @@ func (h *MetadataHandler) FetchJobCover(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Update staged EPUB if it exists
-	if job.StagedPath != "" {
+	if job.StagedPath != "" && strings.HasSuffix(strings.ToLower(job.StagedPath), ".epub") {
 		if err := epub.UpdateCover(job.StagedPath, coverData, contentType); err != nil {
 			h.logger.Warn("Failed to update cover inside staged EPUB", "job_id", job.ID, "error", err)
 		}

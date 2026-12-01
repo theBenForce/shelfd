@@ -25,11 +25,15 @@ database:
 storage:
   # Path to the shared ebook library (read-write for non-destructive uploads).
   # Shelfd never mutates or deletes existing metadata, descriptions, or audio files.
-  # Newly uploaded books are saved to: <library_dir>/<Author>/<Title>/<Title>.epub
+  # Newly uploaded books are saved to: <library_dir>/<Author>/<Title>/<Title>.epub (or .pdf / audio tracks)
   library_dir: "/library"
 
   # Path to Shelfd internal state, vector embeddings, and extracted cover art.
   data_dir: "/data"
+
+  # Maximum streaming upload size in bytes (default 2 GiB).
+  # Also configurable via SHELFD_STORAGE_MAX_UPLOAD_BYTES.
+  max_upload_bytes: 2147483648
 
 ai:
   # AI Provider for semantic embeddings and reader chat: "ollama", "openai", or "google" ("gemini")

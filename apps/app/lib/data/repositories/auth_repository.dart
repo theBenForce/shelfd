@@ -28,6 +28,9 @@ class AuthRepository {
       if (user.username.isNotEmpty) {
         await storageService.saveSavedUsername(user.username);
       }
+      if (user.id.isNotEmpty) {
+        await storageService.saveSavedUserId(user.id);
+      }
       return true;
     } on ApiException catch (e) {
       if (e.statusCode == 401) {
@@ -82,6 +85,7 @@ class AuthRepository {
       normalized.url,
       result.token,
       username: resolvedUser.username,
+      userId: resolvedUser.id,
       tokenId: result.tokenId,
     );
     return resolvedUser;
@@ -112,6 +116,7 @@ class AuthRepository {
       parsed.serverUrl,
       result.token,
       username: result.user.username,
+      userId: result.user.id,
       tokenId: result.tokenId,
     );
     return result.user;

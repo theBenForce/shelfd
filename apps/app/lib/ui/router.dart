@@ -10,7 +10,7 @@ import 'features/connect/connect_view.dart';
 import 'features/genres/genre_detail_view.dart';
 import 'features/library/library_view.dart';
 import 'features/plugins/catalog_browser_view.dart';
-import 'features/reader/reader_view.dart';
+import 'features/reader/shared/book_reader_dispatcher.dart';
 import 'features/search/search_view.dart';
 import 'features/series/series_detail_view.dart';
 import 'features/settings/settings_view.dart';
@@ -206,8 +206,13 @@ GoRouter createRouter({
         path: '/books/:bookId/read',
         builder: (context, state) {
           final bookId = state.pathParameters['bookId'] ?? '';
-          return ReaderView(
+          final q = state.uri.queryParameters;
+          return BookReaderDispatcher(
             bookId: bookId,
+            format: q['format'],
+            fileId: q['fileId'],
+            page: int.tryParse(q['page'] ?? ''),
+            chapter: int.tryParse(q['chapter'] ?? ''),
           );
         },
         routes: [
@@ -216,9 +221,14 @@ GoRouter createRouter({
             builder: (context, state) {
               final bookId = state.pathParameters['bookId'] ?? '';
               final chapterIdentifier = state.pathParameters['chapterIdentifier'];
-              return ReaderView(
+              final q = state.uri.queryParameters;
+              return BookReaderDispatcher(
                 bookId: bookId,
                 chapterIdentifier: chapterIdentifier,
+                format: q['format'],
+                fileId: q['fileId'],
+                page: int.tryParse(q['page'] ?? ''),
+                chapter: int.tryParse(q['chapter'] ?? ''),
               );
             },
           ),
@@ -229,12 +239,14 @@ GoRouter createRouter({
         builder: (context, state) {
           final bookId = state.pathParameters['bookId'] ?? '';
           final chapterIdentifier = state.pathParameters['chapterIdentifier'];
-          if (chapterIdentifier == 'read') {
-            return ReaderView(bookId: bookId);
-          }
-          return ReaderView(
+          final q = state.uri.queryParameters;
+          return BookReaderDispatcher(
             bookId: bookId,
-            chapterIdentifier: chapterIdentifier,
+            chapterIdentifier: chapterIdentifier == 'read' ? null : chapterIdentifier,
+            format: q['format'],
+            fileId: q['fileId'],
+            page: int.tryParse(q['page'] ?? ''),
+            chapter: int.tryParse(q['chapter'] ?? ''),
           );
         },
       ),
@@ -255,41 +267,61 @@ GoRouter createRouter({
       // Backwards compatibility redirects for legacy /book routes
       GoRoute(
         path: '/book/:bookId',
-        redirect: (context, state) => '/books/${state.pathParameters['bookId']}',
+        redirect: (context, state) {
+          final query = state.uri.hasQuery ? '?${state.uri.query}' : '';
+          return '/books/${state.pathParameters['bookId']}$query';
+        },
       ),
       GoRoute(
         path: '/book/:bookId/read',
-        redirect: (context, state) => '/books/${state.pathParameters['bookId']}/read',
+        redirect: (context, state) {
+          final query = state.uri.hasQuery ? '?${state.uri.query}' : '';
+          return '/books/${state.pathParameters['bookId']}/read$query';
+        },
       ),
       GoRoute(
         path: '/book/:bookId/read/:chapterIdentifier',
-        redirect: (context, state) =>
-            '/books/${state.pathParameters['bookId']}/read/${state.pathParameters['chapterIdentifier']}',
+        redirect: (context, state) {
+          final query = state.uri.hasQuery ? '?${state.uri.query}' : '';
+          return '/books/${state.pathParameters['bookId']}/read/${state.pathParameters['chapterIdentifier']}$query';
+        },
       ),
       GoRoute(
         path: '/book/:bookId/:chapterIdentifier',
-        redirect: (context, state) =>
-            '/books/${state.pathParameters['bookId']}/${state.pathParameters['chapterIdentifier']}',
+        redirect: (context, state) {
+          final query = state.uri.hasQuery ? '?${state.uri.query}' : '';
+          return '/books/${state.pathParameters['bookId']}/${state.pathParameters['chapterIdentifier']}$query';
+        },
       ),
 
       // Backwards compatibility redirects for legacy /reader routes
       GoRoute(
         path: '/reader/:bookId',
-        redirect: (context, state) => '/books/${state.pathParameters['bookId']}',
+        redirect: (context, state) {
+          final query = state.uri.hasQuery ? '?${state.uri.query}' : '';
+          return '/books/${state.pathParameters['bookId']}$query';
+        },
       ),
       GoRoute(
         path: '/reader/:bookId/read',
-        redirect: (context, state) => '/books/${state.pathParameters['bookId']}/read',
+        redirect: (context, state) {
+          final query = state.uri.hasQuery ? '?${state.uri.query}' : '';
+          return '/books/${state.pathParameters['bookId']}/read$query';
+        },
       ),
       GoRoute(
         path: '/reader/:bookId/read/:chapterIdentifier',
-        redirect: (context, state) =>
-            '/books/${state.pathParameters['bookId']}/read/${state.pathParameters['chapterIdentifier']}',
+        redirect: (context, state) {
+          final query = state.uri.hasQuery ? '?${state.uri.query}' : '';
+          return '/books/${state.pathParameters['bookId']}/read/${state.pathParameters['chapterIdentifier']}$query';
+        },
       ),
       GoRoute(
         path: '/reader/:bookId/:chapterIdentifier',
-        redirect: (context, state) =>
-            '/books/${state.pathParameters['bookId']}/${state.pathParameters['chapterIdentifier']}',
+        redirect: (context, state) {
+          final query = state.uri.hasQuery ? '?${state.uri.query}' : '';
+          return '/books/${state.pathParameters['bookId']}/${state.pathParameters['chapterIdentifier']}$query';
+        },
       ),
     ],
     errorBuilder: (context, state) => Scaffold(

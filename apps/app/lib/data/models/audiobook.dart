@@ -47,6 +47,7 @@ class BookFile {
   final double? durationSeconds;
   final int? bitrateKbps;
   final int? pageCount;
+  final String? textLayerStatus;
   final String? mimeType;
   final DateTime? fileModifiedAt;
   final DateTime? createdAt;
@@ -60,10 +61,22 @@ class BookFile {
     this.durationSeconds,
     this.bitrateKbps,
     this.pageCount,
+    this.textLayerStatus,
     this.mimeType,
     this.fileModifiedAt,
     this.createdAt,
   });
+
+  String get format {
+    final lowerType = fileType.toLowerCase();
+    if (lowerType == 'pdf' || filePath.toLowerCase().endsWith('.pdf')) {
+      return 'pdf';
+    }
+    if (lowerType == 'epub' || filePath.toLowerCase().endsWith('.epub')) {
+      return 'epub';
+    }
+    return lowerType;
+  }
 
   factory BookFile.fromJson(Map<String, dynamic> json) {
     return BookFile(
@@ -75,6 +88,7 @@ class BookFile {
       durationSeconds: (json['duration_seconds'] as num?)?.toDouble(),
       bitrateKbps: (json['bitrate_kbps'] as num?)?.toInt(),
       pageCount: (json['page_count'] as num?)?.toInt(),
+      textLayerStatus: json['text_layer_status'] as String?,
       mimeType: json['mime_type'] as String?,
       fileModifiedAt: json['file_modified_at'] != null
           ? DateTime.tryParse(json['file_modified_at'] as String)
@@ -95,6 +109,7 @@ class BookFile {
       if (durationSeconds != null) 'duration_seconds': durationSeconds,
       if (bitrateKbps != null) 'bitrate_kbps': bitrateKbps,
       if (pageCount != null) 'page_count': pageCount,
+      if (textLayerStatus != null) 'text_layer_status': textLayerStatus,
       if (mimeType != null) 'mime_type': mimeType,
       if (fileModifiedAt != null)
         'file_modified_at': fileModifiedAt!.toIso8601String(),

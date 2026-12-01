@@ -11,6 +11,7 @@ Future<void> showPreviouslyOnSheet(
   required String bookTitle,
   required int chapterIndex,
   int paragraphOffset = 0,
+  String? ceilingLabel,
 }) {
   final colors = ShelfdColors.of(context);
   return showModalBottomSheet<void>(
@@ -27,6 +28,7 @@ Future<void> showPreviouslyOnSheet(
       bookTitle: bookTitle,
       chapterIndex: chapterIndex,
       paragraphOffset: paragraphOffset,
+      ceilingLabel: ceilingLabel,
     ),
   );
 }
@@ -36,6 +38,7 @@ class PreviouslyOnSheet extends ConsumerStatefulWidget {
   final String bookTitle;
   final int chapterIndex;
   final int paragraphOffset;
+  final String? ceilingLabel;
 
   const PreviouslyOnSheet({
     super.key,
@@ -43,6 +46,7 @@ class PreviouslyOnSheet extends ConsumerStatefulWidget {
     required this.bookTitle,
     required this.chapterIndex,
     this.paragraphOffset = 0,
+    this.ceilingLabel,
   });
 
   @override
@@ -68,6 +72,10 @@ class _PreviouslyOnSheetState extends ConsumerState<PreviouslyOnSheet> {
     final recapState = ref.watch(bookRecapProvider(widget.bookId));
     final maxHeight = MediaQuery.of(context).size.height * 0.82;
     final ceilingChapter = recapState.recap?.chapterIndex ?? widget.chapterIndex;
+    final effectiveCeilingLabel = (widget.ceilingLabel != null &&
+            widget.ceilingLabel!.trim().isNotEmpty)
+        ? widget.ceilingLabel!.trim()
+        : 'Up to Chapter $ceilingChapter';
 
     return SafeArea(
       top: false,
@@ -140,7 +148,7 @@ class _PreviouslyOnSheetState extends ConsumerState<PreviouslyOnSheet> {
                   _BadgePill(
                     key: const Key('previously_on_ceiling_badge'),
                     icon: Icons.shield_outlined,
-                    label: 'Up to Chapter $ceilingChapter',
+                    label: effectiveCeilingLabel,
                     backgroundColor: colors.accentContainer,
                     foregroundColor: colors.accentPrimary,
                   ),

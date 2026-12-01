@@ -2,7 +2,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import '../../state/upload_provider.dart';
 
-const supportedBookExtensions = {'.epub', '.m4b', '.mp3', '.m4a', '.flac'};
+const supportedBookExtensions = {'.epub', '.pdf', '.m4b', '.mp3', '.m4a', '.flac'};
 const supportedCoverExtensions = {'.jpg', '.jpeg', '.png', '.webp'};
 
 bool isSupportedBook(String path) {
@@ -103,6 +103,8 @@ Future<List<PickedEpubFile>> scanPathForEpubs(String path) async {
           results.add(PickedEpubFile(
             name: bookFilename,
             path: bookFile.path,
+            openRead: () => bookFile.openRead(),
+            length: () => bookFile.length(),
             readBytes: () => bookFile.readAsBytes(),
             coverName: coverFilename,
             readCoverBytes: readCover,
@@ -138,6 +140,8 @@ Future<List<PickedEpubFile>> scanPathForEpubs(String path) async {
       results.add(PickedEpubFile(
         name: filename,
         path: path,
+        openRead: () => file.openRead(),
+        length: () => file.length(),
         readBytes: () => file.readAsBytes(),
         coverName: coverFilename,
         readCoverBytes: readCover,
@@ -145,6 +149,37 @@ Future<List<PickedEpubFile>> scanPathForEpubs(String path) async {
     }
   } catch (_) {}
   return results;
+}
+
+Future<List<PickedEpubFile>> pickBookFiles() async {
+  final result = await FilePicker.pickFiles(
+    type: FileType.custom,
+    allowedExtensions: ['epub', 'pdf', 'm4b', 'mp3', 'm4a', 'flac'],
+    allowMultiple: true,
+  );
+  if (result.isEmpty) return [];
+
+  final picked = <PickedEpubFile>[];
+  for (final f in result) {
+    if (!isSupportedBook(f.name)) continue;
+    final path = f.path;
+    if (path != null && path.isNotEmpty) {
+      final file = File(path);
+      picked.add(PickedEpubFile(
+        name: f.name,
+        path: path,
+        openRead: () => file.openRead(),
+        length: () => file.length(),
+        readBytes: () => f.readAsBytes(),
+      ));
+    } else {
+      picked.add(PickedEpubFile(
+        name: f.name,
+        readBytes: () => f.readAsBytes(),
+      ));
+    }
+  }
+  return picked;
 }
 
 Future<List<PickedEpubFile>> pickFolderForEpubs() async {
@@ -163,7 +198,10 @@ List<PickedEpubFile> matchLooseFilesWithCovers(
 
   final matched = <PickedEpubFile>[];
   for (final book in books) {
-    if (book.coverName != null || book.coverBytes != null || book.readCoverBytes != null) {
+    if (book.coverName != null ||
+        book.coverBytes != null ||
+        book.readCoverBytes != null ||
+        book.coverWebBlob != null) {
       matched.add(book);
       continue;
     }
@@ -205,9 +243,13 @@ List<PickedEpubFile> matchLooseFilesWithCovers(
         path: book.path,
         bytes: book.bytes,
         readBytes: book.readBytes,
+        openRead: book.openRead,
+        length: book.length,
+        webBlob: book.webBlob,
         coverName: matchedCover.name,
         coverBytes: matchedCover.bytes,
         readCoverBytes: matchedCover.readBytes,
+        coverWebBlob: matchedCover.webBlob,
       ));
     } else {
       matched.add(book);

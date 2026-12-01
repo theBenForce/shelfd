@@ -78,5 +78,40 @@ void main() {
       expect(cachedData['chapter_index'], 5);
       expect(storage.getCachedChapter('book-1', '01M22YCE6D6GZJAXZC8A39AVKE'), 'Chapter 5 text content');
     });
+
+    test('persists shelfd_saved_user_id, user-scoped format progress, pdf color mode, and purges on clearAuthToken', () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+
+      expect(storage.getPdfColorMode(), 'original');
+      await storage.savePdfColorMode('dark');
+      expect(storage.getPdfColorMode(), 'dark');
+
+      await storage.saveServerConnection(
+        'http://localhost:8080',
+        'tok-1',
+        username: 'alice',
+        userId: 'user-ulid-1',
+      );
+      expect(storage.getSavedUserId(), 'user-ulid-1');
+      expect(storage.activeUserScope, 'user-ulid-1');
+
+      await storage.saveReadingProgress('book-1', 0.4, format: 'epub');
+      await storage.saveReadingProgress('book-1', 0.75, format: 'pdf');
+      expect(storage.getReadingProgress('book-1', format: 'epub'), 0.4);
+      expect(storage.getReadingProgress('book-1', format: 'pdf'), 0.75);
+      expect(prefs.getDouble('shelfd_progress_user-ulid-1_epub_book-1'), 0.4);
+      expect(prefs.getDouble('shelfd_progress_user-ulid-1_pdf_book-1'), 0.75);
+
+      // Simulate reload with fresh StorageService instance over same SharedPreferences
+      final reloaded = StorageService(prefs);
+      expect(reloaded.getSavedUserId(), 'user-ulid-1');
+      expect(reloaded.getReadingProgress('book-1', format: 'pdf'), 0.75);
+
+      // clearAuthToken must purge all shelfd_progress_* keys and saved user ID
+      await reloaded.clearAuthToken();
+      expect(reloaded.getSavedUserId(), isNull);
+      expect(prefs.getKeys().where((k) => k.startsWith('shelfd_progress_')), isEmpty);
+    });
   });
 }

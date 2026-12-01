@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shelf/data/models/audiobook.dart';
 import 'package:shelf/data/models/author.dart';
 import 'package:shelf/data/models/book.dart';
 import 'package:shelf/data/models/chapter.dart';
@@ -15,6 +16,7 @@ import 'package:shelf/ui/features/authors/author_detail_view.dart';
 import 'package:shelf/ui/features/book_detail/book_detail_view.dart';
 import 'package:shelf/ui/features/library/library_view.dart';
 import 'package:shelf/ui/features/reader/reader_view.dart';
+import 'package:shelf/ui/features/reader/shared/book_reader_dispatcher.dart';
 import 'package:shelf/ui/features/search/search_view.dart';
 import 'package:shelf/ui/features/series/series_detail_view.dart';
 import 'package:shelf/ui/features/settings/settings_view.dart';
@@ -68,6 +70,14 @@ class MockBookRepo implements BookRepository {
       id: 'book-1',
       title: 'Book One',
       authors: [Author(id: 'a-1', name: 'Test Author')],
+      files: [
+        BookFile(
+          id: 'file-epub-1',
+          bookId: 'book-1',
+          fileType: 'epub',
+          filePath: '/library/book-1.epub',
+        ),
+      ],
     );
   }
 
@@ -84,6 +94,26 @@ class MockReaderRepo implements ReaderRepository {
       chapterIndex: 1,
       title: 'Chapter 1',
       content: 'Hello World',
+    );
+  }
+
+  @override
+  Future<BookReadingProgress> saveReadingProgress(
+    String bookId, {
+    required String format,
+    String? fileId,
+    int? chapterIndex,
+    int? pageNumber,
+    int? totalPages,
+    required double progress,
+  }) async {
+    return BookReadingProgress(
+      format: format,
+      fileId: fileId,
+      chapterIndex: chapterIndex,
+      pageNumber: pageNumber,
+      totalPages: totalPages,
+      progress: progress,
     );
   }
 
@@ -319,6 +349,20 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(ReaderView), findsOneWidget);
+      expect(find.byType(AppShell), findsNothing);
+    });
+
+    testWidgets('preserves query parameters when redirecting /reader/:bookId/read?format=pdf&page=5', (tester) async {
+      setViewport(tester);
+      await tester.pumpWidget(buildApp('/reader/book-1/read?format=pdf&page=5'));
+      await tester.pumpAndSettle();
+
+      final dispatcher = tester.widget<BookReaderDispatcher>(
+        find.byType(BookReaderDispatcher),
+      );
+      expect(dispatcher.bookId, 'book-1');
+      expect(dispatcher.format, 'pdf');
+      expect(dispatcher.page, 5);
       expect(find.byType(AppShell), findsNothing);
     });
   });

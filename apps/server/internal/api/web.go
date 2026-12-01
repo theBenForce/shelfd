@@ -11,6 +11,7 @@ import (
 func init() {
 	_ = mime.AddExtensionType(".wasm", "application/wasm")
 	_ = mime.AddExtensionType(".js", "application/javascript")
+	_ = mime.AddExtensionType(".mjs", "text/javascript")
 	_ = mime.AddExtensionType(".json", "application/json")
 	_ = mime.AddExtensionType(".html", "text/html; charset=utf-8")
 	_ = mime.AddExtensionType(".css", "text/css; charset=utf-8")
@@ -19,13 +20,23 @@ func init() {
 	_ = mime.AddExtensionType(".webp", "image/webp")
 }
 
-func setCacheHeaders(w http.ResponseWriter, filename string) {
+func setCacheHeaders(w http.ResponseWriter, absWebDir, filename string) {
 	ext := strings.ToLower(filepath.Ext(filename))
 	base := strings.ToLower(filepath.Base(filename))
+	relSlash := ""
+	if absWebDir != "" {
+		if rel, err := filepath.Rel(absWebDir, filename); err == nil {
+			relSlash = filepath.ToSlash(rel)
+		}
+	}
 	if ext == ".html" || ext == "" || base == "main.dart.js" || base == "flutter.js" || base == "flutter_bootstrap.js" || base == "flutter_service_worker.js" || base == "manifest.json" {
 		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 		w.Header().Set("Pragma", "no-cache")
 		w.Header().Set("Expires", "0")
+	} else if ext == ".wasm" || ext == ".mjs" || (ext == ".js" && strings.HasPrefix(relSlash, "assets/packages/")) {
+		// Unhashed WASM binaries and Flutter package JS helpers (e.g. pdfium_worker.js, pdfium_client.js)
+		// must revalidate on deploy instead of being pinned immutable for 1 year.
+		w.Header().Set("Cache-Control", "public, max-age=0, must-revalidate")
 	} else {
 		// Hashed and static assets: cache for 1 year
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
@@ -58,7 +69,7 @@ func SPAHandler(webDir string) http.HandlerFunc {
 		fi, err := os.Stat(targetPath)
 		if err == nil && !fi.IsDir() {
 			// Specific file exists
-			setCacheHeaders(w, targetPath)
+			setCacheHeaders(w, absWebDir, targetPath)
 			http.ServeFile(w, r, targetPath)
 			return
 		}
@@ -67,7 +78,7 @@ func SPAHandler(webDir string) http.HandlerFunc {
 			// Directory: check for index.html inside
 			indexPath := filepath.Join(targetPath, "index.html")
 			if ifi, ierr := os.Stat(indexPath); ierr == nil && !ifi.IsDir() {
-				setCacheHeaders(w, indexPath)
+				setCacheHeaders(w, absWebDir, indexPath)
 				http.ServeFile(w, r, indexPath)
 				return
 			}
@@ -82,7 +93,7 @@ func SPAHandler(webDir string) http.HandlerFunc {
 		// Fallback to root index.html for SPA client-side routing (e.g. /library, /connect)
 		indexPath := filepath.Join(absWebDir, "index.html")
 		if _, err := os.Stat(indexPath); err == nil {
-			setCacheHeaders(w, indexPath)
+			setCacheHeaders(w, absWebDir, indexPath)
 			http.ServeFile(w, r, indexPath)
 			return
 		}

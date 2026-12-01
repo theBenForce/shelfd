@@ -82,14 +82,54 @@ func (h *StudyHandler) ExportStudyDeck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Check for scan-only PDFs (text_layer_status == 'none') before chapter resolution.
+	files, _ := h.repo.GetBookFilesByBookID(r.Context(), book.ID)
+	hasPDF, tls := resolvePDFFields(book, files)
+	chaptersAll, _ := h.repo.GetChaptersByBookID(r.Context(), book.ID)
+	isPDFChapters := book.Layout == "pdf"
+	if !isPDFChapters && len(chaptersAll) > 0 {
+		for _, ch := range chaptersAll {
+			if ch.SourceFormat == "pdf" {
+				isPDFChapters = true
+				break
+			}
+		}
+	}
+	if (book.Layout == "pdf" || (hasPDF && len(chaptersAll) == 0)) && tls != nil && *tls == "none" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"error": "Scanned PDF has no embedded text layer",
+			"code":  "pdf_no_text_layer",
+		})
+		return
+	}
+
 	chapterIndices, err := h.resolveChapterIndices(r, bookID, req)
 	if err != nil {
 		if errors.Is(err, study.ErrInvalidRange) {
+			if book.Layout == "pdf" {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+					"error": "Scanned PDF has no embedded text layer",
+					"code":  "pdf_no_text_layer",
+				})
+				return
+			}
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to resolve chapters: %v", err))
 		return
+	}
+
+	// Cap PDF study-deck generation to <= 5 sections (defaulting to first 5 when omitted).
+	if isPDFChapters {
+		const maxPDFStudySections = 5
+		if len(req.ChapterIndices) > maxPDFStudySections {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("PDF study deck export supports at most %d sections per request", maxPDFStudySections))
+			return
+		}
+		if len(chapterIndices) > maxPDFStudySections {
+			chapterIndices = chapterIndices[:maxPDFStudySections]
+		}
 	}
 
 	extractor := study.NewExtractor(h.repo, h.aiClient, h.logger)

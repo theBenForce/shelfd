@@ -22,11 +22,12 @@ func init() {
 }
 
 type mockAIClient struct {
-	mu            sync.Mutex
-	summaryErr    error
-	embeddingErr  error
-	summaryCalled int
-	embedCalled   int
+	mu                        sync.Mutex
+	summaryErr                error
+	embeddingErr              error
+	summaryCalled             int
+	embedCalled               int
+	onGenerateBatchEmbeddings func(texts []string)
 }
 
 func (m *mockAIClient) SummarizeChapter(ctx context.Context, title, chapterText string) (string, error) {
@@ -55,6 +56,9 @@ func (m *mockAIClient) GenerateBatchEmbeddings(ctx context.Context, texts []stri
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.embedCalled += len(texts)
+	if m.onGenerateBatchEmbeddings != nil {
+		m.onGenerateBatchEmbeddings(texts)
+	}
 	if m.embeddingErr != nil {
 		return nil, m.embeddingErr
 	}
@@ -452,4 +456,51 @@ func TestWorker_ProcessParagraphs_SetsCurrentBookTitle(t *testing.T) {
 		t.Errorf("expected currentChapter to be 'Chapter 16 (p.94-101)', got %q", capturedChapter)
 	}
 }
+
+func TestWorker_ProcessBatch_TruncatesOversizedUTF8(t *testing.T) {
+	ctx := context.Background()
+	db, repo := setupTestDB(t)
+	defer db.Close()
+	defer repo.Close()
+
+	book := &repository.Book{Title: "CJK Oversized", FilePath: "Author/CJK/Book.pdf", Layout: "pdf"}
+	if err := repo.CreateBook(ctx, book); err != nil {
+		t.Fatal(err)
+	}
+	ch := &repository.Chapter{BookID: book.ID, ChapterIndex: 1, ContentPlain: "body", SourceFormat: "pdf"}
+	if err := repo.CreateChapter(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2,400 UTF-8 bytes of 3-byte CJK runes (800 runes)
+	oversized := ""
+	for i := 0; i < 800; i++ {
+		oversized += "漢"
+	}
+	if err := repo.CreateParagraphs(ctx, []*repository.Paragraph{{
+		BookID: book.ID, ChapterID: ch.ID, ChapterIndex: 1, StartParagraph: 1, EndParagraph: 1, Content: oversized,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	var capturedLen int
+	aiMock := &mockAIClient{
+		onGenerateBatchEmbeddings: func(texts []string) {
+			if len(texts) == 1 {
+				capturedLen = len(texts[0])
+			}
+		},
+	}
+	w := worker.NewWorker(repo, aiMock, worker.Config{
+		BatchSize: 10,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if n, err := w.ProcessBatch(ctx); err != nil || n != 1 {
+		t.Fatalf("ProcessBatch failed: n=%d err=%v", n, err)
+	}
+	if capturedLen == 0 || capturedLen > 1000 {
+		t.Fatalf("expected truncated embedding text <= 1000 UTF-8 bytes, got %d", capturedLen)
+	}
+}
+
 

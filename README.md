@@ -16,7 +16,8 @@ Container Mounts:
 
 ## Key Features
 
-* **Zero-Interference Audiobookshelf Coexistence**: Mounts your existing Audiobookshelf library directly (`/library`), scans EPUBs non-destructively, and writes newly uploaded books to `<Author>/<Title>/<Title>.epub` so Audiobookshelf automatically picks them up. Never mutates `.metadata.json`, `desc.txt`, or audio files.
+* **Zero-Interference Audiobookshelf Coexistence**: Mounts your existing Audiobookshelf library directly (`/library`), scans EPUBs, PDFs, and audiobooks non-destructively, and writes newly uploaded books to `<Author>/<Title>/<Title>.<ext>` so Audiobookshelf automatically picks them up. Never mutates `.metadata.json`, `desc.txt`, audio files, or PDF binaries, and stores all rendered covers in `/data/covers` (sidecar-clean).
+* **Full PDF Support (Standalone, Dual-Format, & Audiobook Companions)**: Read standalone PDFs, dual-format `EPUB + PDF` editions (with an in-reader `EPUB | PDF` switcher), and audiobook companion PDFs (`00-Map.pdf` alongside `.m4b`/`.mp3`) with HTTP byte-range streaming, normalized highlights, cross-device progress sync, outline/search drawers, and a 1-tap hue-preserving `Dark OLED` reading mode. Configure the streaming upload cap via `SHELFD_STORAGE_MAX_UPLOAD_BYTES` (default `2 GiB`).
 * **Semantic Search via Vectors**: Generates chapter-level summaries using local or cloud AI models (Ollama / OpenAI) and indexes them using embedded `sqlite-vec`.
 * **Model Context Protocol (MCP)**: Native HTTP/SSE MCP server allows AI agents (Cursor, Claude Desktop, autonomous agents) to search your library, read chapters, and synthesize knowledge across books.
 * **Normalized Taxonomy**: Filterable authors, genres, and series with sequence numbers extracted directly from Dublin Core and EPUB 3 / Calibre collections.

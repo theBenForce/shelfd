@@ -11,19 +11,30 @@ class PickedEpubFile {
   final String? path;
   final List<int>? bytes;
   final Future<List<int>> Function()? readBytes;
+  final Stream<List<int>> Function()? openRead;
+  final Future<int> Function()? length;
+  final Object? webBlob;
   final String? coverName;
   final List<int>? coverBytes;
   final Future<List<int>> Function()? readCoverBytes;
+  final Object? coverWebBlob;
 
   const PickedEpubFile({
     required this.name,
     this.path,
     this.bytes,
     this.readBytes,
+    this.openRead,
+    this.length,
+    this.webBlob,
     this.coverName,
     this.coverBytes,
     this.readCoverBytes,
+    this.coverWebBlob,
   });
+
+  bool get hasStreamSource =>
+      (openRead != null && length != null) || webBlob != null;
 
   Future<List<int>> getBytes() async {
     if (bytes != null && bytes!.isNotEmpty) return bytes!;
@@ -150,8 +161,13 @@ class UploadNotifier extends Notifier<UploadState> {
     return UploadState(autoCommit: autoCommit);
   }
 
-  Future<void> loadStagedJobs() async {
-    state = state.copyWith(isLoadingJobs: true, clearError: true);
+  Future<void> loadStagedJobs() => _loadStagedJobs();
+
+  Future<void> _loadStagedJobs({bool preserveError = false}) async {
+    state = state.copyWith(
+      isLoadingJobs: true,
+      clearError: !preserveError,
+    );
     final bookRepo = ref.read(bookRepositoryProvider);
     try {
       final jobs = await bookRepo.getStagedUploadJobs();
@@ -193,13 +209,15 @@ class UploadNotifier extends Notifier<UploadState> {
       final updatedJobs = List<StagedUploadJob>.from(state.stagedJobs);
       final current = updatedJobs[index];
       final newWarnings = <String>[];
-      final isAudio = metadata.bookType == 'audiobook';
+      final formatLabel = metadata.bookType == 'audiobook'
+          ? 'audiobook'
+          : (metadata.bookType == 'pdf' ? 'PDF' : 'EPUB');
       if (metadata.authors.isEmpty ||
           (metadata.authors.length == 1 && metadata.authors[0].toLowerCase() == 'unknown')) {
-        newWarnings.add(isAudio ? 'No author found in audiobook metadata' : 'No author found in EPUB metadata');
+        newWarnings.add('No author found in $formatLabel metadata');
       }
       if (metadata.title == 'Untitled' || metadata.title.isEmpty) {
-        newWarnings.add(isAudio ? 'No title found in audiobook metadata' : 'No title found in EPUB metadata');
+        newWarnings.add('No title found in $formatLabel metadata');
       }
 
       // Check duplicate against library state
@@ -245,29 +263,53 @@ class UploadNotifier extends Notifier<UploadState> {
     final bookRepo = ref.read(bookRepositoryProvider);
     final autoCommit = state.autoCommit;
     int successCount = 0;
+    String? lastError;
 
     for (int i = 0; i < files.length; i++) {
       final file = files[i];
       final currentNum = i + 1;
       final total = files.length;
-      final progress = i / total;
+      final baseProgress = i / total;
 
       state = state.copyWith(
-        uploadProgress: progress,
+        uploadProgress: baseProgress,
         currentBatchStatus: 'Staging $currentNum of $total: ${file.name}',
       );
 
       try {
-        final bytes = await file.getBytes();
-        if (bytes.isEmpty) continue;
-        final coverBytes = await file.getCoverBytes();
+        final StagedUploadJob staged;
+        if (file.hasStreamSource) {
+          final coverBytes = file.coverWebBlob == null
+              ? await file.getCoverBytes()
+              : null;
+          staged = await bookRepo.stageUploadStream(
+            filename: file.name,
+            openRead: file.openRead,
+            length: file.length,
+            webBlob: file.webBlob,
+            coverFilename: file.coverName,
+            coverBytes: coverBytes,
+            coverWebBlob: file.coverWebBlob,
+            onProgress: (sent, totalBytes) {
+              if (!ref.mounted || totalBytes <= 0) return;
+              final fileFrac = (sent / totalBytes).clamp(0.0, 1.0);
+              state = state.copyWith(
+                uploadProgress: (i + fileFrac) / total,
+              );
+            },
+          );
+        } else {
+          final bytes = await file.getBytes();
+          if (bytes.isEmpty) continue;
+          final coverBytes = await file.getCoverBytes();
 
-        final staged = await bookRepo.stageUpload(
-          filename: file.name,
-          bytes: bytes,
-          coverFilename: file.coverName,
-          coverBytes: coverBytes,
-        );
+          staged = await bookRepo.stageUpload(
+            filename: file.name,
+            bytes: bytes,
+            coverFilename: file.coverName,
+            coverBytes: coverBytes,
+          );
+        }
         successCount++;
 
         final isDup = staged.isDuplicate ||
@@ -278,30 +320,42 @@ class UploadNotifier extends Notifier<UploadState> {
             currentBatchStatus: 'Auto-committing $currentNum of $total: ${staged.metadata.title}',
           );
           final book = await bookRepo.commitUpload(staged.jobId, staged.metadata);
-          ref.read(libraryProvider.notifier).addBook(book);
+          if (book != null && ref.mounted) {
+            ref.read(libraryProvider.notifier).addBook(book);
+          }
         }
       } catch (e) {
         debugPrint('Error uploading ${file.name}: $e');
+        lastError = e is ApiException
+            ? '${file.name}: ${e.message}'
+            : 'Failed to upload ${file.name}: $e';
       }
     }
 
+    if (!ref.mounted) return successCount;
     state = state.copyWith(
       isUploading: false,
       clearUploadProgress: true,
       clearCurrentBatchStatus: true,
+      error: lastError,
     );
 
-    await loadStagedJobs();
-    ref.read(queueProvider.notifier).refresh();
+    await _loadStagedJobs(preserveError: lastError != null);
+    if (ref.mounted) {
+      ref.read(queueProvider.notifier).refresh();
+    }
     return successCount;
   }
 
   Future<Book?> commitJob(String jobId, StagedMetadata metadata) async {
     final bookRepo = ref.read(bookRepositoryProvider);
+    state = state.copyWith(clearError: true);
     try {
       final book = await bookRepo.commitUpload(jobId, metadata);
       if (!ref.mounted) return book;
-      ref.read(libraryProvider.notifier).addBook(book);
+      if (book != null) {
+        ref.read(libraryProvider.notifier).addBook(book);
+      }
 
       final updatedJobs = state.stagedJobs.where((j) => j.jobId != jobId).toList();
       String? nextSelected;
@@ -311,6 +365,7 @@ class UploadNotifier extends Notifier<UploadState> {
       state = state.copyWith(
         stagedJobs: updatedJobs,
         selectedJobId: nextSelected,
+        clearError: true,
       );
 
       ref.read(queueProvider.notifier).refresh();
@@ -341,7 +396,7 @@ class UploadNotifier extends Notifier<UploadState> {
 
       try {
         final book = await bookRepo.commitUpload(job.jobId, job.metadata);
-        if (ref.mounted) {
+        if (book != null && ref.mounted) {
           ref.read(libraryProvider.notifier).addBook(book);
         }
         committed++;

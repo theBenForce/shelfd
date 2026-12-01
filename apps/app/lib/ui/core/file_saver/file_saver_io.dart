@@ -25,6 +25,10 @@ List<String> _inferAllowedExtensions(String fileName, String? mimeType) {
       (mimeType != null && mimeType == 'application/zip')) {
     return ['zip'];
   }
+  if (lower.endsWith('.pdf') ||
+      (mimeType != null && mimeType == 'application/pdf')) {
+    return ['pdf'];
+  }
   return ['epub'];
 }
 
@@ -45,6 +49,10 @@ String _inferDialogTitle(String fileName, String? mimeType) {
   if (lower.endsWith('.zip') ||
       (mimeType != null && mimeType == 'application/zip')) {
     return 'Save Study Vault ZIP';
+  }
+  if (lower.endsWith('.pdf') ||
+      (mimeType != null && mimeType == 'application/pdf')) {
+    return 'Save PDF';
   }
   return 'Save EPUB';
 }

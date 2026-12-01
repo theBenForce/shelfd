@@ -47,6 +47,17 @@ class _SynopticStudioViewState extends ConsumerState<SynopticStudioView> {
 
   void _openCitation(SynopticCitation citation) {
     if (citation.bookId.isEmpty) return;
+    if (citation.sourceFormat == 'pdf') {
+      final params = <String>['format=pdf'];
+      if (citation.bookFileId != null && citation.bookFileId!.isNotEmpty) {
+        params.add('fileId=${Uri.encodeComponent(citation.bookFileId!)}');
+      }
+      if (citation.startPage != null && citation.startPage! > 0) {
+        params.add('page=${citation.startPage}');
+      }
+      context.go('/books/${citation.bookId}/read?${params.join('&')}');
+      return;
+    }
     context.go('/books/${citation.bookId}/${citation.chapterIndex}');
   }
 
@@ -263,32 +274,43 @@ class _BookSelectorSection extends StatelessWidget {
                   runSpacing: AppTokens.space8,
                   children: books.map((book) {
                     final isSelected = selectedSet.contains(book.id);
-                    return FilterChip(
-                      selected: isSelected,
-                      onSelected: (_) => onToggleBook(book.id),
-                      label: ConstrainedBox(
-                        constraints: BoxConstraints(maxWidth: maxLabelWidth),
-                        child: Text(
-                          book.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: AppTypography.bodySans(
-                            fontSize: 13,
-                            fontWeight:
-                                isSelected ? FontWeight.w600 : FontWeight.w500,
-                            color: isSelected ? colors.onAccent : colors.ink,
+                    final canSelect = book.hasExtractableText;
+                    return Tooltip(
+                      message: canSelect ? book.title : 'No text layer',
+                      child: FilterChip(
+                        selected: isSelected && canSelect,
+                        onSelected:
+                            canSelect ? (_) => onToggleBook(book.id) : null,
+                        label: ConstrainedBox(
+                          constraints: BoxConstraints(maxWidth: maxLabelWidth),
+                          child: Text(
+                            canSelect
+                                ? book.title
+                                : '${book.title} · No text layer',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppTypography.bodySans(
+                              fontSize: 13,
+                              fontWeight: isSelected
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                              color: !canSelect
+                                  ? colors.mutedInk
+                                  : (isSelected ? colors.onAccent : colors.ink),
+                            ),
                           ),
                         ),
-                      ),
-                      selectedColor: colors.accentPrimary,
-                      checkmarkColor: colors.onAccent,
-                      backgroundColor: colors.containerLow,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(AppTokens.radiusPill),
-                        side: BorderSide(
-                          color: isSelected
-                              ? colors.accentPrimary
-                              : colors.subtleBorder,
+                        selectedColor: colors.accentPrimary,
+                        checkmarkColor: colors.onAccent,
+                        backgroundColor: colors.containerLow,
+                        disabledColor: colors.containerLow.withValues(alpha: 0.6),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(AppTokens.radiusPill),
+                          side: BorderSide(
+                            color: isSelected
+                                ? colors.accentPrimary
+                                : colors.subtleBorder,
+                          ),
                         ),
                       ),
                     );

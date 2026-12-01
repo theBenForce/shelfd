@@ -47,6 +47,10 @@ type SynopticCitation struct {
 	ChapterIndex   int     `json:"chapter_index"`
 	StartParagraph int     `json:"start_paragraph"`
 	EndParagraph   int     `json:"end_paragraph"`
+	SourceFormat   string  `json:"source_format,omitempty"`
+	BookFileID     *string `json:"book_file_id,omitempty"`
+	StartPage      *int    `json:"start_page,omitempty"`
+	EndPage        *int    `json:"end_page,omitempty"`
 	Excerpt        string  `json:"excerpt"`
 	CosineDistance float32 `json:"cosine_distance,omitempty"`
 }
@@ -116,6 +120,10 @@ func (h *SynopticHandler) Query(w http.ResponseWriter, r *http.Request) {
 			ChapterIndex:   c.ChapterIndex,
 			StartParagraph: c.StartParagraph,
 			EndParagraph:   c.EndParagraph,
+			SourceFormat:   c.SourceFormat,
+			BookFileID:     c.BookFileID,
+			StartPage:      c.StartPage,
+			EndPage:        c.EndPage,
 			Excerpt:        c.Excerpt,
 			CosineDistance: c.CosineDistance,
 		})

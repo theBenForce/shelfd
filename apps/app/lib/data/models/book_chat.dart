@@ -4,6 +4,10 @@ class BookCitation {
   final String? chapterTitle;
   final int? startParagraph;
   final int? endParagraph;
+  final String sourceFormat;
+  final String? bookFileId;
+  final int? startPage;
+  final int? endPage;
   final String? excerpt;
   final String summary;
 
@@ -13,9 +17,21 @@ class BookCitation {
     this.chapterTitle,
     this.startParagraph,
     this.endParagraph,
+    this.sourceFormat = 'epub',
+    this.bookFileId,
+    this.startPage,
+    this.endPage,
     this.excerpt,
     required this.summary,
   });
+
+  bool get isPdf => sourceFormat.toLowerCase() == 'pdf';
+
+  String? get pageLabel {
+    if (startPage == null || startPage! <= 0) return null;
+    if (endPage == null || endPage! <= startPage!) return 'p. $startPage';
+    return 'pp. $startPage–$endPage';
+  }
 
   BookCitation copyWith({
     String? chapterId,
@@ -23,6 +39,10 @@ class BookCitation {
     String? chapterTitle,
     int? startParagraph,
     int? endParagraph,
+    String? sourceFormat,
+    String? bookFileId,
+    int? startPage,
+    int? endPage,
     String? excerpt,
     String? summary,
   }) {
@@ -32,6 +52,10 @@ class BookCitation {
       chapterTitle: chapterTitle ?? this.chapterTitle,
       startParagraph: startParagraph ?? this.startParagraph,
       endParagraph: endParagraph ?? this.endParagraph,
+      sourceFormat: sourceFormat ?? this.sourceFormat,
+      bookFileId: bookFileId ?? this.bookFileId,
+      startPage: startPage ?? this.startPage,
+      endPage: endPage ?? this.endPage,
       excerpt: excerpt ?? this.excerpt,
       summary: summary ?? this.summary,
     );
@@ -44,6 +68,10 @@ class BookCitation {
       chapterTitle: json['chapter_title'] as String?,
       startParagraph: (json['start_paragraph'] as num?)?.toInt(),
       endParagraph: (json['end_paragraph'] as num?)?.toInt(),
+      sourceFormat: (json['source_format'] as String? ?? 'epub').toLowerCase(),
+      bookFileId: json['book_file_id'] as String?,
+      startPage: (json['start_page'] as num?)?.toInt(),
+      endPage: (json['end_page'] as num?)?.toInt(),
       excerpt: json['excerpt'] as String?,
       summary: json['summary'] as String? ?? json['excerpt'] as String? ?? '',
     );
@@ -56,6 +84,11 @@ class BookCitation {
       if (chapterTitle != null) 'chapter_title': chapterTitle,
       if (startParagraph != null) 'start_paragraph': startParagraph,
       if (endParagraph != null) 'end_paragraph': endParagraph,
+      if (sourceFormat.isNotEmpty && sourceFormat != 'epub')
+        'source_format': sourceFormat,
+      if (bookFileId != null) 'book_file_id': bookFileId,
+      if (startPage != null) 'start_page': startPage,
+      if (endPage != null) 'end_page': endPage,
       if (excerpt != null) 'excerpt': excerpt,
       'summary': summary,
     };

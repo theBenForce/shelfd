@@ -21,8 +21,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/shelfd/shelfd/internal/ai"
 	"github.com/shelfd/shelfd/internal/audio"
+	"github.com/shelfd/shelfd/internal/config"
 	"github.com/shelfd/shelfd/internal/epub"
 	"github.com/shelfd/shelfd/internal/events"
+	"github.com/shelfd/shelfd/internal/jobs"
+	"github.com/shelfd/shelfd/internal/pdf"
 	"github.com/shelfd/shelfd/internal/repository"
 	"github.com/shelfd/shelfd/internal/scanner"
 	"github.com/shelfd/shelfd/internal/ulid"
@@ -30,21 +33,59 @@ import (
 )
 
 type BookHandler struct {
-	repo         repository.StorageEngine
-	ingester     *scanner.Ingester
-	worker       *worker.Worker
-	uploadWorker *worker.UploadWorker
-	aiClient     ai.Client
-	toolInvoker  ai.ToolInvoker
-	dataDir      string
-	libraryDir   string
-	hub          *events.Hub
-	logger       *slog.Logger
+	repo           repository.StorageEngine
+	ingester       *scanner.Ingester
+	worker         *worker.Worker
+	uploadWorker   *worker.UploadWorker
+	aiClient       ai.Client
+	toolInvoker    ai.ToolInvoker
+	pdfParser      scanner.PDFParser
+	jobManager     *jobs.Manager
+	maxUploadBytes int64
+	dataDir        string
+	libraryDir     string
+	hub            *events.Hub
+	logger         *slog.Logger
 }
 
 // SetToolInvoker sets the in-process tool invoker for agentic book chat.
 func (h *BookHandler) SetToolInvoker(invoker ai.ToolInvoker) {
 	h.toolInvoker = invoker
+}
+
+// SetMaxUploadBytes configures the maximum accepted single-file upload size in bytes.
+func (h *BookHandler) SetMaxUploadBytes(n int64) {
+	if n > 0 {
+		h.maxUploadBytes = n
+	}
+}
+
+// SetPDFParser configures the isolated PDF parser used by StageUploadBook.
+func (h *BookHandler) SetPDFParser(p scanner.PDFParser) {
+	h.pdfParser = p
+}
+
+// SetJobManager wires the unified background job manager for asynchronous PDF reparses.
+func (h *BookHandler) SetJobManager(jm *jobs.Manager) {
+	h.jobManager = jm
+}
+
+func (h *BookHandler) effectiveMaxUploadBytes() int64 {
+	if h.maxUploadBytes > 0 {
+		return h.maxUploadBytes
+	}
+	return config.DefaultMaxUploadBytes
+}
+
+func (h *BookHandler) effectivePDFParser() scanner.PDFParser {
+	if h.pdfParser != nil {
+		return h.pdfParser
+	}
+	if h.ingester != nil {
+		return h.ingester.PDFParser()
+	}
+	h.pdfParser = pdf.NewRunner(h.dataDir)
+	return h.pdfParser
 }
 
 func NewBookHandler(
@@ -62,41 +103,45 @@ func NewBookHandler(
 		logger = slog.Default()
 	}
 	return &BookHandler{
-		repo:         repo,
-		ingester:     ingester,
-		worker:       worker,
-		uploadWorker: uploadWorker,
-		aiClient:     aiClient,
-		dataDir:      dataDir,
-		libraryDir:   libraryDir,
-		hub:          hub,
-		logger:       logger,
+		repo:           repo,
+		ingester:       ingester,
+		worker:         worker,
+		uploadWorker:   uploadWorker,
+		aiClient:       aiClient,
+		maxUploadBytes: config.DefaultMaxUploadBytes,
+		dataDir:        dataDir,
+		libraryDir:     libraryDir,
+		hub:            hub,
+		logger:         logger,
 	}
 }
 
 type BookListItem struct {
-	ID                       string                         `json:"id"`
-	Title                    string                         `json:"title"`
-	Description              *string                        `json:"description,omitempty"`
-	Language                 *string                        `json:"language,omitempty"`
-	Publisher                *string                        `json:"publisher,omitempty"`
-	Identifier               *string                        `json:"identifier,omitempty"`
-	FilePath                 string                         `json:"file_path"`
-	CoverPath                *string                        `json:"cover_path,omitempty"`
-	FileSizeBytes            *int64                         `json:"file_size_bytes,omitempty"`
-	FileModifiedAt           *time.Time                     `json:"file_modified_at,omitempty"`
-	PublishedDate            *string                        `json:"published_date,omitempty"`
-	Layout                   string                         `json:"layout"`
-	RenditionSpread          string                         `json:"rendition_spread"`
-	RenditionOrientation     string                         `json:"rendition_orientation"`
-	PageProgressionDirection string                         `json:"page_progression_direction"`
-	BookType                 string                         `json:"book_type,omitempty"`
-	DurationSeconds          *float64                       `json:"duration_seconds,omitempty"`
-	HasReadalong             bool                           `json:"has_readalong"`
-	Authors                  []*repository.Author           `json:"authors"`
-	Genres                   []*repository.Genre            `json:"genres"`
-	Topics                   []*repository.Topic            `json:"topics"`
-	Series                   []*repository.BookSeriesDetail `json:"series"`
+	ID                       string                                 `json:"id"`
+	Title                    string                                 `json:"title"`
+	Description              *string                                `json:"description,omitempty"`
+	Language                 *string                                `json:"language,omitempty"`
+	Publisher                *string                                `json:"publisher,omitempty"`
+	Identifier               *string                                `json:"identifier,omitempty"`
+	FilePath                 string                                 `json:"file_path"`
+	CoverPath                *string                                `json:"cover_path,omitempty"`
+	FileSizeBytes            *int64                                 `json:"file_size_bytes,omitempty"`
+	FileModifiedAt           *time.Time                             `json:"file_modified_at,omitempty"`
+	PublishedDate            *string                                `json:"published_date,omitempty"`
+	Layout                   string                                 `json:"layout"`
+	RenditionSpread          string                                 `json:"rendition_spread"`
+	RenditionOrientation     string                                 `json:"rendition_orientation"`
+	PageProgressionDirection string                                 `json:"page_progression_direction"`
+	BookType                 string                                 `json:"book_type,omitempty"`
+	DurationSeconds          *float64                               `json:"duration_seconds,omitempty"`
+	HasReadalong             bool                                   `json:"has_readalong"`
+	HasPDF                   bool                                   `json:"has_pdf"`
+	TextLayerStatus          *string                                `json:"text_layer_status,omitempty"`
+	ReadingProgressByFormat  map[string]*repository.ReadingProgress `json:"reading_progress_by_format,omitempty"`
+	Authors                  []*repository.Author                   `json:"authors"`
+	Genres                   []*repository.Genre                    `json:"genres"`
+	Topics                   []*repository.Topic                    `json:"topics"`
+	Series                   []*repository.BookSeriesDetail         `json:"series"`
 }
 
 type BookDetailResponse struct {
@@ -109,22 +154,50 @@ type BookDetailResponse struct {
 	AudioChapters []*repository.AudioChapter `json:"audio_chapters,omitempty"`
 }
 
+func resolvePDFFields(b *repository.Book, files []*repository.BookFile) (bool, *string) {
+	hasPDF := b != nil && b.Layout == "pdf"
+	var textLayerStatus *string
+	for _, f := range files {
+		if f == nil || f.FileType != "pdf" {
+			continue
+		}
+		hasPDF = true
+		if b != nil && b.Layout == "pdf" && f.FilePath == b.FilePath && f.TextLayerStatus != nil {
+			s := *f.TextLayerStatus
+			return true, &s
+		}
+		if textLayerStatus == nil && f.TextLayerStatus != nil {
+			s := *f.TextLayerStatus
+			textLayerStatus = &s
+		}
+	}
+	return hasPDF, textLayerStatus
+}
+
 // resolveReadalongStatus determines whether a book has read-along audio and resolves its duration.
+// Read-along requires a readable EPUB (Layout != "pdf" and an EPUB file present) plus audio.
 func resolveReadalongStatus(ctx context.Context, repo repository.StorageEngine, b *repository.Book, files []*repository.BookFile) (bool, *float64) {
 	if b == nil {
 		return false, nil
 	}
 	dur := b.DurationSeconds
-	if b.BookType == "audiobook" {
+	if b.BookType == "audiobook" || b.Layout == "pdf" {
 		return false, dur
 	}
 	if files == nil && repo != nil {
 		files, _ = repo.GetBookFilesByBookID(ctx, b.ID)
 	}
 	hasAudioFile := false
+	hasEpubFile := strings.HasSuffix(strings.ToLower(b.FilePath), ".epub")
 	var filesDuration float64
 	for _, f := range files {
-		if f != nil && (f.FileType == "audiobook" || f.FileType == "audio") {
+		if f == nil {
+			continue
+		}
+		if f.FileType == "epub" || strings.HasSuffix(strings.ToLower(f.FilePath), ".epub") {
+			hasEpubFile = true
+		}
+		if f.FileType == "audiobook" || f.FileType == "audio" {
 			hasAudioFile = true
 			if f.DurationSeconds != nil && *f.DurationSeconds > 0 {
 				filesDuration += *f.DurationSeconds
@@ -133,6 +206,9 @@ func resolveReadalongStatus(ctx context.Context, repo repository.StorageEngine, 
 	}
 	if (dur == nil || *dur <= 0) && filesDuration > 0 {
 		dur = &filesDuration
+	}
+	if !hasEpubFile {
+		return false, dur
 	}
 	hasReadalong := hasAudioFile || (dur != nil && *dur > 0)
 	return hasReadalong, dur
@@ -144,7 +220,9 @@ func BuildBookListItem(ctx context.Context, repo repository.StorageEngine, b *re
 	genres, _ := repo.GetBookGenres(ctx, b.ID)
 	topics, _ := repo.GetBookTopics(ctx, b.ID)
 	seriesList, _ := repo.GetBookSeries(ctx, b.ID)
-	hasReadalong, durationSeconds := resolveReadalongStatus(ctx, repo, b, nil)
+	files, _ := repo.GetBookFilesByBookID(ctx, b.ID)
+	hasReadalong, durationSeconds := resolveReadalongStatus(ctx, repo, b, files)
+	hasPDF, textLayerStatus := resolvePDFFields(b, files)
 
 	return BookListItem{
 		ID:                       b.ID,
@@ -165,6 +243,8 @@ func BuildBookListItem(ctx context.Context, repo repository.StorageEngine, b *re
 		BookType:                 b.BookType,
 		DurationSeconds:          durationSeconds,
 		HasReadalong:             hasReadalong,
+		HasPDF:                   hasPDF,
+		TextLayerStatus:          textLayerStatus,
 		Authors:                  authors,
 		Genres:                   genres,
 		Topics:                   topics,
@@ -181,6 +261,10 @@ type BookCitation struct {
 	ChapterTitle   *string `json:"chapter_title,omitempty"`
 	StartParagraph int     `json:"start_paragraph,omitempty"`
 	EndParagraph   int     `json:"end_paragraph,omitempty"`
+	SourceFormat   string  `json:"source_format,omitempty"`
+	BookFileID     *string `json:"book_file_id,omitempty"`
+	StartPage      *int    `json:"start_page,omitempty"`
+	EndPage        *int    `json:"end_page,omitempty"`
 	Excerpt        string  `json:"excerpt,omitempty"`
 	Summary        string  `json:"summary"`
 }
@@ -373,9 +457,27 @@ func (h *BookHandler) ListBooks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	userID := ""
+	if u := CurrentUser(r.Context()); u != nil {
+		userID = u.ID
+	}
+	bookIDs := make([]string, 0, len(books))
+	for _, b := range books {
+		bookIDs = append(bookIDs, b.ID)
+	}
+	progressBatch, _ := h.repo.GetReadingProgressBatch(r.Context(), userID, bookIDs)
+
 	var items []BookListItem
 	for _, b := range books {
-		items = append(items, BuildBookListItem(r.Context(), h.repo, b))
+		item := BuildBookListItem(r.Context(), h.repo, b)
+		if rows := progressBatch[b.ID]; len(rows) > 0 {
+			byFormat := make(map[string]*repository.ReadingProgress, len(rows))
+			for _, pr := range rows {
+				byFormat[pr.Format] = pr
+			}
+			item.ReadingProgressByFormat = byFormat
+		}
+		items = append(items, item)
 	}
 
 	h.logger.Debug("Listed books", "count", len(items), "total", total, "limit", limit, "offset", offset)
@@ -429,6 +531,20 @@ func (h *BookHandler) GetBook(w http.ResponseWriter, r *http.Request) {
 	files, _ := h.repo.GetBookFilesByBookID(r.Context(), book.ID)
 	audioChapters, _ := h.repo.GetAudioChaptersByBookID(r.Context(), book.ID)
 	hasReadalong, durationSeconds := resolveReadalongStatus(r.Context(), h.repo, book, files)
+	hasPDF, textLayerStatus := resolvePDFFields(book, files)
+
+	userID := ""
+	if u := CurrentUser(r.Context()); u != nil {
+		userID = u.ID
+	}
+	progressRows, _ := h.repo.GetReadingProgress(r.Context(), userID, book.ID)
+	var progressByFormat map[string]*repository.ReadingProgress
+	if len(progressRows) > 0 {
+		progressByFormat = make(map[string]*repository.ReadingProgress, len(progressRows))
+		for _, pr := range progressRows {
+			progressByFormat[pr.Format] = pr
+		}
+	}
 
 	writeJSON(w, http.StatusOK, BookDetailResponse{
 		BookListItem: BookListItem{
@@ -450,6 +566,9 @@ func (h *BookHandler) GetBook(w http.ResponseWriter, r *http.Request) {
 			BookType:                 book.BookType,
 			DurationSeconds:          durationSeconds,
 			HasReadalong:             hasReadalong,
+			HasPDF:                   hasPDF,
+			TextLayerStatus:          textLayerStatus,
+			ReadingProgressByFormat:  progressByFormat,
 			Authors:                  authors,
 			Genres:                   genres,
 			Topics:                   topics,
@@ -681,9 +800,14 @@ func (h *BookHandler) DownloadBook(w http.ResponseWriter, r *http.Request) {
 			cleanTitle = "book"
 		}
 	}
-	filename := fmt.Sprintf("%s.epub", cleanTitle)
+	ext := strings.ToLower(filepath.Ext(filePath))
+	if ext == "" {
+		ext = ".epub"
+	}
+	filename := fmt.Sprintf("%s%s", cleanTitle, ext)
+	mimeType := inferBookFileMimeType(nil, filePath)
 
-	w.Header().Set("Content-Type", "application/epub+zip")
+	w.Header().Set("Content-Type", mimeType)
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
 	w.Header().Set("Cache-Control", "private, no-transform")
 
@@ -877,7 +1001,11 @@ func (h *BookHandler) DeleteBookFile(w http.ResponseWriter, r *http.Request) {
 		bookUpdated = true
 	}
 
-	// Reconcile primary file path reference
+	// Reconcile primary file path reference (epub > audiobook > pdf > other)
+	isPDFBookFile := func(f *repository.BookFile) bool {
+		return f != nil && (f.FileType == "pdf" || strings.HasSuffix(strings.ToLower(f.FilePath), ".pdf"))
+	}
+
 	if book.FilePath == bf.FilePath {
 		var nextPrimary *repository.BookFile
 		for _, rf := range remaining {
@@ -889,6 +1017,14 @@ func (h *BookHandler) DeleteBookFile(w http.ResponseWriter, r *http.Request) {
 		if nextPrimary == nil {
 			for _, rf := range remaining {
 				if isAudioBookFile(rf) {
+					nextPrimary = rf
+					break
+				}
+			}
+		}
+		if nextPrimary == nil {
+			for _, rf := range remaining {
+				if isPDFBookFile(rf) {
 					nextPrimary = rf
 					break
 				}
@@ -912,9 +1048,10 @@ func (h *BookHandler) DeleteBookFile(w http.ResponseWriter, r *http.Request) {
 		bookUpdated = true
 	}
 
-	// Reconcile audio / ebook type metadata
+	// Reconcile audio / ebook / pdf type & layout metadata
 	hasRemainingAudio := false
 	hasRemainingEpub := false
+	hasRemainingPDF := false
 	for _, rf := range remaining {
 		if isAudioBookFile(rf) {
 			hasRemainingAudio = true
@@ -922,22 +1059,54 @@ func (h *BookHandler) DeleteBookFile(w http.ResponseWriter, r *http.Request) {
 		if isEpubBookFile(rf) {
 			hasRemainingEpub = true
 		}
+		if isPDFBookFile(rf) {
+			hasRemainingPDF = true
+		}
 	}
+
+	deletedEpub := isEpubBookFile(bf)
+	if deletedEpub && !hasRemainingEpub {
+		_ = h.repo.DeleteChaptersByFormat(ctx, book.ID, "epub")
+		_ = h.repo.DeleteRecapCacheByBook(ctx, book.ID)
+	}
+	if isPDFBookFile(bf) {
+		_ = h.repo.DeleteRecapCacheByBook(ctx, book.ID)
+	}
+
 	if isAudioBookFile(bf) && !hasRemainingAudio {
 		_ = h.repo.DeleteAudioChaptersByBookID(ctx, book.ID)
 		book.DurationSeconds = nil
-		if hasRemainingEpub && book.BookType != "ebook" {
+		if hasRemainingEpub {
 			book.BookType = "ebook"
+		} else if hasRemainingPDF {
+			book.BookType = "ebook"
+			book.Layout = "pdf"
 		}
 		bookUpdated = true
 	} else if !hasRemainingEpub && hasRemainingAudio && book.BookType != "audiobook" {
 		book.BookType = "audiobook"
+		book.Layout = "reflowable"
 		bookUpdated = true
+	} else if !hasRemainingEpub && !hasRemainingAudio && hasRemainingPDF {
+		if book.BookType != "ebook" || book.Layout != "pdf" {
+			book.BookType = "ebook"
+			book.Layout = "pdf"
+			bookUpdated = true
+		}
 	}
 
 	if bookUpdated {
 		if err := h.repo.UpdateBook(ctx, book); err != nil {
 			h.logger.Warn("Failed to update book after file deletion", "book_id", book.ID, "file_id", bf.ID, "err", err)
+		}
+	}
+
+	// If an EPUB was deleted and at least one PDF survives, index the surviving PDF(s) now.
+	if deletedEpub && !hasRemainingEpub && hasRemainingPDF && h.ingester != nil {
+		if err := h.ingester.ReparseBookChapters(ctx, book.ID); err != nil {
+			h.logger.Warn("Failed to index surviving PDF after EPUB deletion", "book_id", book.ID, "err", err)
+		} else if h.worker != nil {
+			h.worker.Trigger()
 		}
 	}
 
@@ -1081,7 +1250,7 @@ func (h *BookHandler) compileBookMarkdown(ctx context.Context, book *repository.
 	}
 
 	if !hasChapterContent {
-		if epubPath := h.resolveBookFilePath(book); epubPath != "" {
+		if epubPath := h.resolveBookFilePath(book); epubPath != "" && strings.HasSuffix(strings.ToLower(epubPath), ".epub") {
 			if reader, err := epub.Open(epubPath); err == nil {
 				if parsedChapters, pErr := reader.ExtractChapters(); pErr == nil && len(parsedChapters) > 0 {
 					chapters = make([]*repository.Chapter, 0, len(parsedChapters))
@@ -1149,6 +1318,26 @@ func (h *BookHandler) ExportBookMarkdown(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to get book: %v", err))
 		return
+	}
+
+	// For PDF-backed books with zero extracted chapters AND zero user highlights, return 422 pdf_no_text_layer.
+	if book.Layout == "pdf" {
+		chapters, _ := h.repo.GetChaptersByBookID(r.Context(), book.ID)
+		highlights, _ := h.repo.ListHighlightsByBookID(r.Context(), book.ID)
+		hasText := false
+		for _, ch := range chapters {
+			if strings.TrimSpace(ch.ContentPlain) != "" {
+				hasText = true
+				break
+			}
+		}
+		if !hasText && len(highlights) == 0 {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+				"error": "Scanned PDF has no embedded text layer",
+				"code":  "pdf_no_text_layer",
+			})
+			return
+		}
 	}
 
 	markdown := h.compileBookMarkdown(r.Context(), book)
@@ -1433,13 +1622,28 @@ func writeUploadedCoverIfValid(uploadsDir, jobID string, coverData []byte) bool 
 	return os.WriteFile(coverPath, coverData, 0644) == nil
 }
 
+type slidingDeadlineReader struct {
+	r  io.Reader
+	rc *http.ResponseController
+}
+
+func (s *slidingDeadlineReader) Read(p []byte) (int, error) {
+	if s.rc != nil {
+		_ = s.rc.SetReadDeadline(time.Now().Add(60 * time.Second))
+	}
+	return s.r.Read(p)
+}
+
 // parseStreamingBookUpload streams a multipart book upload directly to <dataDir>/uploads/<jobID><ext>
-// in O(1) memory regardless of part ordering, rejecting unsupported extensions before streaming the body
-// and capping non-book parts with io.LimitReader.
-func parseStreamingBookUpload(w http.ResponseWriter, r *http.Request, dataDir string) (*parsedBookUpload, bool) {
-	// Clear any connection-level read deadline so slow multi-hundred-MB audiobook uploads
-	// are not cut off mid-stream if an http.Server ReadTimeout is configured.
-	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+// in O(1) memory regardless of part ordering, rejecting unsupported extensions before streaming the body,
+// enforcing maxUploadBytes (HTTP 413), validating %PDF- headers for PDFs, and capping non-book parts.
+func parseStreamingBookUpload(w http.ResponseWriter, r *http.Request, dataDir string, maxUploadBytes int64) (*parsedBookUpload, bool) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(60 * time.Second))
+
+	if maxUploadBytes <= 0 {
+		maxUploadBytes = config.DefaultMaxUploadBytes
+	}
 
 	mr, err := r.MultipartReader()
 	if err != nil {
@@ -1462,6 +1666,7 @@ func parseStreamingBookUpload(w http.ResponseWriter, r *http.Request, dataDir st
 	}
 
 	for {
+		_ = rc.SetReadDeadline(time.Now().Add(60 * time.Second))
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
 			break
@@ -1489,9 +1694,9 @@ func parseStreamingBookUpload(w http.ResponseWriter, r *http.Request, dataDir st
 
 			ext := strings.ToLower(filepath.Ext(filename))
 			fileType, isPrimary := scanner.DetectFileType(filename)
-			if !isPrimary || (fileType != "epub" && fileType != "audiobook") {
+			if !isPrimary || (fileType != "epub" && fileType != "audiobook" && fileType != "pdf") {
 				cleanup()
-				writeJSONError(w, http.StatusBadRequest, "Only .epub, .m4b, .mp3, .m4a, and .flac files are accepted")
+				writeJSONError(w, http.StatusBadRequest, "Only .epub, .pdf, .m4b, .mp3, .m4a, and .flac files are accepted")
 				return nil, false
 			}
 
@@ -1499,6 +1704,27 @@ func parseStreamingBookUpload(w http.ResponseWriter, r *http.Request, dataDir st
 				cleanup()
 				writeJSONError(w, http.StatusInternalServerError, "Failed to create uploads directory")
 				return nil, false
+			}
+
+			limitedPart := io.LimitReader(&slidingDeadlineReader{r: part, rc: rc}, maxUploadBytes+1)
+			var srcReader io.Reader = limitedPart
+
+			// For PDF uploads, verify %PDF- header within the first 1,024 bytes before streaming to disk.
+			if fileType == "pdf" {
+				headerBuf := make([]byte, 1024)
+				n, readErr := io.ReadFull(limitedPart, headerBuf)
+				if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+					cleanup()
+					writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Failed to read uploaded PDF header: %v", readErr))
+					return nil, false
+				}
+				header := headerBuf[:n]
+				if !bytes.Contains(header, []byte("%PDF-")) {
+					cleanup()
+					writeJSONError(w, http.StatusBadRequest, "Invalid PDF file: missing %PDF- header")
+					return nil, false
+				}
+				srcReader = io.MultiReader(bytes.NewReader(header), limitedPart)
 			}
 
 			stagedPath := filepath.Join(uploadsDir, jobID+ext)
@@ -1510,7 +1736,7 @@ func parseStreamingBookUpload(w http.ResponseWriter, r *http.Request, dataDir st
 			}
 			res.stagedPath = stagedPath
 
-			writtenBytes, copyErr := io.Copy(stagedFile, part)
+			writtenBytes, copyErr := io.Copy(stagedFile, srcReader)
 			closeErr := stagedFile.Close()
 			if copyErr != nil || closeErr != nil {
 				cleanup()
@@ -1519,6 +1745,11 @@ func parseStreamingBookUpload(w http.ResponseWriter, r *http.Request, dataDir st
 					return nil, false
 				}
 				writeJSONError(w, http.StatusInternalServerError, "Failed to write staged upload file")
+				return nil, false
+			}
+			if writtenBytes > maxUploadBytes {
+				cleanup()
+				writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("Upload exceeds maximum size of %d bytes", maxUploadBytes))
 				return nil, false
 			}
 
@@ -1602,7 +1833,7 @@ func (h *BookHandler) UploadBook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 1. Stream upload directly to dataDir/uploads/<job_id><ext>
-	up, ok := parseStreamingBookUpload(w, r, h.dataDir)
+	up, ok := parseStreamingBookUpload(w, r, h.dataDir, h.effectiveMaxUploadBytes())
 	if !ok {
 		return
 	}
@@ -1656,45 +1887,66 @@ func (h *BookHandler) UploadBook(w http.ResponseWriter, r *http.Request) {
 }
 
 // StagedMetadataDTO represents parsed EPUB or Audiobook metadata for user inspection before saving.
+type MatchedBookDTO struct {
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	BookType string `json:"book_type,omitempty"`
+	FilePath string `json:"file_path,omitempty"`
+}
+
 type StagedMetadataDTO struct {
-	Title           string   `json:"title"`
-	Authors         []string `json:"authors"`
-	Series          *string  `json:"series,omitempty"`
-	SequenceNumber  *float64 `json:"sequence_number,omitempty"`
-	Description     *string  `json:"description,omitempty"`
-	Publisher       *string  `json:"publisher,omitempty"`
-	Language        *string  `json:"language,omitempty"`
-	Genres          []string `json:"genres,omitempty"`
-	IsDuplicate     bool     `json:"is_duplicate,omitempty"`
-	Warnings        []string `json:"warnings,omitempty"`
-	BookType        string   `json:"book_type,omitempty"`
-	Narrator        *string  `json:"narrator,omitempty"`
-	DurationSeconds *float64 `json:"duration_seconds,omitempty"`
+	Title           string          `json:"title"`
+	Authors         []string        `json:"authors"`
+	Series          *string         `json:"series,omitempty"`
+	SequenceNumber  *float64        `json:"sequence_number,omitempty"`
+	Description     *string         `json:"description,omitempty"`
+	Publisher       *string         `json:"publisher,omitempty"`
+	Language        *string         `json:"language,omitempty"`
+	Genres          []string        `json:"genres,omitempty"`
+	IsDuplicate     bool            `json:"is_duplicate,omitempty"`
+	Warnings        []string        `json:"warnings,omitempty"`
+	BookType        string          `json:"book_type,omitempty"`
+	Narrator        *string         `json:"narrator,omitempty"`
+	DurationSeconds *float64        `json:"duration_seconds,omitempty"`
+	PageCount       *int            `json:"page_count,omitempty"`
+	MatchedBook     *MatchedBookDTO `json:"matched_book,omitempty"`
 }
 
 // CommitUploadRequest represents the user-confirmed or edited metadata to commit to /library.
 type CommitUploadRequest struct {
-	Title          string   `json:"title"`
-	Author         string   `json:"author"`
-	Authors        []string `json:"authors,omitempty"`
-	Series         *string  `json:"series,omitempty"`
-	SequenceNumber *float64 `json:"sequence_number,omitempty"`
-	Description    *string  `json:"description,omitempty"`
-	Publisher      *string  `json:"publisher,omitempty"`
-	Language       *string  `json:"language,omitempty"`
-	Genres         []string `json:"genres,omitempty"`
-	BookType       string   `json:"book_type,omitempty"`
-	Narrator       *string  `json:"narrator,omitempty"`
+	Title             string   `json:"title"`
+	Author            string   `json:"author"`
+	Authors           []string `json:"authors,omitempty"`
+	Series            *string  `json:"series,omitempty"`
+	SequenceNumber    *float64 `json:"sequence_number,omitempty"`
+	Description       *string  `json:"description,omitempty"`
+	Publisher         *string  `json:"publisher,omitempty"`
+	Language          *string  `json:"language,omitempty"`
+	Genres            []string `json:"genres,omitempty"`
+	BookType          string   `json:"book_type,omitempty"`
+	Narrator          *string  `json:"narrator,omitempty"`
+	AttachToBookID    *string  `json:"attach_to_book_id,omitempty"`
+	ForceSeparateBook bool     `json:"force_separate_book,omitempty"`
 }
 
-// StageUploadBook stages an EPUB or Audiobook file and extracts its metadata and cover preview without committing to /library.
+// StageUploadBook stages an EPUB, Audiobook, or PDF file and extracts its metadata and cover preview without committing to /library.
 func (h *BookHandler) StageUploadBook(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSONError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
 
-	up, ok := parseStreamingBookUpload(w, r, h.dataDir)
+	// Lazily prune abandoned uncommitted staged jobs older than 24 hours.
+	if expired, err := h.repo.DeleteExpiredStagedUploadJobs(r.Context(), time.Now().UTC().Add(-24*time.Hour)); err == nil {
+		for _, ej := range expired {
+			if ej.StagedPath != "" {
+				_ = os.Remove(ej.StagedPath)
+				_ = os.Remove(filepath.Join(filepath.Dir(ej.StagedPath), ej.ID+".cover"))
+			}
+		}
+	}
+
+	up, ok := parseStreamingBookUpload(w, r, h.dataDir, h.effectiveMaxUploadBytes())
 	if !ok {
 		return
 	}
@@ -1716,8 +1968,11 @@ func (h *BookHandler) StageUploadBook(w http.ResponseWriter, r *http.Request) {
 	var genres []string
 	var narrator *string
 	var durationSeconds *float64
+	var pageCount *int
+	var matchedCompanion *MatchedBookDTO
 
-	if fileType == "epub" {
+	switch fileType {
+	case "epub":
 		epubReader, err := epub.Open(stagedPath)
 		if err != nil {
 			_ = os.Remove(stagedPath)
@@ -1769,7 +2024,43 @@ func (h *BookHandler) StageUploadBook(w http.ResponseWriter, r *http.Request) {
 			lang = &l
 		}
 		genres = parsed.Genres
-	} else {
+
+	case "pdf":
+		coverOutPath := ""
+		if !hasCover {
+			coverOutPath = filepath.Join(uploadsDir, jobID+".cover")
+		}
+		parsed, err := h.effectivePDFParser().ParseMetadataOnly(r.Context(), stagedPath, coverOutPath)
+		if err != nil {
+			_ = os.Remove(stagedPath)
+			_ = os.Remove(filepath.Join(uploadsDir, jobID+".cover"))
+			if errors.Is(err, pdf.ErrPasswordProtected) {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+					"error": "PDF is password-protected",
+					"code":  "pdf_password_protected",
+				})
+				return
+			}
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Failed to parse PDF metadata: %v", err))
+			return
+		}
+		if !hasCover && parsed.CoverRendered {
+			if fi, sErr := os.Stat(coverOutPath); sErr == nil && fi.Size() > 0 {
+				hasCover = true
+			}
+		}
+		title = strings.TrimSpace(parsed.Title)
+		authors = parsed.Authors
+		if strings.TrimSpace(parsed.Subject) != "" {
+			d := strings.TrimSpace(parsed.Subject)
+			desc = &d
+		}
+		if parsed.PageCount > 0 {
+			pc := parsed.PageCount
+			pageCount = &pc
+		}
+
+	default:
 		// Audiobook file (.m4b, .mp3, .m4a, .flac)
 		meta, err := audio.ExtractMetadata(stagedPath)
 		if err != nil {
@@ -2032,6 +2323,17 @@ func (h *BookHandler) StageUploadBook(w http.ResponseWriter, r *http.Request) {
 		warnings = append(warnings, "Book already exists in library")
 	}
 
+	if fileType == "pdf" {
+		if matched, mErr := repository.MatchExistingBookForCompanion(r.Context(), h.repo, title, authors, []string{"ebook", "audiobook"}); mErr == nil && matched != nil {
+			matchedCompanion = &MatchedBookDTO{
+				ID:       matched.ID,
+				Title:    matched.Title,
+				BookType: matched.BookType,
+				FilePath: matched.FilePath,
+			}
+		}
+	}
+
 	dto := StagedMetadataDTO{
 		Title:           title,
 		Authors:         authors,
@@ -2046,6 +2348,8 @@ func (h *BookHandler) StageUploadBook(w http.ResponseWriter, r *http.Request) {
 		BookType:        fileType,
 		Narrator:        narrator,
 		DurationSeconds: durationSeconds,
+		PageCount:       pageCount,
+		MatchedBook:     matchedCompanion,
 	}
 
 	metaBytes, _ := json.Marshal(dto)
@@ -2224,7 +2528,7 @@ func (h *BookHandler) buildReadalongResponse(ctx context.Context, book *reposito
 	// synthesize timeline segments from the book's chapters and paragraphs so the reader can still
 	// highlight phrases and auto-turn pages across the audio timeline.
 	if len(resp.Segments) == 0 && resp.HasReadalong {
-		chapters, _ := h.repo.GetChaptersByBookID(ctx, book.ID)
+		chapters, _ := h.repo.GetChaptersByFormat(ctx, book.ID, "epub")
 		audioChapters, _ := h.repo.GetAudioChaptersByBookID(ctx, book.ID)
 
 		totalDur := 0.0
@@ -2560,7 +2864,7 @@ func (h *BookHandler) UploadJobCover(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Update staged EPUB if it exists
-	if job.StagedPath != "" {
+	if job.StagedPath != "" && strings.HasSuffix(strings.ToLower(job.StagedPath), ".epub") {
 		if err := epub.UpdateCover(job.StagedPath, coverData, contentType); err != nil {
 			h.logger.Warn("Failed to update cover inside staged EPUB", "job_id", job.ID, "error", err)
 		}
@@ -2674,6 +2978,36 @@ func (h *BookHandler) CommitUploadJob(w http.ResponseWriter, r *http.Request) {
 	primaryAuthor := authors[0]
 
 	fileType, _ := scanner.DetectFileType(job.Filename)
+	if fileType == "pdf" {
+		queuedMeta := worker.QueuedCommitMetadata{
+			Title:             title,
+			Authors:           authors,
+			Series:            req.Series,
+			SequenceNumber:    req.SequenceNumber,
+			Description:       req.Description,
+			Publisher:         req.Publisher,
+			Language:          req.Language,
+			Genres:            req.Genres,
+			AttachToBookID:    req.AttachToBookID,
+			ForceSeparateBook: req.ForceSeparateBook,
+		}
+		metaBytes, _ := json.Marshal(queuedMeta)
+		metaStr := string(metaBytes)
+		if err := h.repo.UpdateUploadJobCommit(r.Context(), job.ID, "queued", &metaStr); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to queue PDF upload job: %v", err))
+			return
+		}
+		if h.uploadWorker != nil {
+			h.uploadWorker.Trigger()
+		}
+		h.broadcastQueueStatus(r.Context())
+		writeJSON(w, http.StatusAccepted, map[string]string{
+			"status": "queued",
+			"job_id": job.ID,
+		})
+		return
+	}
+
 	if fileType == "epub" {
 		// Update the EPUB file package metadata on disk
 		update := epub.MetadataUpdate{
@@ -3028,6 +3362,16 @@ func (h *BookHandler) ChatBook(w http.ResponseWriter, r *http.Request) {
 		book.Title, book.ID, desc, book.ID,
 	)
 
+	// Append a 1-line notice when the book is a scan-only PDF with no embedded text layer.
+	if book.Layout == "pdf" {
+		if files, fErr := h.repo.GetBookFilesByBookID(r.Context(), book.ID); fErr == nil {
+			_, tls := resolvePDFFields(book, files)
+			if tls != nil && *tls == pdf.TextLayerNone {
+				systemPrompt += "\nNote: This PDF is a scanned document with no embedded text layer (text_layer_status: none), so passage text extraction is unavailable."
+			}
+		}
+	}
+
 	messages := []ai.ChatMessage{
 		{Role: "system", Content: systemPrompt},
 	}
@@ -3088,6 +3432,10 @@ func (h *BookHandler) ChatBook(w http.ResponseWriter, r *http.Request) {
 			ChapterTitle:   &title,
 			StartParagraph: c.StartParagraph,
 			EndParagraph:   c.EndParagraph,
+			SourceFormat:   c.SourceFormat,
+			BookFileID:     c.BookFileID,
+			StartPage:      c.StartPage,
+			EndPage:        c.EndPage,
 			Excerpt:        c.Excerpt,
 			Summary:        c.Excerpt,
 		})
@@ -3240,12 +3588,161 @@ func (h *BookHandler) CreateHighlight(w http.ResponseWriter, r *http.Request) {
 		hl.Color = "yellow"
 	}
 
+	hl.Format = strings.ToLower(strings.TrimSpace(hl.Format))
+	if hl.Format == "" {
+		hl.Format = "epub"
+	}
+	if hl.Format != "epub" && hl.Format != "pdf" {
+		writeJSONError(w, http.StatusBadRequest, "Highlight format must be 'epub' or 'pdf'")
+		return
+	}
+	if hl.Format == "pdf" {
+		if hl.PageNumber != nil && *hl.PageNumber < 1 {
+			writeJSONError(w, http.StatusBadRequest, "PDF highlight page_number must be >= 1")
+			return
+		}
+		if hl.Location != nil {
+			locStr := *hl.Location
+			if len(locStr) > 64*1024 {
+				writeJSONError(w, http.StatusBadRequest, "PDF highlight location exceeds 64 KiB maximum")
+				return
+			}
+			if strings.TrimSpace(locStr) != "" {
+				var loc struct {
+					Rects [][]float64 `json:"rects"`
+				}
+				if err := json.Unmarshal([]byte(locStr), &loc); err != nil {
+					writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Invalid PDF highlight location JSON: %v", err))
+					return
+				}
+				for _, rect := range loc.Rects {
+					if len(rect) != 4 {
+						writeJSONError(w, http.StatusBadRequest, "Each PDF highlight rect must have 4 coordinates [left, bottom, right, top]")
+						return
+					}
+					left, bottom, right, top := rect[0], rect[1], rect[2], rect[3]
+					if left < 0 || right > 1 || left >= right || bottom < 0 || top > 1 || bottom >= top {
+						writeJSONError(w, http.StatusBadRequest, "PDF highlight rect coordinates must satisfy 0 <= left < right <= 1 and 0 <= bottom < top <= 1")
+						return
+					}
+				}
+			}
+		}
+	}
+
 	if err := h.repo.CreateHighlight(r.Context(), &hl); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to create highlight: %v", err))
 		return
 	}
 
 	writeJSON(w, http.StatusCreated, hl)
+}
+
+// GetReadingProgress handles GET /api/v1/books/{id}/progress, returning the current user's
+// per-format reading progress for the specified book.
+func (h *BookHandler) GetReadingProgress(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	bookID := r.PathValue("id")
+	if bookID == "" {
+		bookID = extractIDFromPath(r.URL.Path, "books")
+	}
+	if bookID == "" {
+		writeJSONError(w, http.StatusBadRequest, "Book ID required")
+		return
+	}
+
+	userID := ""
+	if u := CurrentUser(r.Context()); u != nil {
+		userID = u.ID
+	}
+
+	rows, err := h.repo.GetReadingProgress(r.Context(), userID, bookID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to get reading progress: %v", err))
+		return
+	}
+	byFormat := make(map[string]*repository.ReadingProgress, len(rows))
+	for _, pr := range rows {
+		byFormat[pr.Format] = pr
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"book_id":             bookID,
+		"progress_by_format":  byFormat,
+		"entries":             rows,
+	})
+}
+
+// UpdateReadingProgress handles POST /api/v1/books/{id}/progress to upsert per-format
+// ('epub' or 'pdf') reading progress for the current user.
+func (h *BookHandler) UpdateReadingProgress(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	bookID := r.PathValue("id")
+	if bookID == "" {
+		bookID = extractIDFromPath(r.URL.Path, "books")
+	}
+	if bookID == "" {
+		writeJSONError(w, http.StatusBadRequest, "Book ID required")
+		return
+	}
+
+	var req struct {
+		Format       string  `json:"format"`
+		FileID       *string `json:"file_id,omitempty"`
+		ChapterIndex *int    `json:"chapter_index,omitempty"`
+		PageNumber   *int    `json:"page_number,omitempty"`
+		TotalPages   *int    `json:"total_pages,omitempty"`
+		Progress     float64 `json:"progress"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Invalid JSON request body: %v", err))
+		return
+	}
+
+	format := strings.ToLower(strings.TrimSpace(req.Format))
+	if format != "epub" && format != "pdf" {
+		writeJSONError(w, http.StatusBadRequest, "format must be 'epub' or 'pdf'")
+		return
+	}
+	if req.Progress < 0 || req.Progress > 1 {
+		writeJSONError(w, http.StatusBadRequest, "progress must be within [0, 1]")
+		return
+	}
+	if req.PageNumber != nil && *req.PageNumber < 1 {
+		writeJSONError(w, http.StatusBadRequest, "page_number must be >= 1")
+		return
+	}
+	if req.TotalPages != nil && *req.TotalPages < 1 {
+		writeJSONError(w, http.StatusBadRequest, "total_pages must be >= 1")
+		return
+	}
+
+	userID := ""
+	if u := CurrentUser(r.Context()); u != nil {
+		userID = u.ID
+	}
+
+	p := &repository.ReadingProgress{
+		BookID:       bookID,
+		UserID:       userID,
+		Format:       format,
+		FileID:       req.FileID,
+		ChapterIndex: req.ChapterIndex,
+		PageNumber:   req.PageNumber,
+		TotalPages:   req.TotalPages,
+		Progress:     req.Progress,
+	}
+	if err := h.repo.UpsertReadingProgress(r.Context(), p); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to save reading progress: %v", err))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, p)
 }
 
 func (h *BookHandler) DeleteHighlight(w http.ResponseWriter, r *http.Request) {
@@ -3381,9 +3878,9 @@ func (h *BookHandler) UpdateBookMetadata(w http.ResponseWriter, r *http.Request)
 		authors = []string{"Unknown"}
 	}
 
-	// 1. Update EPUB package metadata on disk if the file exists
+	// 1. Update EPUB package metadata on disk only if the book's primary file is an EPUB
 	epubPath := h.resolveBookFilePath(book)
-	if epubPath != "" {
+	if epubPath != "" && strings.HasSuffix(strings.ToLower(epubPath), ".epub") {
 		update := epub.MetadataUpdate{
 			Title:          title,
 			Authors:        authors,
@@ -3593,32 +4090,33 @@ func (h *BookHandler) UploadBookCover(w http.ResponseWriter, r *http.Request) {
 		ext = ".webp"
 	}
 
-	// 1. Save cover file adjacent to EPUB in book directory for Audiobookshelf compatibility
-	epubPath := h.resolveBookFilePath(book)
-	var relCoverPath string
-	if epubPath != "" {
-		bookDir := filepath.Dir(epubPath)
-		coverFilename := "cover" + ext
-		fullCoverPath := filepath.Join(bookDir, coverFilename)
-		if err := os.WriteFile(fullCoverPath, coverData, 0644); err == nil {
-			if strings.HasPrefix(fullCoverPath, h.libraryDir) {
-				relCoverPath, _ = filepath.Rel(h.libraryDir, fullCoverPath)
-			}
+	// Route cover persistence through format-aware scanner.PersistBookCover:
+	// PDF-backed books store covers exclusively in /data/covers/<book_id><ext> (zero /library sidecars).
+	files, _ := h.repo.GetBookFilesByBookID(r.Context(), book.ID)
+	hasPDF, _ := resolvePDFFields(book, files)
+	hasEpub := strings.HasSuffix(strings.ToLower(book.FilePath), ".epub")
+	for _, f := range files {
+		if f != nil && (f.FileType == "epub" || strings.HasSuffix(strings.ToLower(f.FilePath), ".epub")) {
+			hasEpub = true
+			break
 		}
+	}
+	isPDFBacked := book.Layout == "pdf" || (hasPDF && !hasEpub)
 
-		// Update internal EPUB cover
+	bookDirRel := filepath.Dir(book.FilePath)
+	persisted, persistErr := scanner.PersistBookCover(h.libraryDir, h.dataDir, book.ID, bookDirRel, isPDFBacked, coverData, ext)
+	if persistErr != nil || persisted == nil {
+		writeJSONError(w, http.StatusInternalServerError, "Failed to persist cover image")
+		return
+	}
+	relCoverPath := *persisted
+
+	// Update internal EPUB cover only when primary file is an EPUB
+	epubPath := h.resolveBookFilePath(book)
+	if epubPath != "" && strings.HasSuffix(strings.ToLower(epubPath), ".epub") {
 		if err := epub.UpdateCover(epubPath, coverData, contentType); err != nil {
 			h.logger.Warn("Failed to update EPUB embedded cover", "book_id", book.ID, "error", err)
 		}
-	}
-
-	// 2. Fallback save in private dataDir/covers/<bookID>.<ext>
-	if relCoverPath == "" {
-		coversDir := filepath.Join(h.dataDir, "covers")
-		_ = os.MkdirAll(coversDir, 0755)
-		fullCoverPath := filepath.Join(coversDir, bookID+ext)
-		_ = os.WriteFile(fullCoverPath, coverData, 0644)
-		relCoverPath = filepath.Join("covers", bookID+ext)
 	}
 
 	book.CoverPath = &relCoverPath

@@ -147,13 +147,7 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
   }
 
   bool _hasEbook(Book book) {
-    return book.spine.isNotEmpty ||
-        !book.isAudiobook ||
-        book.files.any(
-          (f) =>
-              f.fileType == 'epub' ||
-              f.filePath.toLowerCase().endsWith('.epub'),
-        );
+    return book.hasExtractableText;
   }
 
   IconData _resolvePluginActionIcon(String? iconName) {
@@ -186,7 +180,14 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
   void _handleExportMenuSelection(String action, Book book) {
     switch (action) {
       case 'epub':
-        _downloadEpub(book);
+        if (book.isStandalonePdf) {
+          _downloadPrimaryPdf(book);
+        } else {
+          _downloadEpub(book);
+        }
+        return;
+      case 'pdf':
+        _downloadPrimaryPdf(book);
         return;
       case 'markdown':
         _downloadMarkdown(book);
@@ -214,6 +215,25 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
         if (actionDef != null) {
           _runBookPluginAction(plugin, actionDef, book);
         }
+      }
+    }
+  }
+
+  Future<void> _downloadPrimaryPdf(Book book) async {
+    if (_isDownloading) return;
+    setState(() => _isDownloading = true);
+    try {
+      final repo = ref.read(bookRepositoryProvider);
+      await repo.downloadBookPdf(book.id, fileId: book.primaryPdfFile?.id);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to download PDF: $e')),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isDownloading = false);
       }
     }
   }
@@ -294,26 +314,48 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
     }
 
     return [
-      PopupMenuItem<String>(
-        key: const Key('menu_item_download_epub'),
-        value: 'epub',
-        child: Row(
-          children: [
-            Icon(Icons.download_rounded, size: 18, color: colors.ink),
-            const SizedBox(width: AppTokens.space12),
-            Flexible(
-              child: Text(
-                'Download EPUB',
-                style: AppTypography.bodySans(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w500,
-                  color: colors.ink,
+      if (book.hasReadableEpub || !book.hasPdf)
+        PopupMenuItem<String>(
+          key: const Key('menu_item_download_epub'),
+          value: 'epub',
+          child: Row(
+            children: [
+              Icon(Icons.download_rounded, size: 18, color: colors.ink),
+              const SizedBox(width: AppTokens.space12),
+              Flexible(
+                child: Text(
+                  'Download EPUB',
+                  style: AppTypography.bodySans(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w500,
+                    color: colors.ink,
+                  ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
-      ),
+      if (book.hasPdf)
+        PopupMenuItem<String>(
+          key: const Key('menu_item_download_pdf'),
+          value: 'pdf',
+          child: Row(
+            children: [
+              Icon(Icons.picture_as_pdf_outlined, size: 18, color: colors.ink),
+              const SizedBox(width: AppTokens.space12),
+              Flexible(
+                child: Text(
+                  'Download PDF',
+                  style: AppTypography.bodySans(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w500,
+                    color: colors.ink,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       ...pluginMenuItems,
       PopupMenuItem<String>(
         key: const Key('menu_item_download_markdown'),
@@ -543,6 +585,24 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
 
     try {
       final repo = ref.read(bookRepositoryProvider);
+      final isPdf = file.format == 'pdf' ||
+          file.fileType == 'pdf' ||
+          file.filePath.toLowerCase().endsWith('.pdf');
+      if (isPdf) {
+        final launched = await repo.downloadBookPdf(book.id, fileId: file.id);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                launched ? 'Opened $fileName for download' : 'Download canceled',
+              ),
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+        }
+        return;
+      }
+
       final List<int> bytes;
       if (book.files.isEmpty &&
           (file.fileType == 'epub' ||
@@ -731,11 +791,21 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
   }
 
   String _formatBookFormat(Book book) {
-    final hasEpub = book.spine.isNotEmpty || !book.isAudiobook || book.files.any((f) => f.fileType == 'epub' || f.filePath.endsWith('.epub'));
+    final hasEpub = book.hasReadableEpub;
+    final hasPdf = book.hasPdf;
     final hasAudio = _hasAudiobook(book);
     final audioFiles = book.files.where((f) => f.fileType == 'audiobook' || f.filePath.endsWith('.m4a') || f.filePath.endsWith('.m4b') || f.filePath.endsWith('.mp3')).toList();
 
-    if (hasEpub && hasAudio) {
+    if (hasEpub && hasPdf && hasAudio) {
+      return 'EPUB + PDF + Audio';
+    } else if (hasEpub && hasPdf) {
+      return 'Dual (EPUB + PDF)';
+    } else if (hasPdf && hasAudio) {
+      return 'Audiobook + Companion PDF';
+    } else if (book.isStandalonePdf || (hasPdf && !hasEpub && !hasAudio)) {
+      final pages = book.primaryPdfFile?.pageCount;
+      return pages != null && pages > 0 ? 'PDF ($pages pages)' : 'PDF';
+    } else if (hasEpub && hasAudio) {
       if (audioFiles.length > 1) {
         return 'Dual (EPUB + ${audioFiles.length} Audio Files)';
       }
@@ -1145,24 +1215,71 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
               ),
             ),
             const SizedBox(height: AppTokens.space8),
+            if (book.hasReadableEpub)
+              SizedBox(
+                width: double.infinity,
+                height: AppTokens.minTouchTarget,
+                child: OutlinedButton.icon(
+                  key: const Key('read_hero_button'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: colors.ink,
+                    side: BorderSide(color: colors.border),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(AppTokens.radiusMd),
+                    ),
+                  ),
+                  icon: const Icon(Icons.menu_book_rounded, size: 20),
+                  label: Text(
+                    book.readingProgress > 0 ? 'Resume Reading' : 'Read EPUB',
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  onPressed: () => context.go('/books/${book.id}/read?format=epub'),
+                ),
+              ),
+            if (book.hasPdf) ...[
+              if (book.hasReadableEpub) const SizedBox(height: AppTokens.space8),
+              SizedBox(
+                width: double.infinity,
+                height: AppTokens.minTouchTarget,
+                child: OutlinedButton.icon(
+                  key: book.hasReadableEpub
+                      ? const Key('read_pdf_hero_button')
+                      : const Key('open_companion_pdf_button'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: colors.ink,
+                    side: BorderSide(color: colors.border),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(AppTokens.radiusMd),
+                    ),
+                  ),
+                  icon: const Icon(Icons.picture_as_pdf_outlined, size: 20),
+                  label: Text(
+                    book.hasReadableEpub ? 'Read PDF' : 'Open Companion PDF',
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  onPressed: () => context.go('/books/${book.id}/read?format=pdf'),
+                ),
+              ),
+            ],
+          ] else if (book.isStandalonePdf) ...[
             SizedBox(
               width: double.infinity,
               height: AppTokens.minTouchTarget,
-              child: OutlinedButton.icon(
+              child: FilledButton.icon(
                 key: const Key('read_hero_button'),
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: colors.ink,
-                  side: BorderSide(color: colors.border),
+                style: FilledButton.styleFrom(
+                  backgroundColor: colors.accentPrimary,
+                  foregroundColor: colors.onAccent,
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(AppTokens.radiusMd),
                   ),
                 ),
-                icon: const Icon(Icons.menu_book_rounded, size: 20),
+                icon: const Icon(Icons.picture_as_pdf_outlined, size: 20),
                 label: Text(
-                  book.readingProgress > 0 ? 'Resume Reading' : 'Read EPUB',
+                  book.readingProgress > 0 ? 'Resume PDF' : 'Read PDF',
                   style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
-                onPressed: () => context.go('/books/${book.id}/read'),
+                onPressed: () => context.go('/books/${book.id}/read?format=pdf'),
               ),
             ),
           ] else ...[
@@ -1180,12 +1297,37 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
                 ),
                 icon: const Icon(Icons.menu_book_rounded, size: 20),
                 label: Text(
-                  book.readingProgress > 0 ? 'Resume Reading' : 'Start Reading',
+                  book.readingProgress > 0
+                      ? 'Resume Reading'
+                      : (book.hasPdf ? 'Read EPUB' : 'Start Reading'),
                   style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
                 onPressed: () => context.go('/books/${book.id}/read'),
               ),
             ),
+            if (book.hasPdf) ...[
+              const SizedBox(height: AppTokens.space8),
+              SizedBox(
+                width: double.infinity,
+                height: AppTokens.minTouchTarget,
+                child: OutlinedButton.icon(
+                  key: const Key('read_pdf_hero_button'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: colors.ink,
+                    side: BorderSide(color: colors.border),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(AppTokens.radiusMd),
+                    ),
+                  ),
+                  icon: const Icon(Icons.picture_as_pdf_outlined, size: 20),
+                  label: const Text(
+                    'Read PDF',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  onPressed: () => context.go('/books/${book.id}/read?format=pdf'),
+                ),
+              ),
+            ],
           ],
           const SizedBox(height: AppTokens.space8),
           SizedBox(
@@ -1268,15 +1410,24 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
                 style: TextStyle(fontWeight: FontWeight.w600),
               ),
               onPressed: () {
-                final ceilingChapter = book.readingProgress <= 0
-                    ? 0
-                    : (book.spine.isEmpty
-                        ? 1
-                        : book
-                            .spine[((book.readingProgress.clamp(0.0, 1.0)) *
-                                    (book.spine.length - 1))
-                                .round()]
-                            .chapterIndex);
+                int ceilingChapter;
+                if (book.readingProgress <= 0) {
+                  ceilingChapter = 0;
+                } else if (book.spine.isNotEmpty) {
+                  ceilingChapter = book
+                      .spine[((book.readingProgress.clamp(0.0, 1.0)) *
+                              (book.spine.length - 1))
+                          .round()]
+                      .chapterIndex;
+                } else if (book.chapters.isNotEmpty) {
+                  ceilingChapter = book
+                      .chapters[((book.readingProgress.clamp(0.0, 1.0)) *
+                              (book.chapters.length - 1))
+                          .round()]
+                      .chapterIndex;
+                } else {
+                  ceilingChapter = 1;
+                }
                 showPreviouslyOnSheet(
                   context,
                   bookId: book.id,
@@ -1461,7 +1612,17 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
       return book.files;
     }
     final List<BookFile> list = [];
-    if (book.fileSizeBytes != null || !book.isAudiobook) {
+    if (book.isStandalonePdf) {
+      list.add(BookFile(
+        id: '${book.id}_pdf',
+        bookId: book.id,
+        fileType: 'pdf',
+        filePath: book.filePath ?? '${book.title}.pdf',
+        fileSizeBytes: book.fileSizeBytes ?? 0,
+        mimeType: 'application/pdf',
+        textLayerStatus: book.textLayerStatus,
+      ));
+    } else if (book.fileSizeBytes != null || !book.isAudiobook) {
       list.add(BookFile(
         id: '${book.id}_epub',
         bookId: book.id,
@@ -1541,9 +1702,13 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
           separatorBuilder: (context, index) => const SizedBox(height: 8),
           itemBuilder: (context, index) {
             final f = files[index];
-            final isAudio = f.fileType == 'audiobook' || f.filePath.endsWith('.m4a') || f.filePath.endsWith('.m4b') || f.filePath.endsWith('.mp3');
-            final isEpub = f.fileType == 'epub' || f.filePath.endsWith('.epub');
-            final isPdf = f.fileType == 'pdf' || f.filePath.endsWith('.pdf');
+            final lowerPath = f.filePath.toLowerCase();
+            final isAudio = f.fileType == 'audiobook' || lowerPath.endsWith('.m4a') || lowerPath.endsWith('.m4b') || lowerPath.endsWith('.mp3');
+            final isEpub = f.fileType == 'epub' || lowerPath.endsWith('.epub');
+            final isPdf = f.format == 'pdf' || f.fileType == 'pdf' || lowerPath.endsWith('.pdf');
+            final isScannedPdf = isPdf &&
+                (f.textLayerStatus == 'none' ||
+                    (f.textLayerStatus == null && book.textLayerStatus == 'none'));
 
             Color badgeColor;
             Color badgeTextColor;
@@ -1612,6 +1777,25 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
                                 ),
                               ),
                             ),
+                            if (isScannedPdf) ...[
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                decoration: BoxDecoration(
+                                  color: colors.surface,
+                                  borderRadius: BorderRadius.circular(AppTokens.radiusSm),
+                                  border: Border.all(color: colors.border),
+                                ),
+                                child: Text(
+                                  'Scanned PDF',
+                                  style: AppTypography.mono(
+                                    fontSize: 9,
+                                    fontWeight: FontWeight.w600,
+                                    color: colors.mutedInk,
+                                  ),
+                                ),
+                              ),
+                            ],
                             const SizedBox(width: 8),
                             Expanded(
                               child: Text(
@@ -1634,7 +1818,7 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
                               : isEpub
                                   ? '${_formatFileSize(f.fileSizeBytes)} • ${book.isFixedLayout ? 'Fixed-Layout EPUB3' : 'Reflowable EPUB3'}'
                                   : isPdf
-                                      ? '${_formatFileSize(f.fileSizeBytes)} • Fixed Layout PDF'
+                                      ? '${_formatFileSize(f.fileSizeBytes)}${f.pageCount != null && f.pageCount! > 0 ? ' • ${f.pageCount} pages' : ''} • PDF'
                                       : '${_formatFileSize(f.fileSizeBytes)} • 2:3 Cover Artwork',
                           style: AppTypography.mono(fontSize: 11, color: colors.mutedInk),
                         ),
@@ -1663,10 +1847,37 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
                         visualDensity: VisualDensity.compact,
                         padding: const EdgeInsets.symmetric(horizontal: 12),
                       ),
-                      onPressed: () => context.go('/books/${book.id}/read'),
+                      onPressed: () => context.go('/books/${book.id}/read?format=epub'),
                       child: const Text('Read', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
                     )
-                  else
+                  else if (isPdf) ...[
+                    FilledButton(
+                      key: Key('read_file_button_$index'),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: colors.accentPrimary,
+                        foregroundColor: colors.onAccent,
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                      ),
+                      onPressed: () => context.go(
+                        '/books/${book.id}/read?format=pdf&fileId=${Uri.encodeComponent(f.id)}',
+                      ),
+                      child: const Text('Read', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                    ),
+                    const SizedBox(width: AppTokens.space4),
+                    OutlinedButton(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: colors.ink,
+                        side: BorderSide(color: colors.border),
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                      ),
+                      onPressed: _busyFileIds.contains(f.id)
+                          ? null
+                          : () => _downloadBookFile(book, f),
+                      child: const Text('Export', style: TextStyle(fontSize: 11)),
+                    ),
+                  ] else
                     OutlinedButton(
                       style: OutlinedButton.styleFrom(
                         foregroundColor: colors.ink,
@@ -2076,12 +2287,30 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
     );
   }
 
+  String _buildPdfPageRoute({String? bookFileId, int? pageNumber}) {
+    final params = <String>['format=pdf'];
+    if (bookFileId != null && bookFileId.isNotEmpty) {
+      params.add('fileId=${Uri.encodeComponent(bookFileId)}');
+    }
+    if (pageNumber != null && pageNumber > 0) {
+      params.add('page=$pageNumber');
+    }
+    return '/books/${widget.bookId}/read?${params.join('&')}';
+  }
+
   Widget _buildHighlightCard(BuildContext context, Highlight hl) {
     final colors = ShelfdColors.of(context);
+    final isPdf = hl.format == 'pdf';
+    final pdfPage = hl.pageNumber ?? hl.pdfLocation?.page;
     return BentoCard(
       padding: const EdgeInsets.all(AppTokens.space16),
       onTap: () {
-        if (hl.chapterId != null && hl.chapterId!.isNotEmpty) {
+        if (isPdf) {
+          context.go(_buildPdfPageRoute(
+            bookFileId: hl.bookFileId,
+            pageNumber: pdfPage,
+          ));
+        } else if (hl.chapterId != null && hl.chapterId!.isNotEmpty) {
           context.go('/books/${widget.bookId}/read/${hl.chapterId}');
         } else {
           context.go('/books/${widget.bookId}/read');
@@ -2122,9 +2351,11 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
                 ],
                 const SizedBox(height: AppTokens.space8),
                 Text(
-                  hl.createdAt != null
-                      ? 'Highlighted on ${hl.createdAt!.month}/${hl.createdAt!.day}/${hl.createdAt!.year}'
-                      : 'Highlighted quote',
+                  isPdf && pdfPage != null
+                      ? 'PDF • Page $pdfPage'
+                      : (hl.createdAt != null
+                          ? 'Highlighted on ${hl.createdAt!.month}/${hl.createdAt!.day}/${hl.createdAt!.year}'
+                          : 'Highlighted quote'),
                   style: AppTypography.mono(fontSize: 11, color: colors.mutedInk),
                 ),
               ],
@@ -2145,11 +2376,17 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
   Widget _buildBookmarkCard(BuildContext context, Bookmark bm) {
     final colors = ShelfdColors.of(context);
     final percent = (bm.progress * 100).toInt();
+    final isPdf = bm.format == 'pdf';
 
     return BentoCard(
       padding: const EdgeInsets.all(AppTokens.space16),
       onTap: () {
-        if (bm.chapterId != null && bm.chapterId!.isNotEmpty) {
+        if (isPdf) {
+          context.go(_buildPdfPageRoute(
+            bookFileId: bm.bookFileId,
+            pageNumber: bm.pageNumber,
+          ));
+        } else if (bm.chapterId != null && bm.chapterId!.isNotEmpty) {
           context.go('/books/${widget.bookId}/read/${bm.chapterId}');
         } else {
           context.go('/books/${widget.bookId}/read');
@@ -2174,7 +2411,9 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
                 ),
                 const SizedBox(height: AppTokens.space4),
                 Text(
-                  '$percent% completed',
+                  isPdf && bm.pageNumber != null
+                      ? 'PDF • Page ${bm.pageNumber}'
+                      : '$percent% completed',
                   style: AppTypography.mono(fontSize: 11, color: colors.mutedInk),
                 ),
               ],
@@ -2599,6 +2838,12 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
   }
 
   String _formatCitationLabel(BookCitation cit) {
+    if (cit.sourceFormat == 'pdf' && cit.startPage != null) {
+      if (cit.endPage != null && cit.endPage! > cit.startPage!) {
+        return 'PDF • pp. ${cit.startPage}–${cit.endPage}';
+      }
+      return 'PDF • Page ${cit.startPage}';
+    }
     final title = cit.chapterTitle != null && cit.chapterTitle!.isNotEmpty
         ? 'Ch. ${cit.chapterIndex}: ${cit.chapterTitle}'
         : 'Chapter ${cit.chapterIndex}';
@@ -2621,14 +2866,21 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
       ),
       builder: (bottomSheetContext) {
         final sheetColors = ShelfdColors.of(bottomSheetContext);
+        final isPdf = cit.sourceFormat == 'pdf';
         final title = cit.chapterTitle != null && cit.chapterTitle!.isNotEmpty
             ? cit.chapterTitle!
-            : 'Chapter ${cit.chapterIndex}';
-        final paraLabel = cit.startParagraph != null
-            ? (cit.startParagraph == cit.endParagraph
-                ? 'Paragraph ${cit.startParagraph}'
-                : 'Paragraphs ${cit.startParagraph}–${cit.endParagraph}')
-            : null;
+            : (isPdf && cit.startPage != null
+                ? 'PDF • Page ${cit.startPage}'
+                : 'Chapter ${cit.chapterIndex}');
+        final paraLabel = isPdf && cit.startPage != null
+            ? (cit.endPage != null && cit.endPage! > cit.startPage!
+                ? 'Pages ${cit.startPage}–${cit.endPage}'
+                : 'Page ${cit.startPage}')
+            : (cit.startParagraph != null
+                ? (cit.startParagraph == cit.endParagraph
+                    ? 'Paragraph ${cit.startParagraph}'
+                    : 'Paragraphs ${cit.startParagraph}–${cit.endParagraph}')
+                : null);
 
         final previewText = (cit.excerpt != null && cit.excerpt!.isNotEmpty)
             ? cit.excerpt!
@@ -2643,7 +2895,11 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
               children: [
                 Row(
                   children: [
-                    Icon(Icons.menu_book, size: 20, color: sheetColors.accentPrimary),
+                    Icon(
+                      isPdf ? Icons.picture_as_pdf_outlined : Icons.menu_book,
+                      size: 20,
+                      color: sheetColors.accentPrimary,
+                    ),
                     const SizedBox(width: AppTokens.space8),
                     Expanded(
                       child: Text(
@@ -2697,10 +2953,21 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
                       ),
                     ),
                     icon: const Icon(Icons.auto_stories, size: 16),
-                    label: const Text('Read in Reader'),
+                    label: Text(
+                      isPdf && cit.startPage != null
+                          ? 'Open PDF at Page ${cit.startPage}'
+                          : 'Read in Reader',
+                    ),
                     onPressed: () {
                       Navigator.of(bottomSheetContext).pop();
-                      context.go('/books/${widget.bookId}/read/${cit.chapterIndex}');
+                      if (isPdf) {
+                        context.go(_buildPdfPageRoute(
+                          bookFileId: cit.bookFileId,
+                          pageNumber: cit.startPage,
+                        ));
+                      } else {
+                        context.go('/books/${widget.bookId}/read/${cit.chapterIndex}');
+                      }
                     },
                   ),
                 ),

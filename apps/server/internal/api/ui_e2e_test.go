@@ -990,13 +990,17 @@ func TestTactileScriptorium_Tier1_FeatureCoverage(t *testing.T) {
 
 	t.Run("F08_T1_04_ReaderViewTypographyAndKindleToolbar", func(t *testing.T) {
 		reader := readAppFile(t, "lib/ui/features/reader/reader_view.dart")
+		toolbar := readAppFile(t, "lib/ui/features/reader/shared/kindle_selection_toolbar.dart")
 		hlModel := readAppFile(t, "lib/data/models/highlight.dart")
 		assertContainsAll(t, "reader_view.dart", reader,
 			"class ReaderView",
-			"class KindleSelectionToolbar",
+			"export 'shared/kindle_selection_toolbar.dart';",
 			"Table of Contents",
 			"Bone", "Sepia", "Dark OLED",
 			"Serif", "Sans",
+		)
+		assertContainsAll(t, "kindle_selection_toolbar.dart", toolbar,
+			"class KindleSelectionToolbar",
 		)
 		assertContainsAll(t, "highlight.dart", hlModel,
 			"enum KindleHighlightColor",
@@ -2237,9 +2241,9 @@ func TestTactileScriptorium_Tier2_BoundaryAndCornerCases(t *testing.T) {
 		review := readAppFile(t, "lib/ui/features/upload/upload_review_dialog.dart")
 		uploads := readAppFile(t, "lib/ui/features/upload/uploads_view.dart")
 		uploadModel := readAppFile(t, "lib/data/models/upload_job.dart")
-		assertContainsAll(t, "upload_review_dialog.dart", review, "/library/", "sanitizePathSegment")
-		assertContainsAll(t, "uploads_view.dart", uploads, "/library/", "sanitizePathSegment")
-		assertContainsAll(t, "upload_job.dart", uploadModel, "sanitizePathSegment", "replaceAll")
+		assertContainsAll(t, "upload_review_dialog.dart", review, "formatDestinationPreview")
+		assertContainsAll(t, "uploads_view.dart", uploads, "formatDestinationPreview")
+		assertContainsAll(t, "upload_job.dart", uploadModel, "/library/", "sanitizePathSegment", "replaceAll")
 	})
 
 	t.Run("F10_T2_05_DesktopAndMobileInspectorParityContract", func(t *testing.T) {

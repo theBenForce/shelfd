@@ -73,6 +73,32 @@ void main() {
       expect(updated.excerpt, 'Call me Ishmael.');
       expect(updated.summary, 'Opening chapter.');
     });
+
+    test('parses and serializes PDF page citation metadata', () {
+      final json = {
+        'chapter_id': 'chap-pdf-2',
+        'chapter_index': 2,
+        'chapter_title': 'Architecture',
+        'source_format': 'pdf',
+        'book_file_id': 'file-pdf-1',
+        'start_page': 14,
+        'end_page': 16,
+        'excerpt': 'Pipeline overview.',
+        'summary': 'Pipeline overview.',
+      };
+
+      final citation = BookCitation.fromJson(json);
+      expect(citation.sourceFormat, 'pdf');
+      expect(citation.bookFileId, 'file-pdf-1');
+      expect(citation.startPage, 14);
+      expect(citation.endPage, 16);
+
+      final out = citation.toJson();
+      expect(out['source_format'], 'pdf');
+      expect(out['book_file_id'], 'file-pdf-1');
+      expect(out['start_page'], 14);
+      expect(out['end_page'], 16);
+    });
   });
 
   group('BookChatResponse Tests', () {

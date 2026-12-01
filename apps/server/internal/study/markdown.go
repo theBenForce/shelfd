@@ -77,8 +77,13 @@ func BuildMarkdownVaultZip(bookTitle string, concepts []StudyConcept, cards []St
 	if len(indexed) > 0 {
 		readme.WriteString("## Key Concepts\n\n")
 		for _, ic := range indexed {
-			fmt.Fprintf(&readme, "- [[concepts/%s|%s]] (Chapter %d, ¶%d–%d)\n",
-				ic.slug, ic.concept.Title, ic.concept.ChapterIndex, ic.concept.StartParagraph, ic.concept.EndParagraph)
+			if pageCite := formatStudyPageCite(ic.concept.StartPage, ic.concept.EndPage); pageCite != "" {
+				fmt.Fprintf(&readme, "- [[concepts/%s|%s]] (Chapter %d, %s)\n",
+					ic.slug, ic.concept.Title, ic.concept.ChapterIndex, pageCite)
+			} else {
+				fmt.Fprintf(&readme, "- [[concepts/%s|%s]] (Chapter %d, ¶%d–%d)\n",
+					ic.slug, ic.concept.Title, ic.concept.ChapterIndex, ic.concept.StartParagraph, ic.concept.EndParagraph)
+			}
 		}
 	}
 
@@ -95,11 +100,21 @@ func BuildMarkdownVaultZip(bookTitle string, concepts []StudyConcept, cards []St
 		fmt.Fprintf(&sb, "chapter_index: %d\n", c.ChapterIndex)
 		fmt.Fprintf(&sb, "start_paragraph: %d\n", c.StartParagraph)
 		fmt.Fprintf(&sb, "end_paragraph: %d\n", c.EndParagraph)
+		if c.StartPage != nil && *c.StartPage > 0 {
+			fmt.Fprintf(&sb, "start_page: %d\n", *c.StartPage)
+		}
+		if c.EndPage != nil && *c.EndPage > 0 {
+			fmt.Fprintf(&sb, "end_page: %d\n", *c.EndPage)
+		}
 		sb.WriteString("---\n\n")
 
 		fmt.Fprintf(&sb, "# %s\n\n", c.Title)
 		fmt.Fprintf(&sb, "%s\n\n", c.Summary)
-		fmt.Fprintf(&sb, "Source: [[%s|Chapter %d]] (¶%d–%d)\n", chapterNoteName(c.ChapterIndex), c.ChapterIndex, c.StartParagraph, c.EndParagraph)
+		if pageCite := formatStudyPageCite(c.StartPage, c.EndPage); pageCite != "" {
+			fmt.Fprintf(&sb, "Source: [[%s|Chapter %d]] (%s)\n", chapterNoteName(c.ChapterIndex), c.ChapterIndex, pageCite)
+		} else {
+			fmt.Fprintf(&sb, "Source: [[%s|Chapter %d]] (¶%d–%d)\n", chapterNoteName(c.ChapterIndex), c.ChapterIndex, c.StartParagraph, c.EndParagraph)
+		}
 
 		if len(c.RelatedConcepts) > 0 {
 			sb.WriteString("\n## Related Concepts\n\n")

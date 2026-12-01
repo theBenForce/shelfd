@@ -75,22 +75,51 @@ class StudyDeckExportDialog extends StatefulWidget {
 }
 
 class _StudyDeckExportDialogState extends State<StudyDeckExportDialog> {
+  static const int maxPdfSections = 5;
+
   StudyDeckFormat _selectedFormat = StudyDeckFormat.apkg;
   late final List<SpineItem> _chapters;
+  late final bool _isPdfCapApplied;
   late Set<int> _selectedChapterIndices;
 
   @override
   void initState() {
     super.initState();
-    _chapters = widget.book.isFixedLayout && widget.book.namedSpine.isNotEmpty
-        ? widget.book.namedSpine
-        : widget.book.spine;
-    _selectedChapterIndices = _chapters.map((c) => c.chapterIndex).toSet();
+    final hasPdfChapters = widget.book.isStandalonePdf ||
+        widget.book.chapters.any((c) => c.sourceFormat == 'pdf');
+    if (widget.book.spine.isNotEmpty && !widget.book.isStandalonePdf) {
+      _chapters = widget.book.isFixedLayout && widget.book.namedSpine.isNotEmpty
+          ? widget.book.namedSpine
+          : widget.book.spine;
+    } else if (widget.book.chapters.isNotEmpty) {
+      _chapters = widget.book.chapters
+          .map(
+            (c) => SpineItem(
+              id: c.id,
+              bookId: c.bookId,
+              chapterIndex: c.chapterIndex,
+              title: c.title,
+              href: c.href,
+            ),
+          )
+          .toList();
+    } else {
+      _chapters = widget.book.spine;
+    }
+    _isPdfCapApplied = hasPdfChapters;
+    final initialIterable = _isPdfCapApplied
+        ? _chapters.take(maxPdfSections)
+        : _chapters;
+    _selectedChapterIndices =
+        initialIterable.map((c) => c.chapterIndex).toSet();
   }
 
   void _selectAll() {
     setState(() {
-      _selectedChapterIndices = _chapters.map((c) => c.chapterIndex).toSet();
+      final target = _isPdfCapApplied
+          ? _chapters.take(maxPdfSections)
+          : _chapters;
+      _selectedChapterIndices = target.map((c) => c.chapterIndex).toSet();
     });
   }
 
@@ -103,6 +132,10 @@ class _StudyDeckExportDialogState extends State<StudyDeckExportDialog> {
   void _toggleChapter(int chapterIndex, bool selected) {
     setState(() {
       if (selected) {
+        if (_isPdfCapApplied &&
+            _selectedChapterIndices.length >= maxPdfSections) {
+          return;
+        }
         _selectedChapterIndices.add(chapterIndex);
       } else {
         _selectedChapterIndices.remove(chapterIndex);

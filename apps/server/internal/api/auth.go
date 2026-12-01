@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -664,7 +665,23 @@ func (h *AuthHandler) MintBookMediaToken(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	jwtStr, expiresAt, err := GenerateCastMediaJWT(user.ID, user.Username, bookID, h.jwtSecret, bookMediaTokenTTL)
+	ttl := bookMediaTokenTTL
+	if r.Body != nil {
+		var req struct {
+			TTLSeconds int `json:"ttl_seconds"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err == nil && req.TTLSeconds > 0 {
+			sec := req.TTLSeconds
+			if sec < 60 {
+				sec = 60
+			} else if sec > 7200 {
+				sec = 7200
+			}
+			ttl = time.Duration(sec) * time.Second
+		}
+	}
+
+	jwtStr, expiresAt, err := GenerateCastMediaJWT(user.ID, user.Username, bookID, h.jwtSecret, ttl)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "Failed to mint book media token")
 		return

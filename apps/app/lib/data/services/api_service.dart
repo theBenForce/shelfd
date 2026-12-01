@@ -13,6 +13,7 @@ import '../models/duplicate_group.dart';
 import '../models/genre.dart';
 import '../models/highlight.dart';
 import '../models/queue_status.dart';
+import '../models/reading_progress.dart';
 import '../models/recap.dart';
 import '../models/search_result.dart';
 import '../models/metadata_search_result.dart';
@@ -24,6 +25,7 @@ import '../models/plugin.dart';
 import '../models/upload_job.dart';
 import '../models/user.dart';
 import '../utils/url_normalizer.dart';
+import '../../platform/upload_stream.dart';
 
 class ApiException implements Exception {
   final int statusCode;
@@ -424,12 +426,18 @@ class ApiService {
     );
   }
 
-  Future<BookMediaToken> mintBookMediaToken(String bookId) async {
+  Future<BookMediaToken> mintBookMediaToken(
+    String bookId, {
+    int? ttlSeconds,
+  }) async {
     final encoded = Uri.encodeComponent(bookId);
+    final body = <String, dynamic>{
+      if (ttlSeconds != null) 'ttl_seconds': ttlSeconds,
+    };
     final response = await client.post(
       _uri('/api/v1/books/$encoded/media-token'),
       headers: _headers(),
-      body: jsonEncode(const <String, dynamic>{}),
+      body: jsonEncode(body),
     );
     _checkResponse(response);
     final data = jsonDecode(response.body) as Map<String, dynamic>;
@@ -564,11 +572,91 @@ class ApiService {
     return _uri('/api/v1/audiobooks/$bookId/stream').toString();
   }
 
-  String getBookFileStreamUrl(String bookId, String fileId) {
-    if (_isWeb && token != null && token!.isNotEmpty) {
-      return _uri('/api/v1/books/$bookId/files/$fileId/stream', {'token': token!}).toString();
+  String getBookFileStreamUrl(
+    String bookId,
+    String fileId, {
+    bool includeQueryToken = true,
+  }) {
+    final encodedBookId = Uri.encodeComponent(bookId);
+    final encodedFileId = Uri.encodeComponent(fileId);
+    if (includeQueryToken && _isWeb && token != null && token!.isNotEmpty) {
+      return _uri(
+        '/api/v1/books/$encodedBookId/files/$encodedFileId/stream',
+        {'token': token!},
+      ).toString();
     }
-    return _uri('/api/v1/books/$bookId/files/$fileId/stream').toString();
+    return _uri('/api/v1/books/$encodedBookId/files/$encodedFileId/stream').toString();
+  }
+
+  String getBookFileDownloadUrl(
+    String bookId,
+    String fileId, {
+    String? mediaToken,
+  }) {
+    final encodedBookId = Uri.encodeComponent(bookId);
+    final encodedFileId = Uri.encodeComponent(fileId);
+    if (mediaToken != null && mediaToken.isNotEmpty) {
+      return _uri(
+        '/api/v1/books/$encodedBookId/files/$encodedFileId/download',
+        {'token': mediaToken},
+      ).toString();
+    }
+    if (_isWeb && token != null && token!.isNotEmpty) {
+      return _uri(
+        '/api/v1/books/$encodedBookId/files/$encodedFileId/download',
+        {'token': token!},
+      ).toString();
+    }
+    return _uri('/api/v1/books/$encodedBookId/files/$encodedFileId/download').toString();
+  }
+
+  Future<BookReadingProgress> getReadingProgress(
+    String bookId, {
+    String format = 'epub',
+  }) async {
+    final encoded = Uri.encodeComponent(bookId);
+    final response = await client.get(
+      _uri('/api/v1/books/$encoded/progress', {'format': format}),
+      headers: _headers(),
+    );
+    _checkResponse(response);
+    final data = jsonDecode(response.body) as Map<String, dynamic>;
+    final byFormat = data['progress_by_format'];
+    if (byFormat is Map<String, dynamic>) {
+      final entry = byFormat[format];
+      if (entry is Map<String, dynamic>) {
+        return BookReadingProgress.fromJson(entry);
+      }
+      return BookReadingProgress(format: format, progress: 0.0);
+    }
+    return BookReadingProgress.fromJson(data);
+  }
+
+  Future<BookReadingProgress> saveReadingProgress(
+    String bookId, {
+    required String format,
+    String? fileId,
+    int? chapterIndex,
+    int? pageNumber,
+    int? totalPages,
+    required double progress,
+  }) async {
+    final encoded = Uri.encodeComponent(bookId);
+    final response = await client.post(
+      _uri('/api/v1/books/$encoded/progress'),
+      headers: _headers(),
+      body: jsonEncode({
+        'format': format,
+        if (fileId != null && fileId.isNotEmpty) 'file_id': fileId,
+        if (chapterIndex != null) 'chapter_index': chapterIndex,
+        if (pageNumber != null) 'page_number': pageNumber,
+        if (totalPages != null) 'total_pages': totalPages,
+        'progress': progress,
+      }),
+    );
+    _checkResponse(response);
+    final data = jsonDecode(response.body) as Map<String, dynamic>;
+    return BookReadingProgress.fromJson(data);
   }
 
   String resolveMediaStreamUrl(String pathOrUrl) {
@@ -622,7 +710,10 @@ class ApiService {
     _checkResponse(response, allowStatuses: const <int>{404});
   }
 
-  String getBookDownloadUrl(String bookId) {
+  String getBookDownloadUrl(String bookId, {String? mediaToken}) {
+    if (mediaToken != null && mediaToken.isNotEmpty) {
+      return _uri('/api/v1/books/$bookId/download', {'token': mediaToken}).toString();
+    }
     if (_isWeb && token != null && token!.isNotEmpty) {
       return _uri('/api/v1/books/$bookId/download', {'token': token!}).toString();
     }
@@ -954,6 +1045,10 @@ class ApiService {
     required String title,
     double progress = 0.0,
     String? chapterId,
+    String? format,
+    String? bookFileId,
+    int? pageNumber,
+    String? location,
   }) async {
     final response = await client.post(
       _uri('/api/v1/books/$bookId/bookmarks'),
@@ -962,6 +1057,11 @@ class ApiService {
         'title': title,
         'progress': progress,
         if (chapterId != null && chapterId.isNotEmpty) 'chapter_id': chapterId,
+        if (format != null && format.isNotEmpty) 'format': format,
+        if (bookFileId != null && bookFileId.isNotEmpty)
+          'book_file_id': bookFileId,
+        if (pageNumber != null) 'page_number': pageNumber,
+        if (location != null && location.isNotEmpty) 'location': location,
       }),
     );
     _checkResponse(response);
@@ -995,6 +1095,9 @@ class ApiService {
     int? startParagraph,
     int? endParagraph,
     String? location,
+    String? format,
+    String? bookFileId,
+    int? pageNumber,
   }) async {
     final response = await client.post(
       _uri('/api/v1/books/$bookId/highlights'),
@@ -1009,6 +1112,10 @@ class ApiService {
         'start_paragraph': ?startParagraph,
         'end_paragraph': ?endParagraph,
         if (location != null && location.isNotEmpty) 'location': location,
+        if (format != null && format.isNotEmpty) 'format': format,
+        if (bookFileId != null && bookFileId.isNotEmpty)
+          'book_file_id': bookFileId,
+        if (pageNumber != null) 'page_number': pageNumber,
       }),
     );
     _checkResponse(response);
@@ -1105,48 +1212,64 @@ class ApiService {
     _checkResponse(response);
   }
 
-  Future<StagedUploadJob> stageUploadBook({
+  Future<StagedUploadJob> stageUploadBookStream({
     required String filename,
-    required List<int> bytes,
+    Stream<List<int>> Function()? openRead,
+    Future<int> Function()? length,
+    Object? webBlob,
+    List<int>? bytes,
     String? coverFilename,
     List<int>? coverBytes,
+    Object? coverWebBlob,
+    void Function(int sent, int total)? onProgress,
   }) async {
     final uri = _uri('/api/v1/books/upload/stage');
-    final request = http.MultipartRequest('POST', uri);
-    if (token != null && token!.isNotEmpty) {
-      request.headers['Authorization'] = 'Bearer $token';
-    }
-    request.files.add(
-      http.MultipartFile.fromBytes(
-        'file',
-        bytes,
-        filename: filename,
-      ),
+    final result = await uploadMultipartStream(
+      uri: uri,
+      filename: filename,
+      token: token,
+      openRead: openRead,
+      length: length,
+      webBlob: webBlob,
+      bytes: bytes,
+      coverFilename: coverFilename,
+      coverBytes: coverBytes,
+      coverWebBlob: coverWebBlob,
+      client: client,
+      onProgress: onProgress,
     );
-    if (coverBytes != null && coverBytes.isNotEmpty) {
-      request.files.add(
-        http.MultipartFile.fromBytes(
-          'cover',
-          coverBytes,
-          filename: coverFilename ?? 'cover.jpg',
-        ),
-      );
-    }
-
-    final streamedResponse = await client.send(request);
-    final response = await http.Response.fromStream(streamedResponse);
+    final response = http.Response(result.body, result.statusCode);
     _checkResponse(response);
     final data = jsonDecode(response.body) as Map<String, dynamic>;
     return StagedUploadJob.fromJson(data);
   }
 
-  Future<Book> commitUploadJob(String jobId, StagedMetadata metadata) async {
+  Future<StagedUploadJob> stageUploadBook({
+    required String filename,
+    required List<int> bytes,
+    String? coverFilename,
+    List<int>? coverBytes,
+    void Function(int sent, int total)? onProgress,
+  }) async {
+    return stageUploadBookStream(
+      filename: filename,
+      bytes: bytes,
+      coverFilename: coverFilename,
+      coverBytes: coverBytes,
+      onProgress: onProgress,
+    );
+  }
+
+  Future<Book?> commitUploadJob(String jobId, StagedMetadata metadata) async {
     final response = await client.post(
       _uri('/api/v1/books/upload/jobs/$jobId/commit'),
       headers: _headers(),
       body: jsonEncode(metadata.toJson()),
     );
     _checkResponse(response);
+    if (response.statusCode == 202) {
+      return null;
+    }
     final data = jsonDecode(response.body) as Map<String, dynamic>;
     return Book.fromJson(data, baseUrl: baseUrl);
   }

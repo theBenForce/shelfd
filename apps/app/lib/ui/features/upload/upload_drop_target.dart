@@ -50,6 +50,8 @@ class _ShelfdDropTargetState extends ConsumerState<ShelfdDropTarget> {
             droppedBooks.add(PickedEpubFile(
               name: item.name,
               path: item.path.isNotEmpty ? item.path : null,
+              openRead: () => item.openRead(),
+              length: () => item.length(),
               readBytes: () => item.readAsBytes(),
             ));
           } else if (isSupportedCover(item.name)) {
@@ -66,7 +68,7 @@ class _ShelfdDropTargetState extends ConsumerState<ShelfdDropTarget> {
         if (pickedList.isEmpty) {
           if (context.mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('No valid ebook or audiobook files detected in dropped items')),
+              const SnackBar(content: Text('No valid ebook, PDF, or audiobook files detected in dropped items')),
             );
           }
           return;
@@ -140,7 +142,7 @@ class _ShelfdDropTargetState extends ConsumerState<ShelfdDropTarget> {
                           ),
                           const SizedBox(height: AppTokens.space16),
                           Text(
-                            'Drop books or audiobooks anywhere to upload',
+                            'Drop books, PDFs, or audiobooks anywhere to upload',
                             textAlign: TextAlign.center,
                             style: AppTypography.titleSerif(
                               fontSize: 22,
@@ -150,7 +152,7 @@ class _ShelfdDropTargetState extends ConsumerState<ShelfdDropTarget> {
                           ),
                           const SizedBox(height: AppTokens.space8),
                           Text(
-                            'Supports .epub, .m4b, .mp3, .m4a, and .flac formats. Folders and sibling cover art are detected automatically.',
+                            'Supports .epub, .pdf, .m4b, .mp3, .m4a, and .flac formats. Folders and sibling cover art are detected automatically.',
                             textAlign: TextAlign.center,
                             style: AppTypography.bodySans(
                               fontSize: 13,
@@ -164,6 +166,7 @@ class _ShelfdDropTargetState extends ConsumerState<ShelfdDropTarget> {
                             alignment: WrapAlignment.center,
                             children: const [
                               _FormatBadge(label: '.EPUB'),
+                              _FormatBadge(label: '.PDF'),
                               _FormatBadge(label: '.M4B'),
                               _FormatBadge(label: '.MP3'),
                               _FormatBadge(label: '.M4A'),

@@ -26,6 +26,7 @@ import (
 	"github.com/shelfd/shelfd/internal/events"
 	"github.com/shelfd/shelfd/internal/jobs"
 	"github.com/shelfd/shelfd/internal/mcp"
+	"github.com/shelfd/shelfd/internal/pdf"
 	"github.com/shelfd/shelfd/internal/plugins"
 	"github.com/shelfd/shelfd/internal/repository"
 	"github.com/shelfd/shelfd/internal/scanner"
@@ -38,6 +39,9 @@ var (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "-internal-parse-pdf" {
+		os.Exit(pdf.RunInternalCLI(os.Args[2:]))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "version" {
 		fmt.Printf("shelfd %s\n", Version)
 		return
@@ -210,10 +214,12 @@ func main() {
 	defer chapterWorker.Stop()
 	logger.Info("Semantic indexing background worker started")
 
-	// Scanner and ingester
+	// Scanner, PDF subprocess runner, and ingester
+	pdfRunner := pdf.NewRunner(cfg.Storage.DataDir)
 	scannerInst := scanner.NewScanner(cfg.Storage.LibraryDir)
 	ingester := scanner.NewIngester(repo, cfg.Storage.LibraryDir, cfg.Storage.DataDir)
 	ingester.SetTaxonomyNormalizer(taxService)
+	ingester.SetPDFParser(pdfRunner)
 
 	// Start background upload worker
 	uploadWorker := worker.NewUploadWorker(repo, ingester, chapterWorker, worker.UploadWorkerConfig{
@@ -341,6 +347,8 @@ func main() {
 		JobManager:      jobManager,
 		DataDir:         cfg.Storage.DataDir,
 		LibraryDir:      cfg.Storage.LibraryDir,
+		MaxUploadBytes:  cfg.Storage.ResolvedMaxUploadBytes(),
+		PDFParser:       pdfRunner,
 		JWTSecret:       cfg.Server.JWTSecret,
 		Host:            cfg.Server.Host,
 		Port:            cfg.Server.Port,

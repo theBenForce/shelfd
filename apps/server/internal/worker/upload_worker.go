@@ -2,9 +2,9 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +19,21 @@ import (
 	"github.com/shelfd/shelfd/internal/scanner"
 )
 
+// QueuedCommitMetadata mirrors CommitUploadRequest persisted into upload_jobs.metadata
+// when a PDF upload is committed asynchronously (HTTP 202 Accepted).
+type QueuedCommitMetadata struct {
+	Title             string   `json:"title,omitempty"`
+	Authors           []string `json:"authors,omitempty"`
+	Series            *string  `json:"series,omitempty"`
+	SequenceNumber    *float64 `json:"sequence_number,omitempty"`
+	Description       *string  `json:"description,omitempty"`
+	Publisher         *string  `json:"publisher,omitempty"`
+	Language          *string  `json:"language,omitempty"`
+	Genres            []string `json:"genres,omitempty"`
+	AttachToBookID    *string  `json:"attach_to_book_id,omitempty"`
+	ForceSeparateBook bool     `json:"force_separate_book,omitempty"`
+}
+
 // UploadWorkerConfig defines configuration parameters for the upload background worker.
 type UploadWorkerConfig struct {
 	PollInterval time.Duration
@@ -27,7 +42,7 @@ type UploadWorkerConfig struct {
 	Logger       *slog.Logger
 }
 
-// UploadWorker processes staged EPUB files sequentially and registers them in the catalog.
+// UploadWorker processes staged EPUB, Audiobook, and PDF files sequentially and registers them in the catalog.
 type UploadWorker struct {
 	repo          repository.StorageEngine
 	ingester      *scanner.Ingester
@@ -151,11 +166,20 @@ func (w *UploadWorker) ProcessNext(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 
+	var commitMeta *QueuedCommitMetadata
+	if job.Metadata != nil && strings.TrimSpace(*job.Metadata) != "" {
+		var parsedMeta QueuedCommitMetadata
+		if jsonErr := json.Unmarshal([]byte(*job.Metadata), &parsedMeta); jsonErr == nil {
+			commitMeta = &parsedMeta
+		}
+	}
+
 	fileType, _ := scanner.DetectFileType(job.Filename)
 	author := "Unknown"
 	title := strings.TrimSuffix(job.Filename, filepath.Ext(job.Filename))
 
-	if fileType == "epub" {
+	switch fileType {
+	case "epub":
 		epubReader, err := epub.Open(job.StagedPath)
 		if err != nil {
 			errMsg := fmt.Sprintf("invalid epub archive: %v", err)
@@ -180,7 +204,7 @@ func (w *UploadWorker) ProcessNext(ctx context.Context) (bool, error) {
 		if strings.TrimSpace(parsed.Title) != "" {
 			title = parsed.Title
 		}
-	} else {
+	case "audiobook":
 		meta, err := audio.ExtractMetadata(job.StagedPath)
 		if err != nil {
 			errMsg := fmt.Sprintf("failed to parse audio metadata: %v", err)
@@ -197,6 +221,37 @@ func (w *UploadWorker) ProcessNext(ctx context.Context) (bool, error) {
 		} else if meta.Album != "" {
 			title = meta.Album
 		}
+	case "pdf":
+		if commitMeta != nil && strings.TrimSpace(commitMeta.Title) != "" {
+			title = strings.TrimSpace(commitMeta.Title)
+		}
+		if commitMeta != nil && len(commitMeta.Authors) > 0 && strings.TrimSpace(commitMeta.Authors[0]) != "" {
+			author = strings.TrimSpace(commitMeta.Authors[0])
+		}
+		if commitMeta == nil || strings.TrimSpace(commitMeta.Title) == "" {
+			if parsed, err := w.ingester.PDFParser().ParseMetadataOnly(ctx, job.StagedPath, ""); err == nil && parsed != nil {
+				if strings.TrimSpace(parsed.Title) != "" && (commitMeta == nil || strings.TrimSpace(commitMeta.Title) == "") {
+					title = strings.TrimSpace(parsed.Title)
+				}
+				if len(parsed.Authors) > 0 && strings.TrimSpace(parsed.Authors[0]) != "" && (commitMeta == nil || len(commitMeta.Authors) == 0) {
+					author = strings.TrimSpace(parsed.Authors[0])
+				}
+			}
+		}
+	default:
+		errMsg := fmt.Sprintf("unsupported upload file type: %s", fileType)
+		_ = w.repo.UpdateUploadJobStatus(ctx, job.ID, "failed", nil, &errMsg)
+		failBgJob(errMsg)
+		return true, nil
+	}
+
+	if commitMeta != nil {
+		if strings.TrimSpace(commitMeta.Title) != "" {
+			title = strings.TrimSpace(commitMeta.Title)
+		}
+		if len(commitMeta.Authors) > 0 && strings.TrimSpace(commitMeta.Authors[0]) != "" {
+			author = strings.TrimSpace(commitMeta.Authors[0])
+		}
 	}
 
 	if w.jobManager != nil {
@@ -209,37 +264,69 @@ func (w *UploadWorker) ProcessNext(ctx context.Context) (bool, error) {
 		})
 	}
 
-	stagedFile, err := os.Open(job.StagedPath)
-	if err != nil {
-		errMsg := fmt.Sprintf("failed to open staged file: %v", err)
-		_ = w.repo.UpdateUploadJobStatus(ctx, job.ID, "failed", nil, &errMsg)
-		failBgJob(errMsg)
-		w.logger.Error("upload job failed: opening staged file", "job_id", job.ID, "error", err)
-		return true, nil
-	}
-	defer stagedFile.Close()
+	coverBytes, _ := os.ReadFile(stagedCoverPath)
 
-	// If staged cover exists, copy it to library folder
-	if coverBytes, err := os.ReadFile(stagedCoverPath); err == nil && len(coverBytes) > 0 {
-		ext := ".jpg"
-		ct := http.DetectContentType(coverBytes)
-		if strings.Contains(ct, "png") {
-			ext = ".png"
-		} else if strings.Contains(ct, "webp") {
-			ext = ".webp"
+	var book *repository.Book
+	attachedCompanion := false
+
+	// Check if PDF should attach to an existing catalog book as a companion file.
+	if fileType == "pdf" && commitMeta != nil && !commitMeta.ForceSeparateBook && commitMeta.AttachToBookID != nil && strings.TrimSpace(*commitMeta.AttachToBookID) != "" {
+		targetBook, lookupErr := w.repo.GetBookByID(ctx, strings.TrimSpace(*commitMeta.AttachToBookID))
+		if lookupErr == nil && targetBook != nil {
+			book, err = w.ingester.AttachCompanionPDF(ctx, targetBook, job.Filename, job.StagedPath, nil)
+			if err != nil {
+				errMsg := fmt.Sprintf("failed to attach companion pdf: %v", err)
+				_ = w.repo.UpdateUploadJobStatus(ctx, job.ID, "failed", nil, &errMsg)
+				failBgJob(errMsg)
+				return true, nil
+			}
+			attachedCompanion = true
 		}
-		bookDir := filepath.Join(w.ingester.LibraryDir(), scanner.SanitizePathSegment(author), scanner.SanitizePathSegment(title))
-		_ = os.MkdirAll(bookDir, 0755)
-		_ = os.WriteFile(filepath.Join(bookDir, "cover"+ext), coverBytes, 0644)
 	}
 
-	book, err := w.ingester.SaveUpload(ctx, author, title, job.Filename, stagedFile)
-	if err != nil {
-		errMsg := fmt.Sprintf("failed to ingest book into library: %v", err)
-		_ = w.repo.UpdateUploadJobStatus(ctx, job.ID, "failed", nil, &errMsg)
-		failBgJob(errMsg)
-		w.logger.Error("upload job failed: ingestion error", "job_id", job.ID, "error", err)
-		return true, nil
+	if !attachedCompanion {
+		// For non-PDF books, pre-write staged cover to library directory if present (preserving legacy behavior)
+		if fileType != "pdf" && len(coverBytes) > 0 {
+			ext := scanner.DetectCoverExtension(coverBytes, ".jpg")
+			bookDir := filepath.Join(w.ingester.LibraryDir(), scanner.SanitizeAuthorSegment(author), scanner.SanitizePathSegment(title))
+			_ = os.MkdirAll(bookDir, 0o755)
+			_ = os.WriteFile(filepath.Join(bookDir, "cover"+ext), coverBytes, 0o644)
+		}
+
+		if fileType == "pdf" {
+			book, err = w.ingester.SaveUploadFromPath(ctx, author, title, job.Filename, job.StagedPath)
+		} else {
+			stagedFile, openErr := os.Open(job.StagedPath)
+			if openErr != nil {
+				errMsg := fmt.Sprintf("failed to open staged file: %v", openErr)
+				_ = w.repo.UpdateUploadJobStatus(ctx, job.ID, "failed", nil, &errMsg)
+				failBgJob(errMsg)
+				w.logger.Error("upload job failed: opening staged file", "job_id", job.ID, "error", openErr)
+				return true, nil
+			}
+			book, err = w.ingester.SaveUpload(ctx, author, title, job.Filename, stagedFile)
+			stagedFile.Close()
+		}
+		if err != nil {
+			errMsg := fmt.Sprintf("failed to ingest book into library: %v", err)
+			_ = w.repo.UpdateUploadJobStatus(ctx, job.ID, "failed", nil, &errMsg)
+			failBgJob(errMsg)
+			w.logger.Error("upload job failed: ingestion error", "job_id", job.ID, "error", err)
+			return true, nil
+		}
+
+		// Persist staged cover for PDFs exclusively to /data/covers/<book_id><ext>
+		if fileType == "pdf" && len(coverBytes) > 0 && book != nil {
+			if cov, covErr := scanner.PersistBookCover(w.ingester.LibraryDir(), w.ingester.DataDir(), book.ID, filepath.Dir(book.FilePath), true, coverBytes, ""); covErr == nil && cov != nil {
+				book.CoverPath = cov
+				_ = w.repo.UpdateBook(ctx, book)
+			}
+		}
+
+		// Apply confirmed CommitUploadRequest metadata overrides (for async 202 PDF commits)
+		if commitMeta != nil && book != nil {
+			w.applyCommitMetadata(ctx, book, commitMeta)
+		}
 	}
 
 	if err := w.repo.UpdateUploadJobStatus(ctx, job.ID, "completed", &book.ID, nil); err != nil {
@@ -264,11 +351,65 @@ func (w *UploadWorker) ProcessNext(ctx context.Context) (bool, error) {
 		})
 	}
 
-	if w.chapterWorker != nil && fileType == "epub" {
-		w.chapterWorker.Trigger()
+	if w.chapterWorker != nil && book != nil {
+		if fileType == "epub" {
+			w.chapterWorker.Trigger()
+		} else if fileType == "pdf" {
+			if pdfChs, chErr := w.repo.GetChaptersByFormat(ctx, book.ID, "pdf"); chErr == nil && len(pdfChs) > 0 {
+				w.chapterWorker.Trigger()
+			}
+		}
 	}
 
 	return true, nil
+}
+
+func (w *UploadWorker) applyCommitMetadata(ctx context.Context, book *repository.Book, meta *QueuedCommitMetadata) {
+	changed := false
+	if strings.TrimSpace(meta.Title) != "" && book.Title != strings.TrimSpace(meta.Title) {
+		book.Title = strings.TrimSpace(meta.Title)
+		changed = true
+	}
+	if meta.Description != nil {
+		book.Description = meta.Description
+		changed = true
+	}
+	if meta.Publisher != nil {
+		book.Publisher = meta.Publisher
+		changed = true
+	}
+	if meta.Language != nil {
+		book.Language = meta.Language
+		changed = true
+	}
+	if changed {
+		_ = w.repo.UpdateBook(ctx, book)
+	}
+	if len(meta.Authors) > 0 {
+		_ = w.repo.ClearBookAuthors(ctx, book.ID)
+		for _, aName := range meta.Authors {
+			if clean := strings.TrimSpace(aName); clean != "" {
+				if author, err := w.repo.UpsertAuthor(ctx, clean); err == nil {
+					_ = w.repo.LinkBookAuthor(ctx, book.ID, author.ID, "Author")
+				}
+			}
+		}
+	}
+	if meta.Series != nil && strings.TrimSpace(*meta.Series) != "" {
+		seriesName := scanner.CleanSeriesName(*meta.Series)
+		if series, err := w.repo.UpsertSeries(ctx, seriesName, nil); err == nil {
+			_ = w.repo.LinkBookSeries(ctx, book.ID, series.ID, meta.SequenceNumber)
+		}
+	}
+	if len(meta.Genres) > 0 {
+		for _, gName := range meta.Genres {
+			if clean := strings.TrimSpace(gName); clean != "" {
+				if genre, err := w.repo.UpsertGenre(ctx, clean); err == nil {
+					_ = w.repo.LinkBookGenre(ctx, book.ID, genre.ID)
+				}
+			}
+		}
+	}
 }
 
 // Start begins background processing of upload jobs.

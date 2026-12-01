@@ -313,6 +313,10 @@ func mapHitsToCitations(hits []*repository.SearchHit) ([]BookCitation, int) {
 			ChapterIndex:   hit.ChapterIndex,
 			StartParagraph: hit.StartParagraph,
 			EndParagraph:   hit.EndParagraph,
+			SourceFormat:   hit.SourceFormat,
+			BookFileID:     hit.BookFileID,
+			StartPage:      hit.StartPage,
+			EndPage:        hit.EndPage,
 			Excerpt:        excerpt,
 			CosineDistance: float32(hit.Distance),
 		})
@@ -349,7 +353,11 @@ func buildSynopticMessages(query string, citations []BookCitation) []ChatMessage
 		if c.ChapterTitle != "" {
 			fmt.Fprintf(&sb, " (%s)", c.ChapterTitle)
 		}
-		fmt.Fprintf(&sb, " | Paragraphs %d-%d\n%s\n\n", c.StartParagraph, c.EndParagraph, c.Excerpt)
+		if pageCite := FormatPageCitation(c.StartPage, c.EndPage); pageCite != "" {
+			fmt.Fprintf(&sb, " | %s\n%s\n\n", pageCite, c.Excerpt)
+		} else {
+			fmt.Fprintf(&sb, " | Paragraphs %d-%d\n%s\n\n", c.StartParagraph, c.EndParagraph, c.Excerpt)
+		}
 	}
 	sb.WriteString("</retrieved_passages>")
 

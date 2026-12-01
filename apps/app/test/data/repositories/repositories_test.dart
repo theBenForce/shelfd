@@ -292,7 +292,7 @@ void main() {
           authors: ['Ursula K. Le Guin'],
         ),
       );
-      expect(committed.id, 'book-earthsea-1');
+      expect(committed?.id, 'book-earthsea-1');
 
       await expectLater(bookRepo.deleteUploadJob('job-repo-1'), completes);
     });
@@ -342,6 +342,116 @@ void main() {
       expect(storageService.getAutoCommitUploads(), isTrue);
       await storageService.saveAutoCommitUploads(false);
       expect(storageService.getAutoCommitUploads(), isFalse);
+    });
+
+    test('BookRepository _hydrateBookProgress preserves server progress across getBooksPage, getBookDetail, updateBookMetadata, and mergeBooks', () async {
+      final serverBookJson = {
+        'id': 'pdf-book-1',
+        'title': 'Field Guide',
+        'layout': 'pdf',
+        'has_pdf': true,
+        'reading_progress_by_format': {
+          'pdf': {
+            'format': 'pdf',
+            'file_id': 'f-pdf-1',
+            'page_number': 15,
+            'total_pages': 30,
+            'progress': 0.5,
+            'updated_at': '2026-01-01T00:00:00Z',
+          },
+        },
+      };
+      final mockClient = MockClient((request) async {
+        if (request.url.path == '/api/v1/books') {
+          return http.Response(
+            jsonEncode({'books': [serverBookJson], 'total': 1}),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (request.url.path == '/api/v1/books/pdf-book-1' ||
+            request.url.path == '/api/v1/books/pdf-book-1/metadata') {
+          return http.Response(
+            jsonEncode(serverBookJson),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (request.url.path == '/api/v1/utilities/merge-books') {
+          return http.Response(
+            jsonEncode({'book': serverBookJson}),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response('Not found', 404);
+      });
+
+      final apiService = ApiService(baseUrl: 'http://localhost:8080', client: mockClient);
+      final bookRepo = BookRepository(apiService: apiService, storageService: storageService);
+
+      final page = await bookRepo.getBooksPage();
+      expect(page.books.single.readingProgress, 0.5);
+
+      final detail = await bookRepo.getBookDetail('pdf-book-1');
+      expect(detail.readingProgress, 0.5);
+
+      final updated = await bookRepo.updateBookMetadata('pdf-book-1', title: 'Field Guide');
+      expect(updated.readingProgress, 0.5);
+
+      final merged = await bookRepo.mergeBooks(
+        primaryBookId: 'pdf-book-1',
+        duplicateBookIds: const ['dup-1'],
+      );
+      expect(merged.readingProgress, 0.5);
+    });
+
+    test('BookRepository lazily backfills and deletes legacy SharedPreferences progress once', () async {
+      SharedPreferences.setMockInitialValues({
+        'shelfd_saved_user_id': 'user-1',
+        'shelfd_progress_legacy-book': 0.72,
+      });
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+
+      int progressPostCount = 0;
+      double? postedProgress;
+      final mockClient = MockClient((request) async {
+        if (request.method == 'GET' && request.url.path == '/api/v1/books/legacy-book') {
+          return http.Response(
+            jsonEncode({'id': 'legacy-book', 'title': 'Legacy EPUB'}),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (request.method == 'POST' && request.url.path == '/api/v1/books/legacy-book/progress') {
+          progressPostCount++;
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          postedProgress = (body['progress'] as num?)?.toDouble();
+          return http.Response(
+            jsonEncode({'format': 'epub', 'progress': postedProgress}),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response('Not found', 404);
+      });
+
+      final apiService = ApiService(baseUrl: 'http://localhost:8080', client: mockClient);
+      final bookRepo = BookRepository(apiService: apiService, storageService: storage);
+
+      final book = await bookRepo.getBookDetail('legacy-book');
+      await Future<void>.delayed(Duration.zero);
+      expect(book.readingProgress, 0.72);
+      expect(progressPostCount, 1);
+      expect(postedProgress, 0.72);
+      expect(storage.getLegacyReadingProgress('legacy-book'), isNull);
+      expect(storage.getReadingProgress('legacy-book', format: 'epub'), 0.72);
+
+      // Second fetch must not backfill again
+      await bookRepo.getBookDetail('legacy-book');
+      await Future<void>.delayed(Duration.zero);
+      expect(progressPostCount, 1);
     });
   });
 }

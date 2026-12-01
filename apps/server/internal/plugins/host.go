@@ -2250,9 +2250,9 @@ func (h *Host) reapIdleProcesses() {
 	}
 }
 
-// buildCleanPluginEnv builds a secret-free child environment (excluding SHELFD_JWT_SECRET, DB DSNs, AI keys, etc.)
-// while preserving system runtime paths, TLS CA bundle variables, and outbound proxy settings with localhost bypassed.
-func buildCleanPluginEnv(scratchDir string) []string {
+// BuildCleanSubprocessEnv builds a minimal secret-free OS-allowlist environment
+// (PATH, HOME, TMPDIR, TZ, LANG, LC_ALL) for isolated child subprocesses.
+func BuildCleanSubprocessEnv() []string {
 	allowKeys := []string{
 		"PATH",
 		"HOME",
@@ -2260,6 +2260,21 @@ func buildCleanPluginEnv(scratchDir string) []string {
 		"TZ",
 		"LANG",
 		"LC_ALL",
+	}
+	var env []string
+	for _, k := range allowKeys {
+		if v, ok := os.LookupEnv(k); ok && v != "" {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
+}
+
+// buildCleanPluginEnv builds a secret-free child environment (excluding SHELFD_JWT_SECRET, DB DSNs, AI keys, etc.)
+// while preserving system runtime paths, TLS CA bundle variables, and outbound proxy settings with localhost bypassed.
+func buildCleanPluginEnv(scratchDir string) []string {
+	env := BuildCleanSubprocessEnv()
+	extraKeys := []string{
 		"SSL_CERT_FILE",
 		"SSL_CERT_DIR",
 		"NODE_EXTRA_CA_CERTS",
@@ -2268,8 +2283,7 @@ func buildCleanPluginEnv(scratchDir string) []string {
 		"http_proxy",
 		"https_proxy",
 	}
-	var env []string
-	for _, k := range allowKeys {
+	for _, k := range extraKeys {
 		if v, ok := os.LookupEnv(k); ok && v != "" {
 			env = append(env, k+"="+v)
 		}

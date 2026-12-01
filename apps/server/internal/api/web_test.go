@@ -86,3 +86,33 @@ func TestSPAHandler(t *testing.T) {
 		t.Errorf("expected non-200 on path traversal, got %d", rec.Code)
 	}
 }
+
+func TestSPAHandler_WasmAndPackageJSCacheHeaders(t *testing.T) {
+	webDir := t.TempDir()
+	pkgDir := filepath.Join(webDir, "assets", "packages", "pdfrx", "assets")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(pkgDir, "pdfium.wasm"), []byte{0x00, 0x61, 0x73, 0x6d}, 0o644)
+	_ = os.WriteFile(filepath.Join(pkgDir, "pdfium_worker.js"), []byte("console.log('worker');"), 0o644)
+	_ = os.WriteFile(filepath.Join(webDir, "module.mjs"), []byte("export default 1;"), 0o644)
+
+	handler := api.SPAHandler(webDir)
+	for _, p := range []string{
+		"/assets/packages/pdfrx/assets/pdfium.wasm",
+		"/assets/packages/pdfrx/assets/pdfium_worker.js",
+		"/module.mjs",
+	} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for %s, got %d", p, rec.Code)
+		}
+		cc := rec.Header().Get("Cache-Control")
+		if cc != "public, max-age=0, must-revalidate" {
+			t.Fatalf("expected must-revalidate Cache-Control for %s, got %q", p, cc)
+		}
+	}
+}
+

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/shelfd/shelfd/internal/api"
+	"github.com/shelfd/shelfd/internal/pdf"
 )
 
 func TestEnsureJWTSecretPersistsAcrossRestarts(t *testing.T) {
@@ -49,3 +50,11 @@ func TestEnsureJWTSecretPersistsAcrossRestarts(t *testing.T) {
 		t.Errorf("unexpected claims: %+v", claims)
 	}
 }
+
+func TestInternalParsePDFCLIRejectsMissingFlags(t *testing.T) {
+	// Directly verifies pdf.RunInternalCLI returns non-zero cleanly when required flags are omitted.
+	if code := pdf.RunInternalCLI([]string{}); code == 0 {
+		t.Fatalf("expected non-zero exit code when --input/--result-out are omitted")
+	}
+}
+

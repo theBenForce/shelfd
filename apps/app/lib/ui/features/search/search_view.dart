@@ -264,6 +264,23 @@ class _SearchViewState extends ConsumerState<SearchView> {
                                     return _SearchHitCard(
                                       hit: hit,
                                       onTap: () {
+                                        if (hit.sourceFormat == 'pdf') {
+                                          final params = <String>['format=pdf'];
+                                          if (hit.bookFileId != null &&
+                                              hit.bookFileId!.isNotEmpty) {
+                                            params.add(
+                                              'fileId=${Uri.encodeComponent(hit.bookFileId!)}',
+                                            );
+                                          }
+                                          if (hit.startPage != null &&
+                                              hit.startPage! > 0) {
+                                            params.add('page=${hit.startPage}');
+                                          }
+                                          context.go(
+                                            '/books/${hit.bookId}/read?${params.join('&')}',
+                                          );
+                                          return;
+                                        }
                                         final target = (hit.chapterId != null && hit.chapterId!.isNotEmpty)
                                             ? hit.chapterId!
                                             : hit.chapterIndex;
@@ -414,7 +431,9 @@ class _SearchHitCard extends StatelessWidget {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      'Read Chapter at this passage →',
+                      hit.sourceFormat == 'pdf' && hit.startPage != null
+                          ? 'Read PDF at p. ${hit.startPage} →'
+                          : 'Read Chapter at this passage →',
                       style: AppTypography.bodySans(
                         fontSize: 13,
                         fontWeight: FontWeight.w600,

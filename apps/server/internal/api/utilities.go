@@ -480,12 +480,37 @@ func (h *UtilityHandler) MergeBooks(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// If primary is audiobook and any duplicate is ebook/epub, upgrade primary book to ebook
-		if primaryBook.BookType == "audiobook" {
-			for _, dup := range dupBooks {
-				if dup.BookType == "ebook" || strings.ToLower(filepath.Ext(dup.FilePath)) == ".epub" {
+		// Enforce epub > audiobook > pdf primary selection when merging formats.
+		primaryPrio := scanner.FormatPriority(func() string {
+			if primaryBook.BookType == "audiobook" {
+				return "audiobook"
+			}
+			if primaryBook.Layout == "pdf" {
+				return "pdf"
+			}
+			return "epub"
+		}())
+		for _, dup := range dupBooks {
+			dupFmt := "epub"
+			if dup.BookType == "audiobook" {
+				dupFmt = "audiobook"
+			} else if dup.Layout == "pdf" {
+				dupFmt = "pdf"
+			}
+			if scanner.FormatPriority(dupFmt) > primaryPrio {
+				primaryPrio = scanner.FormatPriority(dupFmt)
+				if dupFmt == "epub" {
 					primaryBook.BookType = "ebook"
-					break
+					if dup.Layout != "" {
+						primaryBook.Layout = dup.Layout
+					} else {
+						primaryBook.Layout = "reflowable"
+					}
+					primaryBook.FilePath = dup.FilePath
+				} else if dupFmt == "audiobook" {
+					primaryBook.BookType = "audiobook"
+					primaryBook.Layout = "reflowable"
+					primaryBook.FilePath = dup.FilePath
 				}
 			}
 		}
@@ -527,10 +552,15 @@ func (h *UtilityHandler) MergeBooks(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// Transfer audiobook progress
+		// Transfer audiobook progress and unified per-format reading progress
 		if err := h.repo.TransferAudiobookProgress(ctx, dup.ID, primaryBook.ID); err != nil {
 			h.logger.Warn("Failed to transfer audiobook progress", "from", dup.ID, "to", primaryBook.ID, "err", err)
 		}
+		if err := h.repo.TransferReadingProgress(ctx, dup.ID, primaryBook.ID); err != nil {
+			h.logger.Warn("Failed to transfer reading progress", "from", dup.ID, "to", primaryBook.ID, "err", err)
+		}
+
+		_ = h.repo.DeleteRecapCacheByBook(ctx, primaryBook.ID)
 
 		// Identify missing primary media formats to preserve from duplicate
 		dupFiles, _ := h.repo.GetBookFilesByBookID(ctx, dup.ID)
@@ -544,16 +574,35 @@ func (h *UtilityHandler) MergeBooks(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		var filesToPreserve []*repository.BookFile
 		retainedPaths := make(map[string]bool)
+		dupFilePathSet := make(map[string]bool, len(dupFiles))
+		for _, df := range dupFiles {
+			dupFilePathSet[df.FilePath] = true
+			t, isPrimary := scanner.DetectFileType(df.FilePath)
+			keep := isPrimary && missingFormats[t] && !primaryPathSet[df.FilePath]
+			if keep {
+				primaryPathSet[df.FilePath] = true
+				retainedPaths[df.FilePath] = true
+			} else if df.FileType != "pdf" {
+				// Remove redundant same-format non-PDF rows before reparenting so we don't duplicate them on primaryBook.
+				_ = h.repo.DeleteBookFile(ctx, df.ID)
+			}
+		}
 
-		// Preserve duplicate primary file if its media format was missing on primary
-		if t, isPrimary := scanner.DetectFileType(dup.FilePath); isPrimary && missingFormats[t] && !primaryPathSet[dup.FilePath] {
+		// Reparent remaining non-colliding book_files preserving ULIDs (and remapping duplicate PDFs safely).
+		if err := h.repo.ReparentBookFiles(ctx, dup.ID, primaryBook.ID); err != nil {
+			h.logger.Warn("Failed to reparent book files during merge", "from", dup.ID, "to", primaryBook.ID, "err", err)
+		}
+
+		var filesToPreserve []*repository.BookFile
+
+		// Preserve duplicate primary file if its media format was missing on primary and it had no book_files row
+		if t, isPrimary := scanner.DetectFileType(dup.FilePath); isPrimary && missingFormats[t] && !primaryPathSet[dup.FilePath] && !dupFilePathSet[dup.FilePath] {
 			fileType := t
 			if fileType == "epub" {
 				fileType = "ebook"
 			}
-			mimeType := getAudioMimeType(dup.FilePath)
+			mimeType := inferBookFileMimeType(nil, dup.FilePath)
 			filesToPreserve = append(filesToPreserve, &repository.BookFile{
 				ID:              ulid.New(),
 				BookID:          primaryBook.ID,
@@ -566,18 +615,6 @@ func (h *UtilityHandler) MergeBooks(w http.ResponseWriter, r *http.Request) {
 			})
 			primaryPathSet[dup.FilePath] = true
 			retainedPaths[dup.FilePath] = true
-		}
-
-		// Preserve duplicate companion media files matching missing formats
-		for _, df := range dupFiles {
-			if t, isPrimary := scanner.DetectFileType(df.FilePath); isPrimary && missingFormats[t] && !primaryPathSet[df.FilePath] {
-				dfCopy := *df
-				dfCopy.ID = ulid.New()
-				dfCopy.BookID = primaryBook.ID
-				filesToPreserve = append(filesToPreserve, &dfCopy)
-				primaryPathSet[df.FilePath] = true
-				retainedPaths[df.FilePath] = true
-			}
 		}
 
 		for fmtName := range missingFormats {
