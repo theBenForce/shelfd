@@ -370,4 +370,53 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('Executive Summary'), findsOneWidget);
   });
+
+  testWidgets('SynopticStudioView disables scan-only PDFs with No text layer hint',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    const scannedPdf = Book(
+      id: 'pdf-scan-1',
+      title: 'Artbook Scan',
+      layout: 'pdf',
+      textLayerStatus: 'none',
+    );
+    const digitalPdf = Book(
+      id: 'pdf-dig-1',
+      title: 'Digital Spec',
+      layout: 'pdf',
+      textLayerStatus: 'full',
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          sharedPreferencesProvider.overrideWithValue(prefs),
+          libraryProvider.overrideWith(
+            () => _FakeLibraryNotifier(
+              const LibraryState(books: [scannedPdf, digitalPdf]),
+            ),
+          ),
+          synopticProvider.overrideWith(
+            () => _FakeSynopticNotifier(const SynopticState()),
+          ),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.buildTheme(ReadingThemeMode.bone),
+          home: const Scaffold(body: SynopticStudioView()),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Artbook Scan · No text layer'), findsOneWidget);
+    expect(find.text('Digital Spec'), findsOneWidget);
+    final scannedChip = tester.widget<FilterChip>(
+      find.ancestor(
+        of: find.text('Artbook Scan · No text layer'),
+        matching: find.byType(FilterChip),
+      ),
+    );
+    expect(scannedChip.onSelected, isNull);
+  });
 }

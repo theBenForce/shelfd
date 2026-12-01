@@ -29,6 +29,8 @@ type RouterConfig struct {
 	JobManager      *jobs.Manager
 	DataDir         string
 	LibraryDir      string
+	MaxUploadBytes  int64
+	PDFParser       scanner.PDFParser
 	JWTSecret       string
 	Host            string
 	Port            int
@@ -53,6 +55,13 @@ func NewRouter(cfg RouterConfig) http.Handler {
 
 	authHandler := NewAuthHandler(cfg.Repo, cfg.JWTSecret, logger)
 	bookHandler := NewBookHandler(cfg.Repo, cfg.Ingester, cfg.Worker, cfg.UploadWorker, cfg.AIClient, cfg.DataDir, cfg.LibraryDir, cfg.Hub, logger)
+	if cfg.MaxUploadBytes > 0 {
+		bookHandler.SetMaxUploadBytes(cfg.MaxUploadBytes)
+	}
+	if cfg.PDFParser != nil {
+		bookHandler.SetPDFParser(cfg.PDFParser)
+	}
+	bookHandler.SetJobManager(jobManager)
 	if cfg.ToolInvoker != nil {
 		bookHandler.SetToolInvoker(cfg.ToolInvoker)
 	}
@@ -167,6 +176,9 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	mux.Handle("POST /api/v1/books/{id}/bookmarks", auth(http.HandlerFunc(bookHandler.CreateBookmark)))
 	mux.Handle("DELETE /api/v1/books/{id}/bookmarks/{bookmarkId}", auth(http.HandlerFunc(bookHandler.DeleteBookmark)))
 	mux.Handle("DELETE /api/v1/bookmarks/{bookmarkId}", auth(http.HandlerFunc(bookHandler.DeleteBookmark)))
+
+	mux.Handle("GET /api/v1/books/{id}/progress", auth(http.HandlerFunc(bookHandler.GetReadingProgress)))
+	mux.Handle("POST /api/v1/books/{id}/progress", auth(http.HandlerFunc(bookHandler.UpdateReadingProgress)))
 
 	mux.Handle("GET /api/v1/books/{id}/highlights", auth(http.HandlerFunc(bookHandler.ListHighlights)))
 	mux.Handle("POST /api/v1/books/{id}/highlights", auth(http.HandlerFunc(bookHandler.CreateHighlight)))

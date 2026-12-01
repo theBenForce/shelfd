@@ -24,7 +24,9 @@ RUN CGO_ENABLED=1 GOOS=linux go build \
     github.com/google/uuid \
     golang.org/x/crypto/bcrypt \
     golang.org/x/net/html \
-    gopkg.in/yaml.v3
+    gopkg.in/yaml.v3 \
+    github.com/tetratelabs/wazero \
+    github.com/klippa-app/go-pdfium/webassembly
 
 # Copy server source code and compile with Cgo
 COPY apps/server ./

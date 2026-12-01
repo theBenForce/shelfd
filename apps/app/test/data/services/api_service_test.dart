@@ -526,7 +526,8 @@ void main() {
         ),
       );
 
-      expect(book.id, 'book-committed-1');
+      expect(book, isNotNull);
+      expect(book!.id, 'book-committed-1');
       expect(book.title, 'Final Title');
       expect(book.authors.first.name, 'Final Author');
     });
@@ -816,6 +817,147 @@ void main() {
         'password': '__SHELFD_REDACTED__'
       });
       expect(testRequestBody?['index'], 2);
+    });
+
+    test('commitUploadJob returns null on HTTP 202 Accepted for async PDF commit', () async {
+      final mockClient = MockClient((request) async {
+        expect(request.method, 'POST');
+        expect(request.url.path, '/api/v1/books/upload/jobs/job-pdf-1/commit');
+        return http.Response(
+          jsonEncode({'job_id': 'job-pdf-1', 'status': 'queued'}),
+          202,
+          headers: {'content-type': 'application/json'},
+        );
+      });
+
+      final apiService = ApiService(baseUrl: 'http://localhost:8080', client: mockClient);
+      final book = await apiService.commitUploadJob(
+        'job-pdf-1',
+        const StagedMetadata(title: 'Big Manual', authors: ['Ada'], bookType: 'pdf'),
+      );
+      expect(book, isNull);
+    });
+
+    test('mintBookMediaToken sends ttl_seconds and getBookFileStreamUrl honors includeQueryToken', () async {
+      Map<String, dynamic>? sentBody;
+      final mockClient = MockClient((request) async {
+        if (request.url.path == '/api/v1/books/book-1/media-token') {
+          sentBody = jsonDecode(request.body) as Map<String, dynamic>;
+          return http.Response(
+            jsonEncode({
+              'token': 'short-jwt-60s',
+              'expires_at': '2026-01-01T00:01:00Z',
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response('Not found', 404);
+      });
+
+      final webApi = ApiService(
+        baseUrl: 'http://localhost:8080',
+        token: 'session-tok',
+        client: mockClient,
+        isWebOverride: true,
+      );
+      final mediaToken = await webApi.mintBookMediaToken('book-1', ttlSeconds: 60);
+      expect(mediaToken.token, 'short-jwt-60s');
+      expect(sentBody?['ttl_seconds'], 60);
+
+      expect(
+        webApi.getBookFileStreamUrl('book-1', 'file-1', includeQueryToken: false),
+        'http://localhost:8080/api/v1/books/book-1/files/file-1/stream',
+      );
+      expect(
+        webApi.getBookFileStreamUrl('book-1', 'file-1', includeQueryToken: true),
+        contains('token=session-tok'),
+      );
+    });
+
+    test('getReadingProgress, saveReadingProgress, and stageUploadBookStream work', () async {
+      int lastSent = 0;
+      int lastTotal = 0;
+      final mockClient = MockClient((request) async {
+        if (request.method == 'GET' && request.url.path == '/api/v1/books/b1/progress') {
+          expect(request.url.queryParameters['format'], 'pdf');
+          return http.Response(
+            jsonEncode({
+              'format': 'pdf',
+              'file_id': 'f1',
+              'page_number': 9,
+              'total_pages': 30,
+              'progress': 0.3,
+              'updated_at': '2026-01-01T00:00:00Z',
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (request.method == 'POST' && request.url.path == '/api/v1/books/b1/progress') {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          expect(body['format'], 'pdf');
+          expect(body['page_number'], 10);
+          return http.Response(
+            jsonEncode({
+              'format': 'pdf',
+              'file_id': 'f1',
+              'page_number': 10,
+              'total_pages': 30,
+              'progress': 0.33,
+              'updated_at': '2026-01-01T00:01:00Z',
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (request.method == 'POST' && request.url.path == '/api/v1/books/upload/stage') {
+          return http.Response(
+            jsonEncode({
+              'job_id': 'stream-job-1',
+              'status': 'staged',
+              'filename': 'manual.pdf',
+              'book_type': 'pdf',
+              'page_count': 12,
+              'metadata': {'title': 'Manual', 'authors': ['Ada'], 'book_type': 'pdf'},
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response('Not found', 404);
+      });
+
+      final apiService = ApiService(baseUrl: 'http://localhost:8080', client: mockClient);
+      final fetched = await apiService.getReadingProgress('b1', format: 'pdf');
+      expect(fetched.pageNumber, 9);
+
+      final saved = await apiService.saveReadingProgress(
+        'b1',
+        format: 'pdf',
+        fileId: 'f1',
+        pageNumber: 10,
+        totalPages: 30,
+        progress: 0.33,
+      );
+      expect(saved.pageNumber, 10);
+
+      final chunks = [
+        [1, 2, 3, 4],
+        [5, 6],
+      ];
+      final staged = await apiService.stageUploadBookStream(
+        filename: 'manual.pdf',
+        openRead: () => Stream.fromIterable(chunks),
+        length: () async => 6,
+        onProgress: (sent, total) {
+          lastSent = sent;
+          lastTotal = total;
+        },
+      );
+      expect(staged.jobId, 'stream-job-1');
+      expect(lastSent, 6);
+      expect(lastTotal, 6);
     });
   });
 }

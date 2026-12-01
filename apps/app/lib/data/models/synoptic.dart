@@ -7,6 +7,10 @@ class SynopticCitation {
   final int chapterIndex;
   final int startParagraph;
   final int endParagraph;
+  final String sourceFormat;
+  final String? bookFileId;
+  final int? startPage;
+  final int? endPage;
   final String excerpt;
   final double? cosineDistance;
 
@@ -19,11 +23,29 @@ class SynopticCitation {
     required this.chapterIndex,
     this.startParagraph = 0,
     this.endParagraph = 0,
+    this.sourceFormat = 'epub',
+    this.bookFileId,
+    this.startPage,
+    this.endPage,
     this.excerpt = '',
     this.cosineDistance,
   });
 
-  String get chipLabel => '$bookTitle · Ch. $chapterIndex';
+  bool get isPdf => sourceFormat.toLowerCase() == 'pdf';
+
+  String? get pageLabel {
+    if (startPage == null || startPage! <= 0) return null;
+    if (endPage == null || endPage! <= startPage!) return 'p. $startPage';
+    return 'pp. $startPage–$endPage';
+  }
+
+  String get chipLabel {
+    final pLabel = pageLabel;
+    if (isPdf && pLabel != null) {
+      return '$bookTitle · $pLabel';
+    }
+    return '$bookTitle · Ch. $chapterIndex';
+  }
 
   factory SynopticCitation.fromJson(Map<String, dynamic> json) {
     return SynopticCitation(
@@ -35,6 +57,10 @@ class SynopticCitation {
       chapterIndex: (json['chapter_index'] as num?)?.toInt() ?? 0,
       startParagraph: (json['start_paragraph'] as num?)?.toInt() ?? 0,
       endParagraph: (json['end_paragraph'] as num?)?.toInt() ?? 0,
+      sourceFormat: (json['source_format'] as String? ?? 'epub').toLowerCase(),
+      bookFileId: json['book_file_id'] as String?,
+      startPage: (json['start_page'] as num?)?.toInt(),
+      endPage: (json['end_page'] as num?)?.toInt(),
       excerpt: json['excerpt'] as String? ?? '',
       cosineDistance: (json['cosine_distance'] as num?)?.toDouble(),
     );
@@ -50,6 +76,10 @@ class SynopticCitation {
       'chapter_index': chapterIndex,
       'start_paragraph': startParagraph,
       'end_paragraph': endParagraph,
+      'source_format': sourceFormat,
+      if (bookFileId != null) 'book_file_id': bookFileId,
+      if (startPage != null) 'start_page': startPage,
+      if (endPage != null) 'end_page': endPage,
       'excerpt': excerpt,
       if (cosineDistance != null) 'cosine_distance': cosineDistance,
     };

@@ -28,24 +28,7 @@ class _UploadsViewState extends ConsumerState<UploadsView> {
 
   Future<void> _pickFiles() async {
     try {
-      final result = await FilePicker.pickFiles(
-        type: FileType.custom,
-        allowedExtensions: ['epub', 'm4b', 'mp3', 'm4a', 'flac'],
-        allowMultiple: true,
-      );
-
-      if (result.isEmpty) return;
-
-      final pickedList = <PickedEpubFile>[];
-      for (final f in result) {
-        if (!isSupportedBook(f.name)) continue;
-        pickedList.add(PickedEpubFile(
-          name: f.name,
-          path: f.path,
-          readBytes: () => f.readAsBytes(),
-        ));
-      }
-
+      final pickedList = await pickBookFiles();
       if (pickedList.isNotEmpty && mounted) {
         await ref.read(uploadProvider.notifier).uploadEpubFiles(pickedList);
       }
@@ -91,6 +74,8 @@ class _UploadsViewState extends ConsumerState<UploadsView> {
         droppedBooks.add(PickedEpubFile(
           name: item.name,
           path: item.path.isNotEmpty ? item.path : null,
+          openRead: () => item.openRead(),
+          length: () => item.length(),
           readBytes: () => item.readAsBytes(),
         ));
       } else if (isSupportedCover(item.name)) {
@@ -109,7 +94,7 @@ class _UploadsViewState extends ConsumerState<UploadsView> {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text(
-              'No valid ebook or audiobook files detected in dropped items',
+              'No valid ebook, PDF, or audiobook files detected in dropped items',
             ),
           ),
         );
@@ -950,28 +935,21 @@ class _MetadataInspectorState extends ConsumerState<_MetadataInspector> {
     super.dispose();
   }
 
+  bool _forceSeparateBook = false;
+
   String get _currentDestinationPreview {
-    final rawAuthor = _authorController.text.trim();
-    final cleanAuthor = rawAuthor.isNotEmpty
-        ? rawAuthor
-              .split(',')
-              .first
-              .replaceAll(RegExp(r'[/\\:*?"<>|]'), '')
-              .trim()
-        : 'Unknown';
-    final authorSegment = StagedMetadata.sanitizePathSegment(
-      cleanAuthor.isEmpty ? 'Unknown' : cleanAuthor,
+    final authors = _authorController.text
+        .split(',')
+        .map((a) => a.trim())
+        .where((a) => a.isNotEmpty)
+        .toList();
+    final updatedMeta = widget.job.metadata.copyWith(
+      title: _titleController.text.trim().isEmpty
+          ? 'Untitled'
+          : _titleController.text.trim(),
+      authors: authors.isEmpty ? const ['Unknown'] : authors,
     );
-    final rawTitle = _titleController.text.trim();
-    final cleanTitle =
-        rawTitle.replaceAll(RegExp(r'[/\\:*?"<>|]'), '').trim();
-    final titleSegment = StagedMetadata.sanitizePathSegment(
-      cleanTitle.isEmpty ? 'Untitled' : cleanTitle,
-    );
-    final ext = widget.job.filename.contains('.')
-        ? '.${widget.job.filename.split('.').last.toLowerCase()}'
-        : (widget.job.metadata.bookType == 'audiobook' ? '.m4b' : '.epub');
-    return '/library/$authorSegment/$titleSegment/$titleSegment$ext';
+    return widget.job.copyWith(metadata: updatedMeta).formatDestinationPreview();
   }
 
   bool get _hasMissingAuthorWarning {
@@ -1142,6 +1120,8 @@ class _MetadataInspectorState extends ConsumerState<_MetadataInspector> {
       narrator: _narratorController.text.trim().isNotEmpty
           ? _narratorController.text.trim()
           : null,
+      attachToBookId: _forceSeparateBook ? null : widget.job.matchedBook?.id,
+      forceSeparateBook: _forceSeparateBook,
     );
 
     final book = await ref
@@ -1152,6 +1132,10 @@ class _MetadataInspectorState extends ConsumerState<_MetadataInspector> {
       if (book != null) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Added "${book.title}" to library')),
+        );
+      } else if (ref.read(uploadProvider).error == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('PDF queued for background processing')),
         );
       }
     }
@@ -1406,6 +1390,77 @@ class _MetadataInspectorState extends ConsumerState<_MetadataInspector> {
                 decoration: const InputDecoration(
                   labelText: 'Narrator (optional)',
                   isDense: true,
+                ),
+              ),
+              const SizedBox(height: AppTokens.space12),
+            ],
+            if (widget.job.metadata.pageCount != null &&
+                widget.job.metadata.pageCount! > 0) ...[
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: AppTokens.space12,
+                  vertical: AppTokens.space8,
+                ),
+                decoration: BoxDecoration(
+                  color: colors.containerLow,
+                  borderRadius: BorderRadius.circular(AppTokens.radiusSm),
+                  border: Border.all(color: colors.subtleBorder),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.picture_as_pdf_outlined,
+                      size: 16,
+                      color: colors.accentPrimary,
+                    ),
+                    const SizedBox(width: AppTokens.space8),
+                    Text(
+                      '${widget.job.metadata.pageCount} pages',
+                      style: AppTypography.mono(
+                        fontSize: 12,
+                        color: colors.ink,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: AppTokens.space12),
+            ],
+            if (widget.job.matchedBook != null) ...[
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: AppTokens.space12,
+                  vertical: AppTokens.space8,
+                ),
+                decoration: BoxDecoration(
+                  color: colors.containerLow,
+                  borderRadius: BorderRadius.circular(AppTokens.radiusSm),
+                  border: Border.all(color: colors.accentPrimary.withValues(alpha: 0.4)),
+                ),
+                child: SwitchListTile(
+                  key: const Key('upload_force_separate_toggle'),
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    'Attach as companion to "${widget.job.matchedBook!.title}"',
+                    style: AppTypography.bodySans(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: colors.ink,
+                    ),
+                  ),
+                  subtitle: Text(
+                    _forceSeparateBook
+                        ? 'Will be imported as a separate book'
+                        : 'Turn off to import as a separate book',
+                    style: AppTypography.captionSans(
+                      fontSize: 11,
+                      color: colors.mutedInk,
+                    ),
+                  ),
+                  value: !_forceSeparateBook,
+                  onChanged: (attach) =>
+                      setState(() => _forceSeparateBook = !attach),
                 ),
               ),
               const SizedBox(height: AppTokens.space12),

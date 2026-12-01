@@ -72,9 +72,26 @@ func normalizeAuthorCandidates(authors []string) []string {
 // 1. Tries normalized title + author match first.
 // 2. Falls back to normalized title-only match when exactly one ebook candidate normalizes to an exact title match.
 func MatchBookForReadalong(ctx context.Context, repo StorageEngine, title string, authors []string) (*Book, error) {
+	return MatchExistingBookForCompanion(ctx, repo, title, authors, []string{"ebook"})
+}
+
+// MatchExistingBookForCompanion searches existing shelf items matching allowedBookTypes
+// (e.g. ["ebook"] or ["ebook", "audiobook"]) for a companion attachment match.
+func MatchExistingBookForCompanion(ctx context.Context, repo StorageEngine, title string, authors []string, allowedBookTypes []string) (*Book, error) {
 	normTitle := NormalizeReadalongMatchText(title)
 	if normTitle == "" || normTitle == "untitled" {
 		return nil, nil
+	}
+
+	allowed := make(map[string]bool, len(allowedBookTypes))
+	for _, t := range allowedBookTypes {
+		t = strings.ToLower(strings.TrimSpace(t))
+		if t != "" {
+			allowed[t] = true
+		}
+	}
+	if len(allowed) == 0 {
+		allowed["ebook"] = true
 	}
 
 	books, err := repo.ListBooks(ctx, BookFilter{Limit: 1000})
@@ -87,8 +104,11 @@ func MatchBookForReadalong(ctx context.Context, repo StorageEngine, title string
 		if b == nil {
 			continue
 		}
-		// Match against primary ebook shelf items (keep ebook primary, ignore standalone audiobooks)
-		if b.BookType != "" && b.BookType != "ebook" {
+		bt := strings.ToLower(strings.TrimSpace(b.BookType))
+		if bt == "" {
+			bt = "ebook"
+		}
+		if !allowed[bt] {
 			continue
 		}
 		if NormalizeReadalongMatchText(b.Title) == normTitle {

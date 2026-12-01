@@ -2646,6 +2646,204 @@ func BenchmarkSearchParagraphs(b *testing.B) {
 	})
 }
 
+func TestPDFRepositoryOperations(t *testing.T) {
+	t.Run("BunSQLite", func(t *testing.T) {
+		_, repo := setupTestDB(t)
+		defer repo.Close()
+		runPDFRepositorySuite(t, repo)
+	})
+	t.Run("RawSQLite", func(t *testing.T) {
+		ctx := context.Background()
+		db, err := database.OpenSQLite(":memory:")
+		if err != nil {
+			t.Fatalf("OpenSQLite: %v", err)
+		}
+		defer db.Close()
+		if err := database.RunMigrations(ctx, db); err != nil {
+			t.Fatalf("RunMigrations: %v", err)
+		}
+		repo := repository.NewSQLiteStorageEngine(db)
+		runPDFRepositorySuite(t, repo)
+	})
+}
+
+func runPDFRepositorySuite(t *testing.T, repo repository.StorageEngine) {
+	t.Helper()
+	ctx := context.Background()
+
+	// 1. Create book and test ReconcileBookFiles preserves ULID, page_count, and text_layer_status across rescans.
+	book := &repository.Book{
+		Title:    "Designing Systems",
+		FilePath: "Author/Designing Systems/Designing Systems.pdf",
+		BookType: "ebook",
+		Layout:   "pdf",
+	}
+	if err := repo.CreateBook(ctx, book); err != nil {
+		t.Fatalf("CreateBook: %v", err)
+	}
+
+	sz := int64(12345)
+	mod := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	pages := 240
+	tls := "full"
+	reconciled1, err := repo.ReconcileBookFiles(ctx, book.ID, []*repository.BookFile{
+		{
+			FileType:        "pdf",
+			FilePath:        book.FilePath,
+			FileSizeBytes:   &sz,
+			FileModifiedAt:  &mod,
+			PageCount:       &pages,
+			TextLayerStatus: &tls,
+		},
+	})
+	if err != nil || len(reconciled1) != 1 {
+		t.Fatalf("ReconcileBookFiles initial: len=%d err=%v", len(reconciled1), err)
+	}
+	origFileID := reconciled1[0].ID
+
+	// Add PDF highlight referencing book_file_id.
+	pgNum := 42
+	loc := `{"v":1,"page":42,"rects":[[0.1,0.2,0.8,0.25]]}`
+	if err := repo.CreateHighlight(ctx, &repository.Highlight{
+		BookID:       book.ID,
+		Format:       "pdf",
+		BookFileID:   &origFileID,
+		PageNumber:   &pgNum,
+		SelectedText: "Raft consensus",
+		Location:     &loc,
+	}); err != nil {
+		t.Fatalf("CreateHighlight: %v", err)
+	}
+
+	// Re-reconcile unchanged file with nil PageCount/TextLayerStatus -> preserves ID, PageCount, TextLayerStatus, and highlight!
+	reconciled2, err := repo.ReconcileBookFiles(ctx, book.ID, []*repository.BookFile{
+		{
+			FileType:       "pdf",
+			FilePath:       book.FilePath,
+			FileSizeBytes:  &sz,
+			FileModifiedAt: &mod,
+		},
+	})
+	if err != nil || len(reconciled2) != 1 {
+		t.Fatalf("ReconcileBookFiles second: len=%d err=%v", len(reconciled2), err)
+	}
+	if reconciled2[0].ID != origFileID {
+		t.Fatalf("expected stable BookFile ID %s, got %s", origFileID, reconciled2[0].ID)
+	}
+	if reconciled2[0].PageCount == nil || *reconciled2[0].PageCount != 240 {
+		t.Fatalf("expected preserved PageCount 240, got %v", reconciled2[0].PageCount)
+	}
+	if reconciled2[0].TextLayerStatus == nil || *reconciled2[0].TextLayerStatus != "full" {
+		t.Fatalf("expected preserved TextLayerStatus 'full', got %v", reconciled2[0].TextLayerStatus)
+	}
+	hls, err := repo.ListHighlightsByBookID(ctx, book.ID)
+	if err != nil || len(hls) != 1 || hls[0].Format != "pdf" || hls[0].PageNumber == nil || *hls[0].PageNumber != 42 {
+		t.Fatalf("expected PDF highlight preserved across rescan, got %+v err=%v", hls, err)
+	}
+
+	// 2. Chapters: PDF chapter is excluded from GetBookSpine (epub-only) and returned by GetChaptersByFormat.
+	href := "page=1-20"
+	pdfCh := &repository.Chapter{
+		BookID:       book.ID,
+		BookFileID:   &origFileID,
+		SourceFormat: "pdf",
+		ChapterIndex: 1,
+		ContentPlain: "Distributed consensus requires quorum agreement.",
+		Href:         &href,
+	}
+	if err := repo.CreateChapter(ctx, pdfCh); err != nil {
+		t.Fatalf("CreateChapter: %v", err)
+	}
+	spine, err := repo.GetBookSpine(ctx, book.ID)
+	if err != nil || len(spine) != 0 {
+		t.Fatalf("expected empty EPUB spine for PDF-only book, got len=%d err=%v", len(spine), err)
+	}
+	pdfChapters, err := repo.GetChaptersByFormat(ctx, book.ID, "pdf")
+	if err != nil || len(pdfChapters) != 1 {
+		t.Fatalf("expected 1 pdf chapter, got len=%d err=%v", len(pdfChapters), err)
+	}
+
+	// 3. Paragraphs + FTS search carry start_page, end_page, source_format, book_file_id.
+	sp, ep := 12, 13
+	if err := repo.CreateParagraphs(ctx, []*repository.Paragraph{
+		{
+			BookID:         book.ID,
+			ChapterID:      pdfCh.ID,
+			ChapterIndex:   1,
+			StartParagraph: 1,
+			EndParagraph:   1,
+			StartPage:      &sp,
+			EndPage:        &ep,
+			Content:        "Quorum consensus algorithm in distributed systems.",
+		},
+	}); err != nil {
+		t.Fatalf("CreateParagraphs: %v", err)
+	}
+	hits, err := repo.SearchFTSParagraphs(ctx, "Quorum consensus", repository.SearchFilter{BookID: &book.ID, Limit: 5})
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("SearchFTSParagraphs: len=%d err=%v", len(hits), err)
+	}
+	if hits[0].SourceFormat != "pdf" || hits[0].StartPage == nil || *hits[0].StartPage != 12 || hits[0].EndPage == nil || *hits[0].EndPage != 13 || hits[0].BookFileID == nil || *hits[0].BookFileID != origFileID {
+		t.Fatalf("unexpected PDF SearchHit metadata: %+v", hits[0])
+	}
+
+	// 4. Unified ReadingProgress upsert, get, batch, and transfer.
+	totalP := 240
+	if err := repo.UpsertReadingProgress(ctx, &repository.ReadingProgress{
+		BookID:     book.ID,
+		UserID:     "user-1",
+		Format:     "pdf",
+		FileID:     &origFileID,
+		PageNumber: &pgNum,
+		TotalPages: &totalP,
+		Progress:   0.175,
+	}); err != nil {
+		t.Fatalf("UpsertReadingProgress: %v", err)
+	}
+	batch, err := repo.GetReadingProgressBatch(ctx, "user-1", []string{book.ID})
+	if err != nil || len(batch[book.ID]) != 1 || batch[book.ID][0].Format != "pdf" || *batch[book.ID][0].PageNumber != 42 {
+		t.Fatalf("unexpected GetReadingProgressBatch result: %+v err=%v", batch, err)
+	}
+
+	// 5. ReparentBookFiles + TransferReadingProgress across duplicate PDF merge.
+	targetBook := &repository.Book{
+		Title:    "Designing Systems",
+		FilePath: "Author/Designing Systems v2/Designing Systems.pdf",
+		BookType: "ebook",
+		Layout:   "pdf",
+	}
+	if err := repo.CreateBook(ctx, targetBook); err != nil {
+		t.Fatalf("CreateBook target: %v", err)
+	}
+	targetFiles, err := repo.ReconcileBookFiles(ctx, targetBook.ID, []*repository.BookFile{
+		{FileType: "pdf", FilePath: targetBook.FilePath},
+	})
+	if err != nil || len(targetFiles) != 1 {
+		t.Fatalf("ReconcileBookFiles target: %v", err)
+	}
+	if err := repo.TransferBookmarksAndHighlights(ctx, book.ID, targetBook.ID); err != nil {
+		t.Fatalf("TransferBookmarksAndHighlights: %v", err)
+	}
+	if err := repo.ReparentBookFiles(ctx, book.ID, targetBook.ID); err != nil {
+		t.Fatalf("ReparentBookFiles: %v", err)
+	}
+	if err := repo.TransferReadingProgress(ctx, book.ID, targetBook.ID); err != nil {
+		t.Fatalf("TransferReadingProgress: %v", err)
+	}
+	if err := repo.DeleteBook(ctx, book.ID); err != nil {
+		t.Fatalf("DeleteBook source: %v", err)
+	}
+	targetHls, err := repo.ListHighlightsByBookID(ctx, targetBook.ID)
+	if err != nil || len(targetHls) != 1 || targetHls[0].BookFileID == nil || *targetHls[0].BookFileID != targetFiles[0].ID {
+		t.Fatalf("expected highlight remapped to target BookFile %s, got %+v err=%v", targetFiles[0].ID, targetHls, err)
+	}
+	targetRP, err := repo.GetReadingProgress(ctx, "user-1", targetBook.ID)
+	if err != nil || len(targetRP) != 1 || targetRP[0].Format != "pdf" {
+		t.Fatalf("expected transferred reading progress, got %+v err=%v", targetRP, err)
+	}
+}
+
+
 
 
 

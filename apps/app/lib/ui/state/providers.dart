@@ -21,6 +21,7 @@ import '../../data/repositories/reader_repository.dart';
 import '../../data/services/api_service.dart';
 import '../../data/services/storage_service.dart';
 import '../../data/utils/connect_diagnostics.dart';
+import '../../platform/pdf_cache.dart';
 import '../../platform/qr_scanner_service.dart';
 import '../core/theme.dart';
 import '../features/library/library_query_parser.dart';
@@ -230,6 +231,7 @@ class AuthNotifier extends Notifier<AuthState> {
       final isAuthed = await authRepo.checkInitialAuth();
       if (isAuthed) {
         final savedUsername = storage.getSavedUsername() ?? 'Connected';
+        final savedUserId = storage.getSavedUserId();
         final savedUrl = storage.getServerUrl() ?? state.serverUrl ?? '';
         final savedToken = storage.getAuthToken();
         ref.read(sessionCredentialsProvider.notifier).update(
@@ -237,7 +239,13 @@ class AuthNotifier extends Notifier<AuthState> {
               token: savedToken,
             );
         state = state.copyWith(
-          user: User(id: 'current', username: savedUsername, role: 'user'),
+          user: User(
+            id: (savedUserId != null && savedUserId.isNotEmpty)
+                ? savedUserId
+                : 'current',
+            username: savedUsername,
+            role: 'user',
+          ),
           isLoading: false,
           serverUrl: savedUrl,
           token: savedToken,
@@ -391,6 +399,9 @@ class AuthNotifier extends Notifier<AuthState> {
         await clearHtmlAuthCookies();
       } catch (_) {}
       await storage.clearAuthToken();
+      try {
+        await purgePdfDiskCache();
+      } catch (_) {}
       ref.read(apiServiceProvider).updateConnection(newToken: '');
       ref.read(sessionCredentialsProvider.notifier).update(clearToken: true);
       state = state.copyWith(
@@ -413,6 +424,9 @@ class AuthNotifier extends Notifier<AuthState> {
     } catch (_) {}
     final authRepo = ref.read(authRepositoryProvider);
     await authRepo.logout(clearServerUrl: clearServerUrl);
+    try {
+      await purgePdfDiskCache();
+    } catch (_) {}
     final storage = ref.read(storageServiceProvider);
     final nextServerUrl = clearServerUrl
         ? resolveDefaultServerUrl()

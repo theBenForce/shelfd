@@ -180,13 +180,14 @@ func CastScopeAllowsRequest(scopes []string, method, reqPath string) bool {
 		case "/api/v1/audiobooks/" + bookID + "/stream",
 			"/api/v1/books/" + bookID + "/audio",
 			"/api/v1/books/" + bookID + "/cover",
+			"/api/v1/books/" + bookID + "/download",
 			"/api/v1/books/" + bookID + "/readalong.vtt":
 			return true
 		}
 		if strings.HasPrefix(reqPath, "/api/v1/books/"+bookID+"/assets/") {
 			return true
 		}
-		if strings.HasPrefix(reqPath, "/api/v1/books/"+bookID+"/files/") && strings.HasSuffix(reqPath, "/stream") {
+		if strings.HasPrefix(reqPath, "/api/v1/books/"+bookID+"/files/") && (strings.HasSuffix(reqPath, "/stream") || strings.HasSuffix(reqPath, "/download")) {
 			return true
 		}
 		if strings.HasPrefix(reqPath, "/api/v1/books/"+bookID+"/chapters/") && strings.HasSuffix(reqPath, "/html") {
@@ -248,9 +249,9 @@ func CORSMiddleware(next http.Handler) http.Handler {
 		if reqHeaders != "" {
 			w.Header().Set("Access-Control-Allow-Headers", reqHeaders)
 		} else {
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Cache-Control, X-Requested-With, MCP-Protocol-Version, Mcp-Session-Id, Mcp-Method, Mcp-Name")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Cache-Control, X-Requested-With, Range, If-Range, If-None-Match, If-Modified-Since, MCP-Protocol-Version, Mcp-Session-Id, Mcp-Method, Mcp-Name")
 		}
-		w.Header().Set("Access-Control-Expose-Headers", "MCP-Protocol-Version, Mcp-Session-Id, Content-Type, Authorization, Content-Disposition")
+		w.Header().Set("Access-Control-Expose-Headers", "MCP-Protocol-Version, Mcp-Session-Id, Content-Type, Authorization, Content-Disposition, Accept-Ranges, Content-Range, Content-Length, ETag, Last-Modified")
 		w.Header().Set("Access-Control-Max-Age", "86400")
 
 		if r.Method == http.MethodOptions {

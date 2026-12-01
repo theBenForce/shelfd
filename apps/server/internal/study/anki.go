@@ -269,8 +269,25 @@ func BuildAnkiCSV(cards []StudyCard) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+func formatStudyPageCite(startPage, endPage *int) string {
+	if startPage == nil || *startPage <= 0 {
+		return ""
+	}
+	if endPage == nil || *endPage <= *startPage {
+		return fmt.Sprintf("p. %d", *startPage)
+	}
+	return fmt.Sprintf("pp. %d–%d", *startPage, *endPage)
+}
+
 func formatCardBackWithAttribution(card StudyCard) string {
 	back := strings.TrimSpace(card.Back)
+	if pageCite := formatStudyPageCite(card.StartPage, card.EndPage); pageCite != "" {
+		attr := fmt.Sprintf("Chapter %d, %s", card.ChapterIndex, pageCite)
+		if back == "" {
+			return "(" + attr + ")"
+		}
+		return fmt.Sprintf("%s\n\n— %s", back, attr)
+	}
 	if card.ChapterIndex > 0 || card.StartParagraph > 0 {
 		attr := fmt.Sprintf("Chapter %d", card.ChapterIndex)
 		if card.StartParagraph > 0 {

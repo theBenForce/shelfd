@@ -104,4 +104,23 @@ func TestMatchBookForReadalong_TitleAuthorAndFallback(t *testing.T) {
 	if mNone != nil {
 		t.Fatalf("expected nil for non-matching book, got %+v", mNone)
 	}
+
+	// 5. Companion matching against audiobook + ebook targets
+	ab := &repository.Book{
+		ID:       "b-audio-companion",
+		Title:    "The Way of Kings",
+		FilePath: "Brandon Sanderson/The Way of Kings/01.m4b",
+		BookType: "audiobook",
+	}
+	if err := repo.CreateBook(ctx, ab); err != nil {
+		t.Fatalf("CreateBook audiobook: %v", err)
+	}
+	matched, err := repository.MatchExistingBookForCompanion(ctx, repo, "The Way of Kings", nil, []string{"ebook", "audiobook"})
+	if err != nil {
+		t.Fatalf("MatchExistingBookForCompanion failed: %v", err)
+	}
+	if matched == nil || matched.ID != "b-audio-companion" {
+		t.Fatalf("expected audiobook companion match b-audio-companion, got %+v", matched)
+	}
 }
+

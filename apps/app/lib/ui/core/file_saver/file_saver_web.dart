@@ -22,6 +22,9 @@ String _inferMimeType(String fileName, String? mimeType) {
   if (lower.endsWith('.zip')) {
     return 'application/zip';
   }
+  if (lower.endsWith('.pdf')) {
+    return 'application/pdf';
+  }
   return 'application/epub+zip';
 }
 

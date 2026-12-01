@@ -716,3 +716,44 @@ func TestCacheAndPluginCatalogCacheConfigEnvOverrides(t *testing.T) {
 	}
 }
 
+func TestStorageMaxUploadBytes(t *testing.T) {
+	cfg := config.DefaultConfig()
+	if cfg.Storage.MaxUploadBytes != config.DefaultMaxUploadBytes {
+		t.Fatalf("expected default MaxUploadBytes %d, got %d", config.DefaultMaxUploadBytes, cfg.Storage.MaxUploadBytes)
+	}
+
+	t.Setenv("SHELFD_STORAGE_MAX_UPLOAD_BYTES", "536870912")
+	config.ApplyEnvOverrides(cfg)
+	if cfg.Storage.MaxUploadBytes != 536870912 {
+		t.Errorf("expected MaxUploadBytes override 536870912, got %d", cfg.Storage.MaxUploadBytes)
+	}
+
+	// Non-positive or malformed values must be ignored.
+	t.Setenv("SHELFD_STORAGE_MAX_UPLOAD_BYTES", "0")
+	config.ApplyEnvOverrides(cfg)
+	if cfg.Storage.MaxUploadBytes != 536870912 {
+		t.Errorf("expected non-positive override to be ignored, got %d", cfg.Storage.MaxUploadBytes)
+	}
+
+	t.Setenv("SHELFD_STORAGE_MAX_UPLOAD_BYTES", "-10")
+	config.ApplyEnvOverrides(cfg)
+	if cfg.Storage.MaxUploadBytes != 536870912 {
+		t.Errorf("expected negative override to be ignored, got %d", cfg.Storage.MaxUploadBytes)
+	}
+
+	t.Setenv("SHELFD_STORAGE_MAX_UPLOAD_BYTES", "not-a-number")
+	config.ApplyEnvOverrides(cfg)
+	if cfg.Storage.MaxUploadBytes != 536870912 {
+		t.Errorf("expected invalid override to be ignored, got %d", cfg.Storage.MaxUploadBytes)
+	}
+
+	parsed, err := config.Parse([]byte("storage:\n  max_upload_bytes: 104857600\n"))
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if parsed.Storage.MaxUploadBytes != 104857600 {
+		t.Errorf("expected YAML max_upload_bytes 104857600, got %d", parsed.Storage.MaxUploadBytes)
+	}
+}
+
+

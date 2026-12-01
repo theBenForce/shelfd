@@ -53,6 +53,10 @@ type StudyConcept struct {
 	ChapterIndex    int      `json:"chapter_index"`
 	StartParagraph  int      `json:"start_paragraph"`
 	EndParagraph    int      `json:"end_paragraph"`
+	SourceFormat    string   `json:"source_format,omitempty"`
+	BookFileID      *string  `json:"book_file_id,omitempty"`
+	StartPage       *int     `json:"start_page,omitempty"`
+	EndPage         *int     `json:"end_page,omitempty"`
 }
 
 type StudyCard struct {
@@ -63,6 +67,10 @@ type StudyCard struct {
 	ChapterIndex   int      `json:"chapter_index"`
 	StartParagraph int      `json:"start_paragraph"`
 	EndParagraph   int      `json:"end_paragraph"`
+	SourceFormat   string   `json:"source_format,omitempty"`
+	BookFileID     *string  `json:"book_file_id,omitempty"`
+	StartPage      *int     `json:"start_page,omitempty"`
+	EndPage        *int     `json:"end_page,omitempty"`
 }
 
 type ExtractRequest struct {

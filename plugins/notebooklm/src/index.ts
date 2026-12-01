@@ -134,6 +134,7 @@ async function resolveBookTitleAndFileName(
   targetTitle?: string
 ): Promise<{ title: string; fileName: string }> {
   let title = (targetTitle ?? "").trim();
+  let scannedPDFWithoutText = false;
   try {
     const res = await ctx.fetchLoopback(`/api/v1/books/${encodeURIComponent(bookId)}`, {
       headers: { Accept: "application/json" },
@@ -144,9 +145,19 @@ async function resolveBookTitleAndFileName(
       if (typeof bookObj.title === "string" && bookObj.title.trim()) {
         title = bookObj.title.trim();
       }
+      const layout = typeof bookObj.layout === "string" ? bookObj.layout.toLowerCase() : "";
+      const textLayerStatus = typeof bookObj.text_layer_status === "string" ? bookObj.text_layer_status.toLowerCase() : "";
+      const chapters = Array.isArray(data.chapters) ? data.chapters : [];
+      const highlights = Array.isArray(data.highlights) ? data.highlights : [];
+      if (layout === "pdf" && textLayerStatus === "none" && chapters.length === 0 && highlights.length === 0) {
+        scannedPDFWithoutText = true;
+      }
     }
   } catch {
     void 0;
+  }
+  if (scannedPDFWithoutText) {
+    throw new Error("pdf_no_text_layer: Scanned PDF has no embedded text layer or highlights to export to NotebookLM.");
   }
   if (!title) {
     title = bookId;

@@ -519,7 +519,7 @@ void main() {
       coverFilename: 'cover.png',
       coverBytes: _oneByOnePng,
     );
-    final book = await api.commitUploadJob(staged.jobId, staged.metadata);
+    final book = (await api.commitUploadJob(staged.jobId, staged.metadata))!;
     expect(book.id, isNotEmpty);
 
     final coverUrl = '$liveBaseUrl/api/v1/books/${book.id}/cover';

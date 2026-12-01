@@ -1,5 +1,107 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import '../../ui/core/theme.dart';
+
+class PdfHighlightRect {
+  final double left;
+  final double bottom;
+  final double right;
+  final double top;
+
+  const PdfHighlightRect({
+    required this.left,
+    required this.bottom,
+    required this.right,
+    required this.top,
+  });
+
+  bool get isValid =>
+      left >= 0.0 &&
+      right <= 1.0 &&
+      left < right &&
+      bottom >= 0.0 &&
+      top <= 1.0 &&
+      bottom < top;
+
+  List<double> toList() => [left, bottom, right, top];
+
+  static PdfHighlightRect? fromList(List<dynamic> raw) {
+    if (raw.length != 4) return null;
+    final l = (raw[0] as num?)?.toDouble();
+    final b = (raw[1] as num?)?.toDouble();
+    final r = (raw[2] as num?)?.toDouble();
+    final t = (raw[3] as num?)?.toDouble();
+    if (l == null || b == null || r == null || t == null) return null;
+    return PdfHighlightRect(left: l, bottom: b, right: r, top: t);
+  }
+}
+
+class PdfHighlightLocation {
+  final int v;
+  final int page;
+  final int? startChar;
+  final int? endChar;
+  final String? prefix;
+  final String? suffix;
+  final List<PdfHighlightRect> rects;
+
+  const PdfHighlightLocation({
+    this.v = 1,
+    required this.page,
+    this.startChar,
+    this.endChar,
+    this.prefix,
+    this.suffix,
+    this.rects = const [],
+  });
+
+  factory PdfHighlightLocation.fromJson(Map<String, dynamic> json) {
+    final rawRects = json['rects'] as List<dynamic>? ?? const [];
+    final parsedRects = <PdfHighlightRect>[];
+    for (final r in rawRects) {
+      if (r is List) {
+        final rect = PdfHighlightRect.fromList(r);
+        if (rect != null && rect.isValid) {
+          parsedRects.add(rect);
+        }
+      }
+    }
+    return PdfHighlightLocation(
+      v: (json['v'] as num?)?.toInt() ?? 1,
+      page: (json['page'] as num?)?.toInt() ?? 1,
+      startChar: (json['start_char'] as num?)?.toInt(),
+      endChar: (json['end_char'] as num?)?.toInt(),
+      prefix: json['prefix'] as String?,
+      suffix: json['suffix'] as String?,
+      rects: parsedRects,
+    );
+  }
+
+  static PdfHighlightLocation? tryParse(String? rawJson) {
+    if (rawJson == null || rawJson.trim().isEmpty) return null;
+    try {
+      final decoded = jsonDecode(rawJson);
+      if (decoded is Map<String, dynamic>) {
+        return PdfHighlightLocation.fromJson(decoded);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'v': v,
+      'page': page,
+      if (startChar != null) 'start_char': startChar,
+      if (endChar != null) 'end_char': endChar,
+      if (prefix != null && prefix!.isNotEmpty) 'prefix': prefix,
+      if (suffix != null && suffix!.isNotEmpty) 'suffix': suffix,
+      'rects': rects.map((r) => r.toList()).toList(),
+    };
+  }
+
+  String toJsonString() => jsonEncode(toJson());
+}
 
 enum KindleHighlightColor {
   yellow(
@@ -68,6 +170,9 @@ class Highlight {
   final String id;
   final String bookId;
   final String? chapterId;
+  final String format;
+  final String? bookFileId;
+  final int? pageNumber;
   final String selectedText;
   final String? note;
   final String color;
@@ -82,6 +187,9 @@ class Highlight {
     required this.id,
     required this.bookId,
     this.chapterId,
+    this.format = 'epub',
+    this.bookFileId,
+    this.pageNumber,
     required this.selectedText,
     this.note,
     this.color = 'yellow',
@@ -93,6 +201,8 @@ class Highlight {
     this.createdAt,
   });
 
+  bool get isPdf => format.toLowerCase() == 'pdf';
+  PdfHighlightLocation? get pdfLocation => isPdf ? PdfHighlightLocation.tryParse(location) : null;
   KindleHighlightColor get highlightColor => KindleHighlightColor.fromName(color);
 
   factory Highlight.fromJson(Map<String, dynamic> json) {
@@ -100,6 +210,9 @@ class Highlight {
       id: json['id'] as String? ?? '',
       bookId: json['book_id'] as String? ?? '',
       chapterId: json['chapter_id'] as String?,
+      format: (json['format'] as String? ?? 'epub').toLowerCase(),
+      bookFileId: json['book_file_id'] as String?,
+      pageNumber: (json['page_number'] as num?)?.toInt(),
       selectedText: json['selected_text'] as String? ?? '',
       note: json['note'] as String?,
       color: json['color'] as String? ?? 'yellow',
@@ -117,6 +230,9 @@ class Highlight {
       'id': id,
       'book_id': bookId,
       if (chapterId != null) 'chapter_id': chapterId,
+      'format': format,
+      if (bookFileId != null) 'book_file_id': bookFileId,
+      if (pageNumber != null) 'page_number': pageNumber,
       'selected_text': selectedText,
       if (note != null) 'note': note,
       'color': color,
@@ -133,6 +249,9 @@ class Highlight {
     String? id,
     String? bookId,
     String? chapterId,
+    String? format,
+    String? bookFileId,
+    int? pageNumber,
     String? selectedText,
     String? note,
     String? color,
@@ -147,6 +266,9 @@ class Highlight {
       id: id ?? this.id,
       bookId: bookId ?? this.bookId,
       chapterId: chapterId ?? this.chapterId,
+      format: format ?? this.format,
+      bookFileId: bookFileId ?? this.bookFileId,
+      pageNumber: pageNumber ?? this.pageNumber,
       selectedText: selectedText ?? this.selectedText,
       note: note ?? this.note,
       color: color ?? this.color,

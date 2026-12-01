@@ -244,6 +244,19 @@ class _AudiobookPlayerViewState extends ConsumerState<AudiobookPlayerView> {
         ),
         centerTitle: true,
         actions: [
+          if (book.hasPdf || (activeBook?.hasPdf ?? false))
+            IconButton(
+              key: const Key('audio_player_view_pdf_button'),
+              icon: const Icon(Icons.picture_as_pdf_outlined, color: Colors.white),
+              tooltip: 'View PDF',
+              onPressed: () {
+                final pdfFile = book.primaryPdfFile ?? activeBook?.primaryPdfFile;
+                final query = pdfFile != null
+                    ? 'format=pdf&fileId=${Uri.encodeComponent(pdfFile.id)}'
+                    : 'format=pdf';
+                context.push('/books/${widget.bookId}/read?$query');
+              },
+            ),
           IconButton(
             key: const Key('audio_player_cast_button'),
             icon: Icon(

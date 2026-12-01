@@ -1,4 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pdfrx/pdfrx.dart';
+import 'package:shelf/data/models/audiobook.dart';
 import 'package:shelf/data/models/author.dart';
 import 'package:shelf/data/models/book.dart';
 import 'package:shelf/data/models/book_chat.dart';
@@ -8,8 +10,10 @@ import 'package:shelf/data/models/connect_info.dart';
 import 'package:shelf/data/models/genre.dart';
 import 'package:shelf/data/models/highlight.dart';
 import 'package:shelf/data/models/queue_status.dart';
+import 'package:shelf/data/models/reading_progress.dart';
 import 'package:shelf/data/models/search_result.dart';
 import 'package:shelf/data/models/series.dart';
+import 'package:shelf/data/models/synoptic.dart';
 import 'package:shelf/data/models/upload_job.dart';
 import 'package:shelf/data/models/user.dart';
 
@@ -492,6 +496,233 @@ void main() {
       expect(status.progressPercent, 80.0);
       expect(status.isActive, isTrue);
       expect(status.toJson()['staged_uploads'], 5);
+    });
+
+    test('Book PDF capabilities, list-level has_pdf/text_layer_status, and PDF+Audio readalong gating', () {
+      final standaloneDigitalPdf = Book.fromJson({
+        'id': 'pdf-1',
+        'title': 'Digital Manual',
+        'layout': 'pdf',
+        'file_path': '/library/Author/Digital Manual.pdf',
+        'has_pdf': true,
+        'text_layer_status': 'full',
+        'files': [
+          {
+            'id': 'f-pdf-1',
+            'book_id': 'pdf-1',
+            'file_path': '/library/Author/Digital Manual.pdf',
+            'format': 'pdf',
+            'page_count': 42,
+            'text_layer_status': 'full',
+          },
+        ],
+        'reading_progress_by_format': {
+          'pdf': {
+            'format': 'pdf',
+            'file_id': 'f-pdf-1',
+            'page_number': 12,
+            'total_pages': 42,
+            'progress': 0.28,
+            'updated_at': '2026-01-01T00:00:00Z',
+          },
+        },
+      });
+      expect(standaloneDigitalPdf.isStandalonePdf, isTrue);
+      expect(standaloneDigitalPdf.hasPdf, isTrue);
+      expect(standaloneDigitalPdf.hasReadableEpub, isFalse);
+      expect(standaloneDigitalPdf.hasExtractableText, isTrue);
+      expect(standaloneDigitalPdf.primaryPdfFile?.id, 'f-pdf-1');
+      expect(standaloneDigitalPdf.canReadAlong, isFalse);
+      expect(standaloneDigitalPdf.readingProgressByFormat['pdf']?.pageNumber, 12);
+
+      final scannedPdf = Book.fromJson({
+        'id': 'pdf-scan',
+        'title': 'Scanned Artbook',
+        'layout': 'pdf',
+        'has_pdf': true,
+        'text_layer_status': 'none',
+      });
+      expect(scannedPdf.isStandalonePdf, isTrue);
+      expect(scannedPdf.hasPdf, isTrue);
+      expect(scannedPdf.hasExtractableText, isFalse);
+
+      final pdfWithAudio = Book.fromJson({
+        'id': 'pdf-audio',
+        'title': 'Field Guide + Audio',
+        'layout': 'pdf',
+        'has_audio': true,
+        'has_pdf': true,
+        'text_layer_status': 'full',
+        'readalong_status': 'ready',
+        'files': [
+          {'id': 'f-pdf', 'book_id': 'pdf-audio', 'file_path': '/lib/00-Map.pdf', 'format': 'pdf'},
+          {'id': 'f-aud', 'book_id': 'pdf-audio', 'file_path': '/lib/01-Track.m4b', 'format': 'm4b'},
+        ],
+      });
+      expect(pdfWithAudio.hasReadableEpub, isFalse);
+      expect(pdfWithAudio.canReadAlong, isFalse);
+      expect(pdfWithAudio.hasReadalong, isFalse);
+
+      final dualEpubPdf = Book.fromJson({
+        'id': 'dual-1',
+        'title': 'Dual Format Book',
+        'layout': 'reflowable',
+        'has_pdf': true,
+        'files': [
+          {'id': 'f-epub', 'book_id': 'dual-1', 'file_path': '/lib/book.epub', 'format': 'epub'},
+          {'id': 'f-pdf', 'book_id': 'dual-1', 'file_path': '/lib/book.pdf', 'format': 'pdf'},
+        ],
+      });
+      expect(dualEpubPdf.isStandalonePdf, isFalse);
+      expect(dualEpubPdf.hasReadableEpub, isTrue);
+      expect(dualEpubPdf.hasPdf, isTrue);
+      expect(dualEpubPdf.hasExtractableText, isTrue);
+    });
+
+    test('Chapter parses PDF source_format, book_file_id, and Href page spans', () {
+      final ch = Chapter.fromJson({
+        'id': 'ch-pdf-1',
+        'book_id': 'pdf-1',
+        'chapter_index': 2,
+        'title': 'Chapter 2',
+        'href': 'page=12-25',
+        'source_format': 'pdf',
+        'book_file_id': 'f-pdf-1',
+      });
+      expect(ch.sourceFormat, 'pdf');
+      expect(ch.bookFileId, 'f-pdf-1');
+      expect(ch.startPage, 12);
+      expect(ch.endPage, 25);
+    });
+
+    test('PdfHighlightLocation normalizes [left, bottom, right, top] <-> pdfrx PdfRect', () {
+      const pageWidth = 600.0;
+      const pageHeight = 800.0;
+      // pdfrx PdfRect(left, top, right, bottom) has top as 2nd positional arg (bottom < top)
+      const originalPdfRect = PdfRect(60.0, 640.0, 480.0, 600.0);
+
+      final normalized = PdfHighlightRect(
+        left: originalPdfRect.left / pageWidth,
+        bottom: originalPdfRect.bottom / pageHeight,
+        right: originalPdfRect.right / pageWidth,
+        top: originalPdfRect.top / pageHeight,
+      );
+      final loc = PdfHighlightLocation(
+        v: 1,
+        page: 7,
+        startChar: 10,
+        endChar: 42,
+        prefix: 'Before ',
+        suffix: ' after',
+        rects: [normalized],
+      );
+
+      final encoded = loc.toJsonString();
+      final decoded = PdfHighlightLocation.tryParse(encoded);
+      expect(decoded, isNotNull);
+      expect(decoded!.page, 7);
+      expect(decoded.rects.length, 1);
+      final r = decoded.rects.first;
+      expect([r.left, r.bottom, r.right, r.top], [0.1, 0.75, 0.8, 0.8]);
+
+      final reconstructed = PdfRect(
+        r.left * pageWidth,
+        r.top * pageHeight,
+        r.right * pageWidth,
+        r.bottom * pageHeight,
+      );
+      expect(reconstructed.left, closeTo(originalPdfRect.left, 1e-6));
+      expect(reconstructed.top, closeTo(originalPdfRect.top, 1e-6));
+      expect(reconstructed.right, closeTo(originalPdfRect.right, 1e-6));
+      expect(reconstructed.bottom, closeTo(originalPdfRect.bottom, 1e-6));
+
+      final highlight = Highlight.fromJson({
+        'id': 'hl-pdf-1',
+        'book_id': 'pdf-1',
+        'selected_text': 'Highlighted PDF sentence',
+        'color': 'yellow',
+        'format': 'pdf',
+        'book_file_id': 'f-pdf-1',
+        'page_number': 7,
+        'location': encoded,
+      });
+      expect(highlight.format, 'pdf');
+      expect(highlight.pageNumber, 7);
+      expect(highlight.pdfLocation?.page, 7);
+    });
+
+    test('SemanticSearchHit content fallback, SynopticCitation PDF chipLabel, and StagedUploadJob destination preview', () {
+      final hit = SemanticSearchHit.fromJson({
+        'book_id': 'pdf-1',
+        'book_title': 'Manual',
+        'author_name': 'Ada',
+        'chapter_index': 1,
+        'chapter_title': 'Section 1',
+        'content': 'Fallback content excerpt',
+        'score': 0.88,
+        'source_format': 'pdf',
+        'book_file_id': 'f-pdf-1',
+        'start_page': 4,
+        'end_page': 6,
+      });
+      expect(hit.summary, 'Fallback content excerpt');
+      expect(hit.sourceFormat, 'pdf');
+      expect(hit.startPage, 4);
+      expect(hit.endPage, 6);
+
+      final singlePageCitation = SynopticCitation.fromJson({
+        'book_id': 'pdf-1',
+        'book_title': 'Manual',
+        'chapter_index': 1,
+        'source_format': 'pdf',
+        'start_page': 5,
+        'end_page': 5,
+      });
+      expect(singlePageCitation.chipLabel, 'Manual · p. 5');
+
+      final rangePageCitation = SynopticCitation.fromJson({
+        'book_id': 'pdf-1',
+        'book_title': 'Manual',
+        'chapter_index': 2,
+        'source_format': 'pdf',
+        'start_page': 5,
+        'end_page': 8,
+      });
+      expect(rangePageCitation.chipLabel, 'Manual · pp. 5–8');
+
+      final pdfJob = StagedUploadJob.fromJson({
+        'job_id': 'job-pdf-1',
+        'status': 'staged',
+        'filename': 'manual.pdf',
+        'book_type': 'pdf',
+        'metadata': {
+          'title': 'Field Manual',
+          'authors': ['Ada Lovelace'],
+          'book_type': 'pdf',
+          'page_count': 24,
+        },
+      });
+      expect(pdfJob.metadata.pageCount, 24);
+      expect(pdfJob.formatDestinationPreview(), endsWith('.pdf'));
+
+      final bookFile = BookFile.fromJson({
+        'id': 'bf-1',
+        'book_id': 'pdf-1',
+        'file_path': '/library/Ada/manual.pdf',
+        'format': 'pdf',
+        'text_layer_status': 'none',
+      });
+      expect(bookFile.textLayerStatus, 'none');
+
+      final progress = BookReadingProgress.fromJson({
+        'format': 'pdf',
+        'file_id': 'bf-1',
+        'page_number': 3,
+        'total_pages': 10,
+        'progress': 0.3,
+      });
+      expect(progress.format, 'pdf');
+      expect(progress.pageNumber, 3);
     });
   });
 }

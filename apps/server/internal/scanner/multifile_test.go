@@ -6,9 +6,11 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/shelfd/shelfd/internal/database"
+	"github.com/shelfd/shelfd/internal/pdf"
 	"github.com/shelfd/shelfd/internal/repository"
 	"github.com/shelfd/shelfd/internal/scanner"
 )
@@ -398,4 +400,203 @@ func TestCrossFolderCompanionFiles_RescanPreservesAndPreventsDuplicates(t *testi
 		t.Fatalf("companion file %s was dropped from book_files during rescan", audioRelPath)
 	}
 }
+
+type fakePDFParser struct {
+	results map[string]*pdf.ParseResult
+	calls   int
+}
+
+func (f *fakePDFParser) ParseMetadataOnly(_ context.Context, pdfPath, coverOutPath string) (*pdf.ParseResult, error) {
+	return f.ParseFull(context.Background(), pdfPath, coverOutPath)
+}
+
+func (f *fakePDFParser) ParseFull(_ context.Context, pdfPath, coverOutPath string) (*pdf.ParseResult, error) {
+	f.calls++
+	if coverOutPath != "" {
+		// Write minimal valid JPEG header bytes
+		_ = os.WriteFile(coverOutPath, []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10}, 0o644)
+	}
+	if res, ok := f.results[filepath.Base(pdfPath)]; ok {
+		cp := *res
+		cp.CoverRendered = coverOutPath != ""
+		return &cp, nil
+	}
+	return &pdf.ParseResult{
+		Title:           "Default PDF",
+		Authors:         []string{"PDF Author"},
+		PageCount:       12,
+		TextLayerStatus: pdf.TextLayerFull,
+		CoverRendered:   coverOutPath != "",
+		Sections: []pdf.SectionResult{
+			{
+				Index: 1, Title: "Pages 1–12", StartPage: 1, EndPage: 12, Href: "page=1-12",
+				Text:  "Sample PDF text content for indexing.",
+				Pages: []pdf.PageText{{PageNumber: 1, Text: "Sample PDF text content for indexing."}},
+			},
+		},
+	}, nil
+}
+
+func TestPDFIngestion_SidecarCleanPrecedencePromotionAndULIDStability(t *testing.T) {
+	tempLib := t.TempDir()
+	tempData := t.TempDir()
+	ctx := context.Background()
+
+	db, err := database.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("creating db: %v", err)
+	}
+	defer db.Close()
+	if err := database.RunMigrations(ctx, db); err != nil {
+		t.Fatalf("run migrations: %v", err)
+	}
+	repo := repository.NewSQLiteStorageEngine(db)
+	defer repo.Close()
+
+	// 1. Standalone PDF: cover persisted in /data/covers, zero cover.* sidecars in /library, ULID preserved on rescan.
+	bookDir := filepath.Join(tempLib, "Ada Lovelace", "Analytical Engine")
+	if err := os.MkdirAll(bookDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pdfPath := filepath.Join(bookDir, "Analytical Engine.pdf")
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.4 standalone"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fp := &fakePDFParser{
+		results: map[string]*pdf.ParseResult{
+			"Analytical Engine.pdf": {
+				Title:           "Analytical Engine",
+				Authors:         []string{"Ada Lovelace"},
+				PageCount:       24,
+				TextLayerStatus: pdf.TextLayerFull,
+				Sections: []pdf.SectionResult{
+					{Index: 1, Title: "Notes A", StartPage: 1, EndPage: 20, Href: "page=1-20", Text: "First section body.", Pages: []pdf.PageText{{PageNumber: 1, Text: "First section body."}}},
+					{Index: 2, Title: "Empty Scan", StartPage: 21, EndPage: 24, Href: "page=21-24", Text: "   "},
+				},
+			},
+		},
+	}
+
+	ingester := scanner.NewIngester(repo, tempLib, tempData)
+	ingester.SetPDFParser(fp)
+
+	relPDF := filepath.Join("Ada Lovelace", "Analytical Engine", "Analytical Engine.pdf")
+	book, status, err := ingester.SyncFile(ctx, pdfPath, relPDF)
+	if err != nil || status != scanner.SyncStatusNew {
+		t.Fatalf("SyncFile standalone PDF failed: status=%v err=%v", status, err)
+	}
+	if book.Layout != "pdf" || book.BookType != "ebook" {
+		t.Fatalf("expected ebook/pdf, got %s/%s", book.BookType, book.Layout)
+	}
+	if book.CoverPath == nil || !strings.HasPrefix(*book.CoverPath, "covers/") {
+		t.Fatalf("expected /data/covers path, got %v", book.CoverPath)
+	}
+	// Verify zero cover.* sidecars written in /library
+	for _, cand := range []string{"cover.jpg", "cover.jpeg", "cover.png", "cover.webp"} {
+		if _, err := os.Stat(filepath.Join(bookDir, cand)); !os.IsNotExist(err) {
+			t.Fatalf("unexpected sidecar %s written in /library", cand)
+		}
+	}
+
+	// Only non-empty PDF section inserted (1 chapter, not 2).
+	chs, err := repo.GetChaptersByFormat(ctx, book.ID, "pdf")
+	if err != nil || len(chs) != 1 {
+		t.Fatalf("expected 1 non-empty pdf chapter, got %d (err=%v)", len(chs), err)
+	}
+	// Verify parsed only once on initial ingest.
+	if fp.calls != 1 {
+		t.Fatalf("expected single PDF parse on initial ingest, got %d", fp.calls)
+	}
+
+	// Rescan preserves book_files ULID without re-parsing.
+	filesBefore, _ := repo.GetBookFilesByBookID(ctx, book.ID)
+	if len(filesBefore) != 1 || filesBefore[0].PageCount == nil || *filesBefore[0].PageCount != 24 {
+		t.Fatalf("unexpected initial book_files: %+v", filesBefore)
+	}
+	origFileID := filesBefore[0].ID
+
+	_, status2, err := ingester.SyncFile(ctx, pdfPath, relPDF)
+	if err != nil || status2 != scanner.SyncStatusUnchanged {
+		t.Fatalf("expected unchanged on rescan, got %v err=%v", status2, err)
+	}
+	filesAfter, _ := repo.GetBookFilesByBookID(ctx, book.ID)
+	if len(filesAfter) != 1 || filesAfter[0].ID != origFileID {
+		t.Fatalf("book_files ULID mutated on rescan: before=%s after=%+v", origFileID, filesAfter)
+	}
+	if fp.calls != 1 {
+		t.Fatalf("expected zero re-parses on unchanged rescan, got %d", fp.calls)
+	}
+
+	// 2. AttachReadalongAudio onto standalone PDF promotes to audiobook + keeps zero /library sidecars.
+	audioBytes := createSampleM4A("Analytical Engine", "Chapter 1", 1, 180)
+	promoted, _, err := ingester.AttachReadalongAudio(ctx, book, "Analytical Engine.m4b", bytes.NewReader(audioBytes), []string{"Ada Lovelace"}, nil, []byte{0xFF, 0xD8, 0xFF, 0xE0})
+	if err != nil {
+		t.Fatalf("AttachReadalongAudio onto PDF failed: %v", err)
+	}
+	if promoted.BookType != "audiobook" || promoted.Layout != "reflowable" {
+		t.Fatalf("expected audiobook/reflowable after promotion, got %s/%s", promoted.BookType, promoted.Layout)
+	}
+	if _, err := os.Stat(filepath.Join(bookDir, "cover.jpg")); !os.IsNotExist(err) {
+		t.Fatalf("AttachReadalongAudio wrote cover.jpg sidecar into /library for PDF-backed book")
+	}
+
+	// 3. Scanner.Scan() orders 01-Track.m4b BEFORE 00-Map.pdf (audiobook > pdf).
+	dir2 := filepath.Join(tempLib, "Author Two", "Companion Test")
+	if err := os.MkdirAll(dir2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dir2, "00-Map.pdf"), []byte("%PDF-1.4 map"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir2, "00-Appendix.pdf"), []byte("%PDF-1.4 app"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir2, "01-Track.m4b"), createSampleM4A("Companion Test", "Track 1", 1, 100), 0o644)
+
+	s := scanner.NewScanner(tempLib)
+	discovered, err := s.Scan()
+	if err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	var dir2Files []scanner.DiscoveredFile
+	for _, d := range discovered {
+		if filepath.Dir(d.RelativePath) == filepath.Join("Author Two", "Companion Test") {
+			dir2Files = append(dir2Files, d)
+		}
+	}
+	if len(dir2Files) != 3 || dir2Files[0].FileType != "audiobook" {
+		t.Fatalf("expected audiobook first in Companion Test dir, got %+v", dir2Files)
+	}
+
+	// Ingest dir2 -> audiobook primary + 2 companion PDFs with monotonic chapter_index (1, 2).
+	for _, d := range dir2Files {
+		if _, _, err := ingester.SyncFile(ctx, d.FullPath, d.RelativePath); err != nil {
+			t.Fatalf("SyncFile %s failed: %v", d.RelativePath, err)
+		}
+	}
+	compBook, err := repo.GetBookByDirectory(ctx, filepath.Join("Author Two", "Companion Test"))
+	if err != nil || compBook.BookType != "audiobook" {
+		t.Fatalf("expected audiobook primary for Companion Test, got %+v err=%v", compBook, err)
+	}
+	pdfChs, err := repo.GetChaptersByFormat(ctx, compBook.ID, "pdf")
+	if err != nil || len(pdfChs) != 2 {
+		t.Fatalf("expected 2 monotonic companion PDF chapters, got %d (err=%v)", len(pdfChs), err)
+	}
+	if pdfChs[0].ChapterIndex != 1 || pdfChs[1].ChapterIndex != 2 {
+		t.Fatalf("expected monotonic chapter indices 1,2, got %d,%d", pdfChs[0].ChapterIndex, pdfChs[1].ChapterIndex)
+	}
+
+	// 4. Sibling cover.jpg in /library is reused in place without calling PDF page-1 renderer.
+	dir3 := filepath.Join(tempLib, "Author Three", "Sibling Cover PDF")
+	_ = os.MkdirAll(dir3, 0o755)
+	_ = os.WriteFile(filepath.Join(dir3, "cover.jpg"), []byte{0xFF, 0xD8, 0xFF, 0xE0}, 0o644)
+	sibPDF := filepath.Join(dir3, "Book.pdf")
+	_ = os.WriteFile(sibPDF, []byte("%PDF-1.4 sibling"), 0o644)
+	sibBook, _, err := ingester.SyncFile(ctx, sibPDF, filepath.Join("Author Three", "Sibling Cover PDF", "Book.pdf"))
+	if err != nil {
+		t.Fatalf("SyncFile sibling cover PDF failed: %v", err)
+	}
+	expectedSibCover := filepath.Join("Author Three", "Sibling Cover PDF", "cover.jpg")
+	if sibBook.CoverPath == nil || *sibBook.CoverPath != expectedSibCover {
+		t.Fatalf("expected sibling cover %q reused in place, got %v", expectedSibCover, sibBook.CoverPath)
+	}
+}
+
 

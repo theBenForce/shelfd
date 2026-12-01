@@ -1,6 +1,6 @@
 import '../../state/upload_provider.dart';
 
-const supportedBookExtensions = {'.epub', '.m4b', '.mp3', '.m4a', '.flac'};
+const supportedBookExtensions = {'.epub', '.pdf', '.m4b', '.mp3', '.m4a', '.flac'};
 const supportedCoverExtensions = {'.jpg', '.jpeg', '.png', '.webp'};
 
 bool isSupportedBook(String path) {
@@ -18,6 +18,10 @@ bool isDirectoryPath(String path) {
 }
 
 Future<List<PickedEpubFile>> scanPathForEpubs(String path) async {
+  return [];
+}
+
+Future<List<PickedEpubFile>> pickBookFiles() async {
   return [];
 }
 

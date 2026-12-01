@@ -92,7 +92,7 @@ func (r *BunStorageEngine) GetBookByDirectory(ctx context.Context, dirRelPath st
 	book := new(Book)
 	err := r.db.NewSelect().Model(book).
 		Where("file_path LIKE ?", pattern).
-		OrderExpr("CASE WHEN file_path LIKE '%.epub' THEN 0 ELSE 1 END, created_at ASC").
+		OrderExpr("CASE WHEN LOWER(file_path) LIKE '%.epub' THEN 0 WHEN book_type = 'audiobook' THEN 1 WHEN LOWER(file_path) LIKE '%.pdf' THEN 2 ELSE 3 END, created_at ASC").
 		Limit(1).
 		Scan(ctx)
 	if err != nil {
@@ -866,6 +866,9 @@ func (r *BunStorageEngine) CreateChapter(ctx context.Context, chapter *Chapter) 
 	if chapter.ID == "" {
 		chapter.ID = ulid.New()
 	}
+	if chapter.SourceFormat == "" {
+		chapter.SourceFormat = "epub"
+	}
 	if chapter.CreatedAt.IsZero() {
 		chapter.CreatedAt = time.Now().UTC()
 	}
@@ -895,8 +898,8 @@ func (r *BunStorageEngine) GetBookSpine(ctx context.Context, bookID string) ([]*
 	var spine []*SpineItem
 	err := r.db.NewSelect().
 		TableExpr("chapters AS c").
-		ColumnExpr("c.id, c.book_id, c.chapter_index, c.title, c.summary, c.href, c.page_width, c.page_height, c.page_spread").
-		Where("c.book_id = ?", bookID).
+		ColumnExpr("c.id, c.book_id, c.book_file_id, c.source_format, c.chapter_index, c.title, c.summary, c.href, c.page_width, c.page_height, c.page_spread").
+		Where("c.book_id = ? AND c.source_format = 'epub'", bookID).
 		Order("c.chapter_index ASC").
 		Scan(ctx, &spine)
 	if err != nil {
@@ -1109,6 +1112,7 @@ func (r *BunStorageEngine) BackfillParagraphs(ctx context.Context) (int, error) 
 	err := r.db.NewSelect().
 		TableExpr("chapters AS c").
 		ColumnExpr("c.id, c.book_id, c.chapter_index, c.content_plain").
+		Where("TRIM(c.content_plain) <> ''").
 		Where("c.id NOT IN (SELECT DISTINCT chapter_id FROM paragraphs)").
 		Order("c.book_id ASC", "c.chapter_index ASC").
 		Scan(ctx, &unmigrated)
@@ -1119,7 +1123,7 @@ func (r *BunStorageEngine) BackfillParagraphs(ctx context.Context) (int, error) 
 	totalParas := 0
 	var paras []*Paragraph
 	for _, ch := range unmigrated {
-		chunks := epub.ChunkChapterParagraphs(ch.ContentPlain, 400, 1200)
+		chunks := epub.ChunkChapterParagraphs(ch.ContentPlain, epub.DefaultMinChunkChars, epub.DefaultMaxChunkChars)
 		for _, chk := range chunks {
 			paras = append(paras, &Paragraph{
 				BookID:         ch.BookID,
@@ -1265,6 +1269,10 @@ func (r *BunStorageEngine) SearchVectorParagraphs(ctx context.Context, queryEmbe
 				c.title AS chapter_title,
 				p.start_paragraph AS start_paragraph,
 				p.end_paragraph AS end_paragraph,
+				p.start_page AS start_page,
+				p.end_page AS end_page,
+				c.source_format AS source_format,
+				c.book_file_id AS book_file_id,
 				p.content AS content,
 				(v.embedding <=> ?) AS distance
 			FROM vec_paragraphs v
@@ -1289,6 +1297,7 @@ func (r *BunStorageEngine) SearchVectorParagraphs(ctx context.Context, queryEmbe
 		var hits []*SearchHit
 		for rows.Next() {
 			hit := &SearchHit{}
+			var sourceFormat sql.NullString
 			if err := rows.Scan(
 				&hit.BookID,
 				&hit.BookTitle,
@@ -1301,10 +1310,17 @@ func (r *BunStorageEngine) SearchVectorParagraphs(ctx context.Context, queryEmbe
 				&hit.ChapterTitle,
 				&hit.StartParagraph,
 				&hit.EndParagraph,
+				&hit.StartPage,
+				&hit.EndPage,
+				&sourceFormat,
+				&hit.BookFileID,
 				&hit.Content,
 				&hit.Distance,
 			); err != nil {
 				return nil, fmt.Errorf("scanning pgvector hit: %w", err)
+			}
+			if sourceFormat.Valid {
+				hit.SourceFormat = sourceFormat.String
 			}
 			hit.Summary = hit.Content
 			hits = append(hits, hit)
@@ -1339,6 +1355,10 @@ func (r *BunStorageEngine) SearchVectorParagraphs(ctx context.Context, queryEmbe
 			c.title AS chapter_title,
 			p.start_paragraph AS start_paragraph,
 			p.end_paragraph AS end_paragraph,
+			p.start_page AS start_page,
+			p.end_page AS end_page,
+			c.source_format AS source_format,
+			c.book_file_id AS book_file_id,
 			p.content AS content,
 			vec_distance_cosine(v.embedding, ?) AS distance
 		FROM vec_paragraphs v
@@ -1364,6 +1384,7 @@ func (r *BunStorageEngine) SearchVectorParagraphs(ctx context.Context, queryEmbe
 	var hits []*SearchHit
 	for rows.Next() {
 		hit := &SearchHit{}
+		var sourceFormat sql.NullString
 		if err := rows.Scan(
 			&hit.BookID,
 			&hit.BookTitle,
@@ -1376,10 +1397,17 @@ func (r *BunStorageEngine) SearchVectorParagraphs(ctx context.Context, queryEmbe
 			&hit.ChapterTitle,
 			&hit.StartParagraph,
 			&hit.EndParagraph,
+			&hit.StartPage,
+			&hit.EndPage,
+			&sourceFormat,
+			&hit.BookFileID,
 			&hit.Content,
 			&hit.Distance,
 		); err != nil {
 			return nil, fmt.Errorf("scanning sqlite vector hit: %w", err)
+		}
+		if sourceFormat.Valid {
+			hit.SourceFormat = sourceFormat.String
 		}
 		hit.Summary = hit.Content
 		hits = append(hits, hit)
@@ -1421,6 +1449,10 @@ func (r *BunStorageEngine) SearchFTSParagraphs(ctx context.Context, queryText st
 				c.title AS chapter_title,
 				p.start_paragraph AS start_paragraph,
 				p.end_paragraph AS end_paragraph,
+				p.start_page AS start_page,
+				p.end_page AS end_page,
+				c.source_format AS source_format,
+				c.book_file_id AS book_file_id,
 				p.content AS content,
 				ts_rank_cd(to_tsvector('english', p.content), plainto_tsquery('english', ?)) AS rank
 			FROM paragraphs p
@@ -1444,6 +1476,7 @@ func (r *BunStorageEngine) SearchFTSParagraphs(ctx context.Context, queryText st
 		var hits []*SearchHit
 		for rows.Next() {
 			hit := &SearchHit{}
+			var sourceFormat sql.NullString
 			var rank float64
 			if err := rows.Scan(
 				&hit.BookID,
@@ -1457,10 +1490,17 @@ func (r *BunStorageEngine) SearchFTSParagraphs(ctx context.Context, queryText st
 				&hit.ChapterTitle,
 				&hit.StartParagraph,
 				&hit.EndParagraph,
+				&hit.StartPage,
+				&hit.EndPage,
+				&sourceFormat,
+				&hit.BookFileID,
 				&hit.Content,
 				&rank,
 			); err != nil {
 				return nil, fmt.Errorf("scanning postgres FTS hit: %w", err)
+			}
+			if sourceFormat.Valid {
+				hit.SourceFormat = sourceFormat.String
 			}
 			hit.Distance = rank
 			hit.Summary = hit.Content
@@ -1485,6 +1525,10 @@ func (r *BunStorageEngine) SearchFTSParagraphs(ctx context.Context, queryText st
 			c.title AS chapter_title,
 			p.start_paragraph AS start_paragraph,
 			p.end_paragraph AS end_paragraph,
+			p.start_page AS start_page,
+			p.end_page AS end_page,
+			c.source_format AS source_format,
+			c.book_file_id AS book_file_id,
 			p.content AS content,
 			bm25(paragraphs_fts) AS rank
 		FROM paragraphs_fts f
@@ -1510,6 +1554,7 @@ func (r *BunStorageEngine) SearchFTSParagraphs(ctx context.Context, queryText st
 	var hits []*SearchHit
 	for rows.Next() {
 		hit := &SearchHit{}
+		var sourceFormat sql.NullString
 		var rank float64
 		if err := rows.Scan(
 			&hit.BookID,
@@ -1523,10 +1568,17 @@ func (r *BunStorageEngine) SearchFTSParagraphs(ctx context.Context, queryText st
 			&hit.ChapterTitle,
 			&hit.StartParagraph,
 			&hit.EndParagraph,
+			&hit.StartPage,
+			&hit.EndPage,
+			&sourceFormat,
+			&hit.BookFileID,
 			&hit.Content,
 			&rank,
 		); err != nil {
 			return nil, fmt.Errorf("scanning sqlite FTS hit: %w", err)
+		}
+		if sourceFormat.Valid {
+			hit.SourceFormat = sourceFormat.String
 		}
 		hit.Distance = rank
 		hit.Summary = hit.Content
@@ -2158,6 +2210,9 @@ func (r *BunStorageEngine) GetBookFileByFilePath(ctx context.Context, filePath s
 }
 
 func (r *BunStorageEngine) DeleteBookFile(ctx context.Context, id string) error {
+	if err := r.DeleteChaptersByBookFileID(ctx, id); err != nil {
+		return fmt.Errorf("deleting book file chapters: %w", err)
+	}
 	res, err := r.db.NewDelete().Model((*BookFile)(nil)).
 		Where("id = ?", id).
 		Exec(ctx)
@@ -2459,6 +2514,358 @@ func (r *BunStorageEngine) UpsertRecapCache(ctx context.Context, entry *RecapCac
 	}
 	return nil
 }
+
+func (r *BunStorageEngine) DeleteRecapCacheByBook(ctx context.Context, bookID string) error {
+	if _, err := r.db.NewDelete().Model((*RecapCacheEntry)(nil)).Where("book_id = ?", bookID).Exec(ctx); err != nil {
+		return fmt.Errorf("deleting recap cache by book: %w", err)
+	}
+	return nil
+}
+
+func (r *BunStorageEngine) GetChaptersByFormat(ctx context.Context, bookID string, sourceFormat string) ([]*Chapter, error) {
+	var chapters []*Chapter
+	err := r.db.NewSelect().Model(&chapters).
+		Where("book_id = ? AND source_format = ?", bookID, sourceFormat).
+		Order("chapter_index ASC").
+		Scan(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("getting chapters by format: %w", err)
+	}
+	if chapters == nil {
+		chapters = []*Chapter{}
+	}
+	return chapters, nil
+}
+
+func (r *BunStorageEngine) DeleteChaptersByFormat(ctx context.Context, bookID string, sourceFormat string) error {
+	return r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM vec_paragraphs
+			WHERE paragraph_id IN (
+				SELECT p.id FROM paragraphs p
+				JOIN chapters c ON p.chapter_id = c.id
+				WHERE c.book_id = ? AND c.source_format = ?
+			)
+		`, bookID, sourceFormat); err != nil {
+			return fmt.Errorf("deleting vec_paragraphs by format: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM paragraphs
+			WHERE chapter_id IN (SELECT id FROM chapters WHERE book_id = ? AND source_format = ?)
+		`, bookID, sourceFormat); err != nil {
+			return fmt.Errorf("deleting paragraphs by format: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM chapters WHERE book_id = ? AND source_format = ?
+		`, bookID, sourceFormat); err != nil {
+			return fmt.Errorf("deleting chapters by format: %w", err)
+		}
+		return nil
+	})
+}
+
+func (r *BunStorageEngine) DeleteChaptersByBookFileID(ctx context.Context, bookFileID string) error {
+	return r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM vec_paragraphs
+			WHERE paragraph_id IN (
+				SELECT p.id FROM paragraphs p
+				JOIN chapters c ON p.chapter_id = c.id
+				WHERE c.book_file_id = ?
+			)
+		`, bookFileID); err != nil {
+			return fmt.Errorf("deleting vec_paragraphs by book_file_id: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM paragraphs
+			WHERE chapter_id IN (SELECT id FROM chapters WHERE book_file_id = ?)
+		`, bookFileID); err != nil {
+			return fmt.Errorf("deleting paragraphs by book_file_id: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM chapters WHERE book_file_id = ?
+		`, bookFileID); err != nil {
+			return fmt.Errorf("deleting chapters by book_file_id: %w", err)
+		}
+		return nil
+	})
+}
+
+func (r *BunStorageEngine) ReconcileBookFiles(ctx context.Context, bookID string, discovered []*BookFile) ([]*BookFile, error) {
+	existing, err := r.GetBookFilesByBookID(ctx, bookID)
+	if err != nil {
+		return nil, fmt.Errorf("loading existing book files: %w", err)
+	}
+	existingByPath := make(map[string]*BookFile, len(existing))
+	for _, ef := range existing {
+		existingByPath[ef.FilePath] = ef
+	}
+
+	seenPaths := make(map[string]bool, len(discovered))
+	now := time.Now().UTC()
+	result := make([]*BookFile, 0, len(discovered))
+
+	err = r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		for _, df := range discovered {
+			if df == nil {
+				continue
+			}
+			df.BookID = bookID
+			seenPaths[df.FilePath] = true
+
+			if ef, ok := existingByPath[df.FilePath]; ok {
+				df.ID = ef.ID
+				df.CreatedAt = ef.CreatedAt
+				sameSize := (ef.FileSizeBytes == nil && df.FileSizeBytes == nil) ||
+					(ef.FileSizeBytes != nil && df.FileSizeBytes != nil && *ef.FileSizeBytes == *df.FileSizeBytes)
+				sameMod := (ef.FileModifiedAt == nil && df.FileModifiedAt == nil) ||
+					(ef.FileModifiedAt != nil && df.FileModifiedAt != nil && ef.FileModifiedAt.Unix() == df.FileModifiedAt.Unix())
+				if sameSize && sameMod {
+					if df.PageCount == nil {
+						df.PageCount = ef.PageCount
+					}
+					if df.TextLayerStatus == nil {
+						df.TextLayerStatus = ef.TextLayerStatus
+					}
+				}
+				if _, err := tx.NewUpdate().Model(df).WherePK().Exec(ctx); err != nil {
+					return fmt.Errorf("updating reconciled book_file %s: %w", df.ID, err)
+				}
+				result = append(result, df)
+				continue
+			}
+
+			if df.ID == "" {
+				df.ID = ulid.New()
+			}
+			if df.CreatedAt.IsZero() {
+				df.CreatedAt = now
+			}
+			if _, err := tx.NewInsert().Model(df).Exec(ctx); err != nil {
+				return fmt.Errorf("inserting reconciled book_file %s: %w", df.FilePath, err)
+			}
+			result = append(result, df)
+		}
+
+		for _, ef := range existing {
+			if seenPaths[ef.FilePath] {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `
+				DELETE FROM vec_paragraphs
+				WHERE paragraph_id IN (
+					SELECT p.id FROM paragraphs p
+					JOIN chapters c ON p.chapter_id = c.id
+					WHERE c.book_file_id = ?
+				)
+			`, ef.ID); err != nil {
+				return fmt.Errorf("cleaning vec_paragraphs for removed book_file %s: %w", ef.ID, err)
+			}
+			if _, err := tx.NewDelete().Model((*BookFile)(nil)).Where("id = ?", ef.ID).Exec(ctx); err != nil {
+				return fmt.Errorf("deleting removed book_file %s: %w", ef.ID, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (r *BunStorageEngine) UpdateBookFilePDFMetadata(ctx context.Context, fileID string, pageCount int, textLayerStatus string) error {
+	var tls *string
+	if strings.TrimSpace(textLayerStatus) != "" {
+		s := strings.TrimSpace(textLayerStatus)
+		tls = &s
+	}
+	res, err := r.db.NewUpdate().
+		Model((*BookFile)(nil)).
+		Set("page_count = ?", pageCount).
+		Set("text_layer_status = ?", tls).
+		Where("id = ?", fileID).
+		Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("updating book file pdf metadata: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *BunStorageEngine) ReparentBookFiles(ctx context.Context, fromBookID, toBookID string) error {
+	fromFiles, err := r.GetBookFilesByBookID(ctx, fromBookID)
+	if err != nil {
+		return fmt.Errorf("loading source book_files: %w", err)
+	}
+	toFiles, err := r.GetBookFilesByBookID(ctx, toBookID)
+	if err != nil {
+		return fmt.Errorf("loading target book_files: %w", err)
+	}
+
+	toByPath := make(map[string]*BookFile, len(toFiles))
+	var targetPrimaryPDF *BookFile
+	for _, tf := range toFiles {
+		toByPath[tf.FilePath] = tf
+		if tf.FileType == "pdf" && targetPrimaryPDF == nil {
+			targetPrimaryPDF = tf
+		}
+	}
+
+	return r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		for _, ff := range fromFiles {
+			var collisionTarget *BookFile
+			if existing, ok := toByPath[ff.FilePath]; ok {
+				collisionTarget = existing
+			} else if ff.FileType == "pdf" && targetPrimaryPDF != nil {
+				collisionTarget = targetPrimaryPDF
+			}
+
+			if collisionTarget != nil {
+				if _, err := tx.ExecContext(ctx, "UPDATE highlights SET book_file_id = ? WHERE book_file_id = ?", collisionTarget.ID, ff.ID); err != nil {
+					return fmt.Errorf("remapping highlights book_file_id: %w", err)
+				}
+				if _, err := tx.ExecContext(ctx, "UPDATE bookmarks SET book_file_id = ? WHERE book_file_id = ?", collisionTarget.ID, ff.ID); err != nil {
+					return fmt.Errorf("remapping bookmarks book_file_id: %w", err)
+				}
+				if _, err := tx.ExecContext(ctx, "UPDATE reading_progress SET file_id = ? WHERE file_id = ?", collisionTarget.ID, ff.ID); err != nil {
+					return fmt.Errorf("remapping reading_progress file_id: %w", err)
+				}
+				if _, err := tx.ExecContext(ctx, `
+					DELETE FROM vec_paragraphs
+					WHERE paragraph_id IN (
+						SELECT p.id FROM paragraphs p
+						JOIN chapters c ON p.chapter_id = c.id
+						WHERE c.book_file_id = ?
+					)
+				`, ff.ID); err != nil {
+					return fmt.Errorf("cleaning duplicate book_file vec_paragraphs: %w", err)
+				}
+				if _, err := tx.ExecContext(ctx, "DELETE FROM chapters WHERE book_file_id = ?", ff.ID); err != nil {
+					return fmt.Errorf("deleting duplicate book_file chapters: %w", err)
+				}
+				if _, err := tx.ExecContext(ctx, "DELETE FROM book_files WHERE id = ?", ff.ID); err != nil {
+					return fmt.Errorf("deleting duplicate book_file: %w", err)
+				}
+				continue
+			}
+
+			if _, err := tx.ExecContext(ctx, "UPDATE book_files SET book_id = ? WHERE id = ?", toBookID, ff.ID); err != nil {
+				return fmt.Errorf("reparenting book_file %s: %w", ff.ID, err)
+			}
+			if _, err := tx.ExecContext(ctx, "UPDATE chapters SET book_id = ? WHERE book_file_id = ?", toBookID, ff.ID); err != nil {
+				return fmt.Errorf("reparenting chapters for book_file %s: %w", ff.ID, err)
+			}
+			if _, err := tx.ExecContext(ctx, "UPDATE paragraphs SET book_id = ? WHERE chapter_id IN (SELECT id FROM chapters WHERE book_file_id = ?)", toBookID, ff.ID); err != nil {
+				return fmt.Errorf("reparenting paragraphs for book_file %s: %w", ff.ID, err)
+			}
+		}
+		return nil
+	})
+}
+
+func (r *BunStorageEngine) DeleteExpiredStagedUploadJobs(ctx context.Context, olderThan time.Time) ([]*UploadJob, error) {
+	var expired []*UploadJob
+	err := r.db.NewSelect().Model(&expired).
+		Where("status = 'staged' AND created_at < ?", olderThan.UTC()).
+		Scan(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("querying expired staged upload jobs: %w", err)
+	}
+	if len(expired) == 0 {
+		return []*UploadJob{}, nil
+	}
+	if _, err := r.db.NewDelete().Model((*UploadJob)(nil)).
+		Where("status = 'staged' AND created_at < ?", olderThan.UTC()).
+		Exec(ctx); err != nil {
+		return nil, fmt.Errorf("deleting expired staged upload jobs: %w", err)
+	}
+	return expired, nil
+}
+
+func (r *BunStorageEngine) UpsertReadingProgress(ctx context.Context, progress *ReadingProgress) error {
+	if progress.ID == "" {
+		progress.ID = ulid.New()
+	}
+	if progress.Format == "" {
+		progress.Format = "epub"
+	}
+	progress.UpdatedAt = time.Now().UTC()
+
+	q := r.db.NewInsert().Model(progress)
+	if r.isPG() {
+		q = q.On("CONFLICT (book_id, user_id, format) DO UPDATE SET file_id = EXCLUDED.file_id, chapter_index = EXCLUDED.chapter_index, page_number = EXCLUDED.page_number, total_pages = EXCLUDED.total_pages, progress = EXCLUDED.progress, updated_at = EXCLUDED.updated_at")
+	} else {
+		q = q.On("CONFLICT (book_id, user_id, format) DO UPDATE SET file_id = excluded.file_id, chapter_index = excluded.chapter_index, page_number = excluded.page_number, total_pages = excluded.total_pages, progress = excluded.progress, updated_at = excluded.updated_at")
+	}
+	if _, err := q.Exec(ctx); err != nil {
+		return fmt.Errorf("upserting reading progress: %w", err)
+	}
+	return nil
+}
+
+func (r *BunStorageEngine) GetReadingProgress(ctx context.Context, userID, bookID string) ([]*ReadingProgress, error) {
+	var out []*ReadingProgress
+	err := r.db.NewSelect().Model(&out).
+		Where("user_id = ? AND book_id = ?", userID, bookID).
+		Order("updated_at DESC").
+		Scan(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("querying reading progress: %w", err)
+	}
+	if out == nil {
+		out = []*ReadingProgress{}
+	}
+	return out, nil
+}
+
+func (r *BunStorageEngine) GetReadingProgressBatch(ctx context.Context, userID string, bookIDs []string) (map[string][]*ReadingProgress, error) {
+	result := make(map[string][]*ReadingProgress)
+	cleanIDs := nonEmptyStrings(bookIDs)
+	if len(cleanIDs) == 0 {
+		return result, nil
+	}
+	var rows []*ReadingProgress
+	err := r.db.NewSelect().Model(&rows).
+		Where("user_id = ? AND book_id IN (?)", userID, bun.In(cleanIDs)).
+		Order("updated_at DESC").
+		Scan(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("querying reading progress batch: %w", err)
+	}
+	for _, rp := range rows {
+		result[rp.BookID] = append(result[rp.BookID], rp)
+	}
+	return result, nil
+}
+
+func (r *BunStorageEngine) TransferReadingProgress(ctx context.Context, fromBookID, toBookID string) error {
+	var source []*ReadingProgress
+	if err := r.db.NewSelect().Model(&source).Where("book_id = ?", fromBookID).Scan(ctx); err != nil {
+		return fmt.Errorf("querying source reading progress: %w", err)
+	}
+	for _, rp := range source {
+		cp := *rp
+		cp.ID = ulid.New()
+		cp.BookID = toBookID
+		q := r.db.NewInsert().Model(&cp)
+		if r.isPG() {
+			q = q.On("CONFLICT (book_id, user_id, format) DO UPDATE SET file_id = CASE WHEN EXCLUDED.updated_at > reading_progress.updated_at THEN EXCLUDED.file_id ELSE reading_progress.file_id END, chapter_index = CASE WHEN EXCLUDED.updated_at > reading_progress.updated_at THEN EXCLUDED.chapter_index ELSE reading_progress.chapter_index END, page_number = CASE WHEN EXCLUDED.updated_at > reading_progress.updated_at THEN EXCLUDED.page_number ELSE reading_progress.page_number END, total_pages = CASE WHEN EXCLUDED.updated_at > reading_progress.updated_at THEN EXCLUDED.total_pages ELSE reading_progress.total_pages END, progress = CASE WHEN EXCLUDED.updated_at > reading_progress.updated_at THEN EXCLUDED.progress ELSE reading_progress.progress END, updated_at = GREATEST(EXCLUDED.updated_at, reading_progress.updated_at)")
+		} else {
+			q = q.On("CONFLICT (book_id, user_id, format) DO UPDATE SET file_id = CASE WHEN excluded.updated_at > reading_progress.updated_at THEN excluded.file_id ELSE reading_progress.file_id END, chapter_index = CASE WHEN excluded.updated_at > reading_progress.updated_at THEN excluded.chapter_index ELSE reading_progress.chapter_index END, page_number = CASE WHEN excluded.updated_at > reading_progress.updated_at THEN excluded.page_number ELSE reading_progress.page_number END, total_pages = CASE WHEN excluded.updated_at > reading_progress.updated_at THEN excluded.total_pages ELSE reading_progress.total_pages END, progress = CASE WHEN excluded.updated_at > reading_progress.updated_at THEN excluded.progress ELSE reading_progress.progress END, updated_at = CASE WHEN excluded.updated_at > reading_progress.updated_at THEN excluded.updated_at ELSE reading_progress.updated_at END")
+		}
+		if _, err := q.Exec(ctx); err != nil {
+			return fmt.Errorf("transferring reading progress: %w", err)
+		}
+	}
+	if _, err := r.db.NewDelete().Model((*ReadingProgress)(nil)).Where("book_id = ?", fromBookID).Exec(ctx); err != nil {
+		return fmt.Errorf("cleaning transferred reading progress: %w", err)
+	}
+	return nil
+}
+
 
 
 

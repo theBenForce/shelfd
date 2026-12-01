@@ -14,7 +14,7 @@ void main() {
       expect(isSupportedBook('audio.flac'), isTrue);
       expect(isSupportedBook('audio.MP3'), isTrue);
 
-      expect(isSupportedBook('document.pdf'), isFalse);
+      expect(isSupportedBook('document.pdf'), isTrue);
       expect(isSupportedBook('notes.txt'), isFalse);
       expect(isSupportedBook('cover.jpg'), isFalse);
     });
@@ -134,6 +134,23 @@ void main() {
         final weirPicked = scanned.firstWhere((f) => f.name == 'Project Hail Mary.epub');
         expect(weirPicked.coverName, 'Project Hail Mary.png');
         expect(await weirPicked.getCoverBytes(), [137, 80, 78, 71]);
+      } finally {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test('scanPathForEpubs detects .pdf files with streaming openRead + length', () async {
+      expect(isSupportedBook('manual.pdf'), isTrue);
+      final tempDir = await Directory.systemTemp.createTemp('shelfd_pdf_scan_');
+      try {
+        final pdfFile = File('${tempDir.path}/Field Manual.pdf');
+        await pdfFile.writeAsBytes([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34]);
+
+        final scanned = await scanPathForEpubs(tempDir.path);
+        expect(scanned.length, 1);
+        expect(scanned.single.name, 'Field Manual.pdf');
+        expect(scanned.single.hasStreamSource, isTrue);
+        expect(await scanned.single.length!(), 8);
       } finally {
         await tempDir.delete(recursive: true);
       }

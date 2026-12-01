@@ -3,7 +3,7 @@ import 'dart:js_interop';
 import 'package:web/web.dart' as web;
 import '../../state/upload_provider.dart';
 
-const supportedBookExtensions = {'.epub', '.m4b', '.mp3', '.m4a', '.flac'};
+const supportedBookExtensions = {'.epub', '.pdf', '.m4b', '.mp3', '.m4a', '.flac'};
 const supportedCoverExtensions = {'.jpg', '.jpeg', '.png', '.webp'};
 
 bool isSupportedBook(String path) {
@@ -19,6 +19,51 @@ bool isSupportedCover(String path) {
 bool isDirectoryPath(String path) => false;
 
 Future<List<PickedEpubFile>> scanPathForEpubs(String path) async => [];
+
+Future<List<PickedEpubFile>> pickBookFiles() {
+  final completer = Completer<List<PickedEpubFile>>();
+  final input = web.document.createElement('input') as web.HTMLInputElement;
+  input.type = 'file';
+  input.accept = '.epub,.pdf,.m4b,.mp3,.m4a,.flac';
+  input.multiple = true;
+  input.style.display = 'none';
+  web.document.body?.appendChild(input);
+
+  void cleanup() => input.remove();
+
+  input.addEventListener(
+    'change',
+    (web.Event _) {
+      final fileList = input.files;
+      final results = <PickedEpubFile>[];
+      if (fileList != null) {
+        for (var i = 0; i < fileList.length; i++) {
+          final file = fileList.item(i);
+          if (file == null) continue;
+          if (isSupportedBook(file.name)) {
+            results.add(PickedEpubFile(
+              name: file.name,
+              webBlob: file,
+            ));
+          }
+        }
+      }
+      cleanup();
+      if (!completer.isCompleted) completer.complete(results);
+    }.toJS,
+  );
+
+  input.addEventListener(
+    'cancel',
+    (web.Event _) {
+      cleanup();
+      if (!completer.isCompleted) completer.complete([]);
+    }.toJS,
+  );
+
+  input.click();
+  return completer.future;
+}
 
 Future<List<PickedEpubFile>> pickFolderForEpubs() {
   final completer = Completer<List<PickedEpubFile>>();
@@ -95,25 +140,11 @@ Future<List<PickedEpubFile>> pickFolderForEpubs() {
             matchedCover = coverFiles.first;
           }
 
-          String? coverName;
-          Future<List<int>> Function()? readCover;
-          if (matchedCover != null) {
-            coverName = matchedCover.name;
-            final finalCover = matchedCover;
-            readCover = () async {
-              final arrayBuffer = await finalCover.arrayBuffer().toDart;
-              return arrayBuffer.toDart.asUint8List();
-            };
-          }
-
           results.add(PickedEpubFile(
             name: bookName,
-            readBytes: () async {
-              final arrayBuffer = await bookFile.arrayBuffer().toDart;
-              return arrayBuffer.toDart.asUint8List();
-            },
-            coverName: coverName,
-            readCoverBytes: readCover,
+            webBlob: bookFile,
+            coverName: matchedCover?.name,
+            coverWebBlob: matchedCover,
           ));
         }
       }
@@ -144,7 +175,10 @@ List<PickedEpubFile> matchLooseFilesWithCovers(
 
   final matched = <PickedEpubFile>[];
   for (final book in books) {
-    if (book.coverName != null || book.coverBytes != null || book.readCoverBytes != null) {
+    if (book.coverName != null ||
+        book.coverBytes != null ||
+        book.readCoverBytes != null ||
+        book.coverWebBlob != null) {
       matched.add(book);
       continue;
     }
@@ -186,9 +220,13 @@ List<PickedEpubFile> matchLooseFilesWithCovers(
         path: book.path,
         bytes: book.bytes,
         readBytes: book.readBytes,
+        openRead: book.openRead,
+        length: book.length,
+        webBlob: book.webBlob,
         coverName: matchedCover.name,
         coverBytes: matchedCover.bytes,
         readCoverBytes: matchedCover.readBytes,
+        coverWebBlob: matchedCover.webBlob,
       ));
     } else {
       matched.add(book);

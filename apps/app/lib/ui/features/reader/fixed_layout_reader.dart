@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../../data/models/book.dart';
+import '../../../data/repositories/reader_repository.dart';
 import '../../../platform/wake_lock.dart';
 import '../../core/theme.dart';
 import '../../core/tokens.dart';
@@ -85,7 +86,8 @@ class FixedLayoutReader extends ConsumerStatefulWidget {
   ConsumerState<FixedLayoutReader> createState() => _FixedLayoutReaderState();
 }
 
-class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
+class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
+    with WidgetsBindingObserver {
   SpreadMode _spreadMode = SpreadMode.auto;
   int _currentSpreadIndex = 0;
   final FocusNode _focusNode = FocusNode();
@@ -104,6 +106,29 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
   ScreenWakeLock? _wakeLock;
   bool _wakeLockActive = false;
   double _horizontalDragDelta = 0.0;
+  Timer? _progressDebounce;
+  bool _hasDirtyProgress = false;
+  double _pendingProgress = 0.0;
+  int? _pendingChapterIndex;
+  ReaderRepository? _readerRepo;
+
+  void _flushEpubProgressSync() {
+    if (!_hasDirtyProgress) return;
+    _hasDirtyProgress = false;
+    _progressDebounce?.cancel();
+    final readerRepo = _readerRepo;
+    if (readerRepo == null) return;
+    unawaited(
+      readerRepo
+          .saveReadingProgress(
+            widget.book.id,
+            format: 'epub',
+            chapterIndex: _pendingChapterIndex,
+            progress: _pendingProgress,
+          )
+          .then<void>((_) {}, onError: (_) {}),
+    );
+  }
 
   bool get _hasReadalong =>
       widget.book.canReadAlong ||
@@ -121,8 +146,10 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky));
     _wakeLock = ref.read(screenWakeLockProvider);
+    _readerRepo = ref.read(readerRepositoryProvider);
     _readalongManifest = widget.initialReadalongManifest;
     _cookieReady = !requiresNativeMediaCookie;
     _resolveInitialSpread();
@@ -131,6 +158,14 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
       Future.microtask(_prepareNativeMediaCookie);
     }
     Future.microtask(_loadReadalongManifest);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive) {
+      _flushEpubProgressSync();
+    }
   }
 
   Future<void> _prepareNativeMediaCookie() async {
@@ -548,6 +583,9 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _flushEpubProgressSync();
+    _progressDebounce?.cancel();
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     if (_wakeLockActive) {
       _wakeLockActive = false;
@@ -654,8 +692,18 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader> {
 
   void _saveProgress(int index, int totalSpreads) {
     if (totalSpreads <= 0) return;
-    final progress = (index + 1) / totalSpreads;
+    final progress = ((index + 1) / totalSpreads).clamp(0.0, 1.0);
     ref.read(readerRepositoryProvider).updateProgress(widget.book.id, progress);
+    final spreads = _currentSpreads;
+    final chapterIndex = (index >= 0 && index < spreads.length)
+        ? spreads[index].rightPage.chapterIndex
+        : null;
+    _pendingProgress = progress;
+    _pendingChapterIndex = chapterIndex;
+    _hasDirtyProgress = true;
+    _progressDebounce?.cancel();
+    _progressDebounce =
+        Timer(const Duration(seconds: 3), _flushEpubProgressSync);
   }
 
   String _buildPageUrl(SpineItem page) {

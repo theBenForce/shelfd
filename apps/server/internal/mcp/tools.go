@@ -299,6 +299,10 @@ func (te *ToolExecutor) searchLibrary(ctx context.Context, args map[string]any) 
 			ChapterIndex:   hit.ChapterIndex,
 			StartParagraph: hit.StartParagraph,
 			EndParagraph:   hit.EndParagraph,
+			SourceFormat:   hit.SourceFormat,
+			BookFileID:     hit.BookFileID,
+			StartPage:      hit.StartPage,
+			EndPage:        hit.EndPage,
 			Excerpt:        excerpt,
 			CosineDistance: float32(hit.Distance),
 		})
@@ -313,7 +317,9 @@ func (te *ToolExecutor) searchLibrary(ctx context.Context, args map[string]any) 
 			}
 		}
 		sb.WriteString(fmt.Sprintf("   Section: %s (Chapter ID: `%s`)\n", chTitle, hit.ChapterID))
-		if hit.StartParagraph > 0 {
+		if pageCite := ai.FormatPageCitation(hit.StartPage, hit.EndPage); pageCite != "" {
+			sb.WriteString(fmt.Sprintf("   Pages: %s\n", pageCite))
+		} else if hit.StartParagraph > 0 {
 			sb.WriteString(fmt.Sprintf("   Passage: Paragraphs %d–%d\n", hit.StartParagraph, hit.EndParagraph))
 		}
 		sb.WriteString(fmt.Sprintf("   Cosine Distance: %.4f\n", hit.Distance))
@@ -413,6 +419,19 @@ func (te *ToolExecutor) getBookMetadata(ctx context.Context, args map[string]any
 	if book.Language != nil && *book.Language != "" {
 		sb.WriteString(fmt.Sprintf("- **Language**: %s\n", *book.Language))
 	}
+	if files, fErr := te.repo.GetBookFilesByBookID(ctx, bookID); fErr == nil {
+		for _, bf := range files {
+			if bf != nil && bf.FileType == "pdf" {
+				if bf.PageCount != nil && *bf.PageCount > 0 {
+					sb.WriteString(fmt.Sprintf("- **Page Count**: %d\n", *bf.PageCount))
+				}
+				if bf.TextLayerStatus != nil && *bf.TextLayerStatus != "" {
+					sb.WriteString(fmt.Sprintf("- **Text Layer Status**: %s\n", *bf.TextLayerStatus))
+				}
+				break
+			}
+		}
+	}
 	if book.Description != nil && *book.Description != "" {
 		sb.WriteString(fmt.Sprintf("\n### Description\n%s\n", *book.Description))
 	}
@@ -426,7 +445,11 @@ func (te *ToolExecutor) getBookMetadata(ctx context.Context, args map[string]any
 			if ch.Title != nil && *ch.Title != "" {
 				title = fmt.Sprintf("Chapter %d: %s", ch.ChapterIndex, *ch.Title)
 			}
-			sb.WriteString(fmt.Sprintf("\n- **%s** (ID: `%s`)\n", title, ch.ID))
+			spanSuffix := ""
+			if ch.SourceFormat == "pdf" && ch.Href != nil && strings.HasPrefix(*ch.Href, "page=") {
+				spanSuffix = fmt.Sprintf(" [%s]", *ch.Href)
+			}
+			sb.WriteString(fmt.Sprintf("\n- **%s**%s (ID: `%s`)\n", title, spanSuffix, ch.ID))
 			if ch.Summary != "" {
 				sb.WriteString(fmt.Sprintf("  Summary: %s\n", ch.Summary))
 			}
@@ -438,6 +461,25 @@ func (te *ToolExecutor) getBookMetadata(ctx context.Context, args map[string]any
 	return &ai.ToolExecutionResult{
 		Content: strings.TrimSpace(sb.String()),
 	}, nil
+}
+
+func parsePageRangeHref(href *string) (*int, *int) {
+	if href == nil || !strings.HasPrefix(*href, "page=") {
+		return nil, nil
+	}
+	raw := strings.TrimPrefix(*href, "page=")
+	parts := strings.SplitN(raw, "-", 2)
+	var sp, ep int
+	if _, err := fmt.Sscanf(parts[0], "%d", &sp); err != nil || sp <= 0 {
+		return nil, nil
+	}
+	ep = sp
+	if len(parts) == 2 {
+		if _, err := fmt.Sscanf(parts[1], "%d", &ep); err != nil || ep < sp {
+			ep = sp
+		}
+	}
+	return &sp, &ep
 }
 
 // readChapterContent retrieves plain text for a specified chapter with paragraph windowing.
@@ -489,6 +531,20 @@ func (te *ToolExecutor) readChapterContent(ctx context.Context, args map[string]
 			IsError: true,
 			Content: fmt.Sprintf("book with ID '%s' not found", bookID),
 		}, nil
+	}
+
+	// Signal scan-only PDFs cleanly with pdf_no_text_layer.
+	if book.Layout == "pdf" {
+		if files, fErr := te.repo.GetBookFilesByBookID(ctx, bookID); fErr == nil {
+			for _, bf := range files {
+				if bf != nil && bf.FileType == "pdf" && bf.TextLayerStatus != nil && *bf.TextLayerStatus == "none" {
+					return &ai.ToolExecutionResult{
+						IsError: true,
+						Content: "pdf_no_text_layer: This PDF is a scanned document with no embedded text layer.",
+					}, nil
+				}
+			}
+		}
 	}
 
 	var chapter *repository.Chapter
@@ -563,8 +619,13 @@ func (te *ToolExecutor) readChapterContent(ctx context.Context, args map[string]
 		chTitle = fmt.Sprintf("Chapter %d: %s", chapter.ChapterIndex, *chapter.Title)
 	}
 
+	startPage, endPage := parsePageRangeHref(chapter.Href)
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("[Book: %s | %s]\n", book.Title, chTitle))
+	if pageCite := ai.FormatPageCitation(startPage, endPage); pageCite != "" {
+		sb.WriteString(fmt.Sprintf("[Book: %s | %s | %s]\n", book.Title, chTitle, pageCite))
+	} else {
+		sb.WriteString(fmt.Sprintf("[Book: %s | %s]\n", book.Title, chTitle))
+	}
 	sb.WriteString(fmt.Sprintf("[Showing paragraphs %d through %d of %d total]\n\n", startPara, endPara, totalParas))
 
 	for i := startPara - 1; i < endPara; i++ {
@@ -583,6 +644,7 @@ func (te *ToolExecutor) readChapterContent(ctx context.Context, args map[string]
 	if authors, _ := te.repo.GetBookAuthors(ctx, bookID); len(authors) > 0 && authors[0].Name != "" {
 		author = authors[0].Name
 	}
+
 	sampleExcerpt := ""
 	if len(paras) >= startPara {
 		sampleExcerpt = paras[startPara-1]
@@ -600,6 +662,10 @@ func (te *ToolExecutor) readChapterContent(ctx context.Context, args map[string]
 		ChapterIndex:   chapter.ChapterIndex,
 		StartParagraph: startPara,
 		EndParagraph:   endPara,
+		SourceFormat:   chapter.SourceFormat,
+		BookFileID:     chapter.BookFileID,
+		StartPage:      startPage,
+		EndPage:        endPage,
 		Excerpt:        sampleExcerpt,
 	}
 

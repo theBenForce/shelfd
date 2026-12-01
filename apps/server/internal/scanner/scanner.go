@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -30,6 +31,20 @@ var (
 		".webp": "cover",
 	}
 )
+
+// FormatPriority returns Shelfd's canonical primary-format precedence (epub > audiobook > pdf > other).
+func FormatPriority(fileType string) int {
+	switch strings.ToLower(strings.TrimSpace(fileType)) {
+	case "epub":
+		return 3
+	case "audiobook":
+		return 2
+	case "pdf":
+		return 1
+	default:
+		return 0
+	}
+}
 
 // DetectFileType returns the normalized file_type and whether the file is a primary catalog item.
 func DetectFileType(fileName string) (fileType string, isPrimary bool) {
@@ -69,6 +84,7 @@ func NewScanner(libraryDir string) *Scanner {
 }
 
 // Scan walks the library directory and returns all primary media files (.epub, .m4b, .mp3, .m4a, .flac, .pdf).
+// Results are sorted per directory by descending FormatPriority (epub > audiobook > pdf) then natural filename order.
 // It strictly ignores hidden files (e.g. .metadata.json, .DS_Store) without mutating Audiobookshelf sidecars.
 func (s *Scanner) Scan() ([]DiscoveredFile, error) {
 	var discovered []DiscoveredFile
@@ -120,6 +136,20 @@ func (s *Scanner) Scan() ([]DiscoveredFile, error) {
 	if err != nil {
 		return nil, fmt.Errorf("scanning library directory %s: %w", s.libraryDir, err)
 	}
+
+	sort.SliceStable(discovered, func(i, j int) bool {
+		dirI := filepath.Dir(discovered[i].RelativePath)
+		dirJ := filepath.Dir(discovered[j].RelativePath)
+		if dirI != dirJ {
+			return dirI < dirJ
+		}
+		prioI := FormatPriority(discovered[i].FileType)
+		prioJ := FormatPriority(discovered[j].FileType)
+		if prioI != prioJ {
+			return prioI > prioJ
+		}
+		return naturalLess(filepath.Base(discovered[i].RelativePath), filepath.Base(discovered[j].RelativePath))
+	})
 
 	return discovered, nil
 }

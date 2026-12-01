@@ -51,9 +51,20 @@ type PostgresConfig struct {
 	DSN string `yaml:"dsn"`
 }
 
+const DefaultMaxUploadBytes int64 = 2 * 1024 * 1024 * 1024 // 2 GiB
+
 type StorageConfig struct {
-	LibraryDir string `yaml:"library_dir"`
-	DataDir    string `yaml:"data_dir"`
+	LibraryDir     string `yaml:"library_dir"`
+	DataDir        string `yaml:"data_dir"`
+	MaxUploadBytes int64  `yaml:"max_upload_bytes,omitempty"`
+}
+
+// ResolvedMaxUploadBytes returns the configured upload byte ceiling or DefaultMaxUploadBytes (2 GiB).
+func (s StorageConfig) ResolvedMaxUploadBytes() int64 {
+	if s.MaxUploadBytes > 0 {
+		return s.MaxUploadBytes
+	}
+	return DefaultMaxUploadBytes
 }
 
 // ModelEndpointConfig defines the endpoint, provider, authentication, and model settings for an AI capability.
@@ -209,8 +220,9 @@ func DefaultConfig() *Config {
 			},
 		},
 		Storage: StorageConfig{
-			LibraryDir: "/library",
-			DataDir:    "/data",
+			LibraryDir:     "/library",
+			DataDir:        "/data",
+			MaxUploadBytes: DefaultMaxUploadBytes,
 		},
 		AI: AIConfig{
 			Provider:            "ollama",
@@ -496,6 +508,9 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.Storage.DataDir) == "" {
 		return fmt.Errorf("storage.data_dir must not be empty")
 	}
+	if c.Storage.MaxUploadBytes <= 0 {
+		c.Storage.MaxUploadBytes = DefaultMaxUploadBytes
+	}
 
 	if c.AI.Provider != "" {
 		provider := strings.ToLower(strings.TrimSpace(c.AI.Provider))
@@ -663,6 +678,11 @@ func ApplyEnvOverrides(cfg *Config) {
 		cfg.Storage.DataDir = v
 	} else if v := os.Getenv("SHELFD_DATA_DIR"); v != "" {
 		cfg.Storage.DataDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("SHELFD_STORAGE_MAX_UPLOAD_BYTES")); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			cfg.Storage.MaxUploadBytes = n
+		}
 	}
 
 	// Legacy AI environment overrides

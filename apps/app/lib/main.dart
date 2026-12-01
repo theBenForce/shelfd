@@ -9,12 +9,14 @@ import 'package:just_audio_background/just_audio_background.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'data/services/storage_service.dart';
 import 'data/utils/url_normalizer.dart';
+import 'platform/pdf_cache.dart';
 import 'ui/core/theme.dart';
 import 'ui/router.dart';
 import 'ui/state/providers.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await initPdfPlatform();
   if (kIsWeb) {
     usePathUrlStrategy();
   } else {

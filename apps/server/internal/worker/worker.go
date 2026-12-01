@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/shelfd/shelfd/internal/ai"
+	"github.com/shelfd/shelfd/internal/epub"
 	"github.com/shelfd/shelfd/internal/jobs"
 	"github.com/shelfd/shelfd/internal/repository"
 )
@@ -167,7 +168,7 @@ func (w *Worker) ProcessBatch(ctx context.Context) (int, error) {
 
 	texts := make([]string, len(unindexedParas))
 	for i, p := range unindexedParas {
-		texts[i] = p.Content
+		texts[i] = epub.TruncateUTF8Bytes(p.Content, epub.DefaultMaxChunkChars)
 	}
 
 	embeddings, err := w.aiClient.GenerateBatchEmbeddings(ctx, texts)

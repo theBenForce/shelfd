@@ -1,7 +1,6 @@
 package scanner
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,12 +11,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/shelfd/shelfd/internal/audio"
 	"github.com/shelfd/shelfd/internal/epub"
+	"github.com/shelfd/shelfd/internal/pdf"
 	"github.com/shelfd/shelfd/internal/repository"
 	"github.com/shelfd/shelfd/internal/taxonomy"
 )
@@ -58,12 +59,19 @@ type TaxonomyNormalizer interface {
 	NormalizeBookTaxonomy(ctx context.Context, bookID string, force bool) (*taxonomy.TaxonomyResult, error)
 }
 
-// Ingester coordinates parsing EPUBs and storing their metadata in the repository.
+// PDFParser abstracts isolated PDF metadata and full-text extraction (backed by *pdf.Runner in production).
+type PDFParser interface {
+	ParseMetadataOnly(ctx context.Context, pdfPath, coverOutPath string) (*pdf.ParseResult, error)
+	ParseFull(ctx context.Context, pdfPath, coverOutPath string) (*pdf.ParseResult, error)
+}
+
+// Ingester coordinates parsing EPUBs, audiobooks, and PDFs and storing their metadata in the repository.
 type Ingester struct {
 	repo               repository.StorageEngine
 	libraryDir         string
 	dataDir            string
 	taxonomyNormalizer TaxonomyNormalizer
+	pdfParser          PDFParser
 }
 
 // NewIngester creates a new Ingester instance.
@@ -80,9 +88,27 @@ func (in *Ingester) SetTaxonomyNormalizer(normalizer TaxonomyNormalizer) {
 	in.taxonomyNormalizer = normalizer
 }
 
+// SetPDFParser configures the isolated PDF parser runner.
+func (in *Ingester) SetPDFParser(parser PDFParser) {
+	in.pdfParser = parser
+}
+
+// PDFParser returns the configured PDFParser, lazily initializing a default pdf.Runner if unset.
+func (in *Ingester) PDFParser() PDFParser {
+	if in.pdfParser == nil {
+		in.pdfParser = pdf.NewRunner(in.dataDir)
+	}
+	return in.pdfParser
+}
+
 // LibraryDir returns the root library directory path.
 func (in *Ingester) LibraryDir() string {
 	return in.libraryDir
+}
+
+// DataDir returns the root data directory path.
+func (in *Ingester) DataDir() string {
+	return in.dataDir
 }
 
 // SyncStatus represents the synchronization outcome for an EPUB file.
@@ -94,8 +120,22 @@ const (
 	SyncStatusModified
 )
 
-// SyncFile synchronizes an EPUB or Audiobook file with the catalog: importing if new,
-// updating if modified, or skipping if unchanged to preserve vector embeddings.
+// primaryFormatOfBook returns the effective primary format ("epub", "audiobook", "pdf") of an existing Book.
+func primaryFormatOfBook(b *repository.Book) string {
+	if b == nil {
+		return "other"
+	}
+	if b.BookType == "audiobook" {
+		return "audiobook"
+	}
+	if b.Layout == "pdf" {
+		return "pdf"
+	}
+	return "epub"
+}
+
+// SyncFile synchronizes an EPUB, Audiobook, or PDF file with the catalog: importing if new,
+// updating if modified, promoting/reconciling multi-format directories, or skipping if unchanged.
 func (in *Ingester) SyncFile(ctx context.Context, fullPath, relativePath string) (*repository.Book, SyncStatus, error) {
 	fi, err := os.Stat(fullPath)
 	if err != nil {
@@ -128,20 +168,28 @@ func (in *Ingester) SyncFile(ctx context.Context, fullPath, relativePath string)
 		}
 
 		if !isModified {
-			_ = in.syncBookFiles(ctx, existingBook.ID, fullPath)
+			_ = in.syncBookFiles(ctx, existingBook.ID, fullPath, nil)
 			return existingBook, SyncStatusUnchanged, nil
 		}
 
 		var updatedBook *repository.Book
-		if fileType == "audiobook" {
+		var preParsed map[string]*pdf.ParseResult
+		switch fileType {
+		case "audiobook":
 			updatedBook, err = in.updateModifiedAudiobook(ctx, existingBook, fullPath, relativePath, fi)
-		} else {
+		case "pdf":
+			var parsed *pdf.ParseResult
+			updatedBook, parsed, err = in.updateModifiedPDF(ctx, existingBook, fullPath, relativePath, fi)
+			if parsed != nil {
+				preParsed = map[string]*pdf.ParseResult{relativePath: parsed}
+			}
+		default:
 			updatedBook, err = in.updateModifiedBook(ctx, existingBook, fullPath, relativePath, fi)
 		}
 		if err != nil {
 			return nil, SyncStatusUnchanged, fmt.Errorf("updating modified book: %w", err)
 		}
-		_ = in.syncBookFiles(ctx, updatedBook.ID, fullPath)
+		_ = in.syncBookFiles(ctx, updatedBook.ID, fullPath, preParsed)
 		if in.taxonomyNormalizer != nil {
 			_, _ = in.taxonomyNormalizer.NormalizeBookTaxonomy(ctx, updatedBook.ID, false)
 		}
@@ -156,7 +204,7 @@ func (in *Ingester) SyncFile(ctx context.Context, fullPath, relativePath string)
 		parentBook, err := in.repo.GetBookByID(ctx, existingFile.BookID)
 		if err == nil && parentBook != nil {
 			parentFullPath := filepath.Join(in.libraryDir, parentBook.FilePath)
-			_ = in.syncBookFiles(ctx, parentBook.ID, parentFullPath)
+			_ = in.syncBookFiles(ctx, parentBook.ID, parentFullPath, nil)
 			return parentBook, SyncStatusUnchanged, nil
 		}
 	}
@@ -165,36 +213,71 @@ func (in *Ingester) SyncFile(ctx context.Context, fullPath, relativePath string)
 	bookDirRel := filepath.Dir(relativePath)
 	dirBook, err := in.repo.GetBookByDirectory(ctx, bookDirRel)
 	if err == nil && dirBook != nil {
-		// If the new file is an EPUB and the directory was previously tracked under an audiobook file, upgrade primary file to EPUB
-		if fileType == "epub" && dirBook.BookType == "audiobook" {
-			dirBook.FilePath = relativePath
-			dirBook.FileSizeBytes = &sizeBytes
-			dirBook.FileModifiedAt = &modTime
-			dirBook.BookType = "ebook"
-			updatedBook, err := in.updateModifiedBook(ctx, dirBook, fullPath, relativePath, fi)
-			if err == nil {
-				_ = in.syncBookFiles(ctx, updatedBook.ID, fullPath)
-				if in.taxonomyNormalizer != nil {
-					_, _ = in.taxonomyNormalizer.NormalizeBookTaxonomy(ctx, updatedBook.ID, false)
+		existingPrio := FormatPriority(primaryFormatOfBook(dirBook))
+		newPrio := FormatPriority(fileType)
+		if newPrio > existingPrio {
+			switch fileType {
+			case "epub":
+				// Promoting audiobook or standalone PDF -> EPUB: clear stale PDF chapters & recap cache.
+				_ = in.repo.DeleteChaptersByFormat(ctx, dirBook.ID, "pdf")
+				_ = in.repo.DeleteRecapCacheByBook(ctx, dirBook.ID)
+				dirBook.FilePath = relativePath
+				dirBook.FileSizeBytes = &sizeBytes
+				dirBook.FileModifiedAt = &modTime
+				dirBook.BookType = "ebook"
+				updatedBook, err := in.updateModifiedBook(ctx, dirBook, fullPath, relativePath, fi)
+				if err == nil {
+					_ = in.syncBookFiles(ctx, updatedBook.ID, fullPath, nil)
+					if in.taxonomyNormalizer != nil {
+						_, _ = in.taxonomyNormalizer.NormalizeBookTaxonomy(ctx, updatedBook.ID, false)
+					}
+					return updatedBook, SyncStatusModified, nil
 				}
-				return updatedBook, SyncStatusModified, nil
+			case "audiobook":
+				// Promoting standalone PDF -> Audiobook (keeping PDF as companion file + preserving existing cover).
+				prevCover := dirBook.CoverPath
+				dirBook.FilePath = relativePath
+				dirBook.FileSizeBytes = &sizeBytes
+				dirBook.FileModifiedAt = &modTime
+				dirBook.BookType = "audiobook"
+				dirBook.Layout = "reflowable"
+				updatedBook, err := in.updateModifiedAudiobook(ctx, dirBook, fullPath, relativePath, fi)
+				if err == nil {
+					if prevCover != nil && *prevCover != "" && (updatedBook.CoverPath == nil || *updatedBook.CoverPath == "") {
+						updatedBook.CoverPath = prevCover
+						_ = in.repo.UpdateBook(ctx, updatedBook)
+					}
+					_ = in.syncBookFiles(ctx, updatedBook.ID, fullPath, nil)
+					if in.taxonomyNormalizer != nil {
+						_, _ = in.taxonomyNormalizer.NormalizeBookTaxonomy(ctx, updatedBook.ID, false)
+					}
+					return updatedBook, SyncStatusModified, nil
+				}
 			}
 		}
 		dirBookFullPath := filepath.Join(in.libraryDir, dirBook.FilePath)
-		_ = in.syncBookFiles(ctx, dirBook.ID, dirBookFullPath)
+		_ = in.syncBookFiles(ctx, dirBook.ID, dirBookFullPath, nil)
 		return dirBook, SyncStatusUnchanged, nil
 	}
 
 	var book *repository.Book
-	if fileType == "audiobook" {
+	var preParsed map[string]*pdf.ParseResult
+	switch fileType {
+	case "audiobook":
 		book, err = in.importNewAudiobook(ctx, fullPath, relativePath, fi)
-	} else {
+	case "pdf":
+		var parsed *pdf.ParseResult
+		book, parsed, err = in.importNewPDF(ctx, fullPath, relativePath, fi)
+		if parsed != nil {
+			preParsed = map[string]*pdf.ParseResult{relativePath: parsed}
+		}
+	default:
 		book, err = in.importNewBook(ctx, fullPath, relativePath, fi)
 	}
 	if err != nil {
 		return nil, SyncStatusUnchanged, err
 	}
-	_ = in.syncBookFiles(ctx, book.ID, fullPath)
+	_ = in.syncBookFiles(ctx, book.ID, fullPath, preParsed)
 	if in.taxonomyNormalizer != nil {
 		_, _ = in.taxonomyNormalizer.NormalizeBookTaxonomy(ctx, book.ID, false)
 	}
@@ -400,8 +483,53 @@ func (in *Ingester) HasReadalongAudio(ctx context.Context, bookID string) bool {
 	return false
 }
 
+// MoveFileAtomic moves src to dst using os.Rename, falling back to a streaming
+// dst.tmp copy + rename on cross-device link (EXDEV) errors.
+func MoveFileAtomic(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return fmt.Errorf("creating destination directory: %w", err)
+	}
+	if err := os.Rename(src, dst); err == nil {
+		return nil
+	} else {
+		var linkErr *os.LinkError
+		if !errors.As(err, &linkErr) || !errors.Is(linkErr.Err, syscall.EXDEV) {
+			return err
+		}
+	}
+
+	inFile, err := os.Open(src)
+	if err != nil {
+		return fmt.Errorf("opening source file for copy: %w", err)
+	}
+	defer inFile.Close()
+
+	tmpDst := dst + ".tmp"
+	outFile, err := os.Create(tmpDst)
+	if err != nil {
+		return fmt.Errorf("creating temp destination file: %w", err)
+	}
+	if _, err := io.Copy(outFile, inFile); err != nil {
+		outFile.Close()
+		_ = os.Remove(tmpDst)
+		return fmt.Errorf("copying file across filesystems: %w", err)
+	}
+	if err := outFile.Close(); err != nil {
+		_ = os.Remove(tmpDst)
+		return fmt.Errorf("closing temp destination file: %w", err)
+	}
+	if err := os.Rename(tmpDst, dst); err != nil {
+		_ = os.Remove(tmpDst)
+		return fmt.Errorf("renaming temp destination into place: %w", err)
+	}
+	_ = os.Remove(src)
+	return nil
+}
+
 // AttachReadalongAudio attaches an uploaded audio stream (and optional cover) as the read-along rendition
 // of an existing primary ebook on the shelf, replacing any previously linked read-along audio in place.
+// When attaching audio to a standalone PDF (with no EPUB in book_files), the book is promoted to
+// BookType="audiobook", Layout="reflowable" and covers are persisted in /data/covers without writing sidecars to /library.
 // Returns the updated book and whether a previous read-along audio was already attached (isDuplicate).
 func (in *Ingester) AttachReadalongAudio(
 	ctx context.Context,
@@ -418,6 +546,16 @@ func (in *Ingester) AttachReadalongAudio(
 
 	wasDuplicate := in.HasReadalongAudio(ctx, book.ID)
 
+	existingFiles, _ := in.repo.GetBookFilesByBookID(ctx, book.ID)
+	hasEpub := false
+	for _, ef := range existingFiles {
+		if ef != nil && ef.FileType == "epub" {
+			hasEpub = true
+			break
+		}
+	}
+	isStandalonePDF := book.Layout == "pdf" && !hasEpub
+
 	bookDirRel := filepath.Dir(book.FilePath)
 	bookDirFull := filepath.Join(in.libraryDir, bookDirRel)
 	if err := os.MkdirAll(bookDirFull, 0755); err != nil {
@@ -429,22 +567,21 @@ func (in *Ingester) AttachReadalongAudio(
 		ext = ".m4b"
 	}
 
-	epubBase := strings.TrimSuffix(filepath.Base(book.FilePath), filepath.Ext(book.FilePath))
-	if epubBase == "" {
-		epubBase = SanitizePathSegment(book.Title)
+	baseName := strings.TrimSuffix(filepath.Base(book.FilePath), filepath.Ext(book.FilePath))
+	if baseName == "" {
+		baseName = SanitizePathSegment(book.Title)
 	}
-	audioFilename := epubBase + ext
+	audioFilename := baseName + ext
 	audioFullPath := filepath.Join(bookDirFull, audioFilename)
+	relAudioPath := filepath.Join(bookDirRel, audioFilename)
 	tmpFilePath := audioFullPath + ".tmp"
 
 	// Remove any older audio files in book_files that had a different filename so replacement doesn't duplicate
-	if existingFiles, err := in.repo.GetBookFilesByBookID(ctx, book.ID); err == nil {
-		for _, ef := range existingFiles {
-			if ef != nil && ef.FileType == "audiobook" {
-				oldFull := filepath.Join(in.libraryDir, ef.FilePath)
-				if filepath.Clean(oldFull) != filepath.Clean(audioFullPath) {
-					_ = os.Remove(oldFull)
-				}
+	for _, ef := range existingFiles {
+		if ef != nil && ef.FileType == "audiobook" {
+			oldFull := filepath.Join(in.libraryDir, ef.FilePath)
+			if filepath.Clean(oldFull) != filepath.Clean(audioFullPath) {
+				_ = os.Remove(oldFull)
 			}
 		}
 	}
@@ -467,30 +604,40 @@ func (in *Ingester) AttachReadalongAudio(
 		return nil, wasDuplicate, fmt.Errorf("renaming read-along audio: %w", err)
 	}
 
-	// Save provided cover or embedded audio cover if present
+	// Save provided cover or embedded audio cover if present (sidecar-clean for PDF-backed books).
 	if len(coverBytes) > 0 {
-		coverExt := ".jpg"
-		if bytes.HasPrefix(coverBytes, []byte("\x89PNG\r\n\x1a\n")) {
-			coverExt = ".png"
-		} else if len(coverBytes) >= 12 && string(coverBytes[0:4]) == "RIFF" && string(coverBytes[8:12]) == "WEBP" {
-			coverExt = ".webp"
-		}
-		coverFile := "cover" + coverExt
-		coverFull := filepath.Join(bookDirFull, coverFile)
-		if err := os.WriteFile(coverFull, coverBytes, 0644); err == nil {
-			rel := filepath.Join(bookDirRel, coverFile)
-			book.CoverPath = &rel
+		if cov, covErr := PersistBookCover(in.libraryDir, in.dataDir, book.ID, bookDirRel, isStandalonePDF, coverBytes, ""); covErr == nil && cov != nil {
+			book.CoverPath = cov
 		}
 	} else if book.CoverPath == nil || *book.CoverPath == "" {
-		if meta, err := audio.ExtractMetadata(audioFullPath); err == nil && meta != nil {
-			if cov := in.resolveAudioCover(meta, bookDirFull, bookDirRel, book.ID); cov != nil {
+		if existingCov := ResolveExistingLibraryCover(in.libraryDir, bookDirRel); existingCov != nil {
+			book.CoverPath = existingCov
+		} else if meta, err := audio.ExtractMetadata(audioFullPath); err == nil && meta != nil && len(meta.CoverData) > 0 {
+			covExt := ".jpg"
+			if meta.CoverMimeType == "image/png" {
+				covExt = ".png"
+			}
+			if cov, covErr := PersistBookCover(in.libraryDir, in.dataDir, book.ID, bookDirRel, isStandalonePDF, meta.CoverData, covExt); covErr == nil && cov != nil {
 				book.CoverPath = cov
 			}
 		}
 	}
 
-	// Ensure ebook stays primary
-	book.BookType = "ebook"
+	if isStandalonePDF {
+		// Promote standalone PDF -> Audiobook (epub > audiobook > pdf)
+		book.BookType = "audiobook"
+		book.Layout = "reflowable"
+		book.FilePath = relAudioPath
+		if fi, statErr := os.Stat(audioFullPath); statErr == nil {
+			size := fi.Size()
+			mod := fi.ModTime().UTC().Truncate(time.Second)
+			book.FileSizeBytes = &size
+			book.FileModifiedAt = &mod
+		}
+	} else {
+		// Ensure ebook stays primary when EPUB is present
+		book.BookType = "ebook"
+	}
 	_ = in.repo.UpdateBook(ctx, book)
 
 	// Update authors if non-Unknown @ART authors were provided
@@ -516,14 +663,121 @@ func (in *Ingester) AttachReadalongAudio(
 	}
 
 	// Sync book_files and audio_chapters and update book.DurationSeconds
-	epubFullPath := filepath.Join(in.libraryDir, book.FilePath)
-	_ = in.syncBookFiles(ctx, book.ID, epubFullPath)
+	primaryFullPath := filepath.Join(in.libraryDir, book.FilePath)
+	_ = in.syncBookFiles(ctx, book.ID, primaryFullPath, nil)
 
 	updated, err := in.repo.GetBookByID(ctx, book.ID)
 	if err != nil || updated == nil {
 		return book, wasDuplicate, nil
 	}
 	return updated, wasDuplicate, nil
+}
+
+// AttachCompanionPDF attaches a PDF file to an existing ebook or audiobook without
+// overwriting its primary cover or writing sidecar files into /library.
+func (in *Ingester) AttachCompanionPDF(
+	ctx context.Context,
+	book *repository.Book,
+	originalFilename string,
+	stagedPath string,
+	r io.Reader,
+) (*repository.Book, error) {
+	if book == nil {
+		return nil, fmt.Errorf("target book is nil")
+	}
+
+	bookDirRel := filepath.Dir(book.FilePath)
+	bookDirFull := filepath.Join(in.libraryDir, bookDirRel)
+	if err := os.MkdirAll(bookDirFull, 0o755); err != nil {
+		return nil, fmt.Errorf("creating book directory: %w", err)
+	}
+
+	base := strings.TrimSuffix(filepath.Base(originalFilename), filepath.Ext(originalFilename))
+	cleanBase := SanitizePathSegment(base)
+	if cleanBase == "" || cleanBase == "Unknown" {
+		cleanBase = SanitizePathSegment(book.Title)
+	}
+	pdfFilename := cleanBase + ".pdf"
+	pdfFullPath := filepath.Join(bookDirFull, pdfFilename)
+
+	if strings.TrimSpace(stagedPath) != "" {
+		if err := MoveFileAtomic(stagedPath, pdfFullPath); err != nil {
+			return nil, fmt.Errorf("moving companion pdf into library: %w", err)
+		}
+	} else if r != nil {
+		tmpFilePath := pdfFullPath + ".tmp"
+		f, err := os.Create(tmpFilePath)
+		if err != nil {
+			return nil, fmt.Errorf("creating temp companion pdf: %w", err)
+		}
+		if _, err := io.Copy(f, r); err != nil {
+			f.Close()
+			_ = os.Remove(tmpFilePath)
+			return nil, fmt.Errorf("writing companion pdf: %w", err)
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(tmpFilePath)
+			return nil, fmt.Errorf("closing companion pdf: %w", err)
+		}
+		if err := os.Rename(tmpFilePath, pdfFullPath); err != nil {
+			_ = os.Remove(tmpFilePath)
+			return nil, fmt.Errorf("renaming companion pdf: %w", err)
+		}
+	} else {
+		return nil, fmt.Errorf("no source provided for companion pdf")
+	}
+
+	primaryFullPath := filepath.Join(in.libraryDir, book.FilePath)
+	if err := in.syncBookFiles(ctx, book.ID, primaryFullPath, nil); err != nil {
+		return nil, err
+	}
+	updated, err := in.repo.GetBookByID(ctx, book.ID)
+	if err != nil || updated == nil {
+		return book, nil
+	}
+	return updated, nil
+}
+
+// SaveUploadFromPath moves a staged file into /library/<Author>/<Title>/<Title><ext>
+// using os.Rename with an EXDEV streaming fallback, then ingests it.
+func (in *Ingester) SaveUploadFromPath(ctx context.Context, authorName, title, originalFilename, stagedPath string) (*repository.Book, error) {
+	fileType, _ := DetectFileType(originalFilename)
+	if fileType == "audiobook" {
+		if matched, err := repository.MatchBookForReadalong(ctx, in.repo, title, []string{authorName}); err == nil && matched != nil {
+			f, openErr := os.Open(stagedPath)
+			if openErr == nil {
+				updated, _, attachErr := in.AttachReadalongAudio(ctx, matched, originalFilename, f, []string{authorName}, nil, nil)
+				f.Close()
+				if attachErr == nil {
+					_ = os.Remove(stagedPath)
+					return updated, nil
+				}
+			}
+		}
+	}
+
+	sanitizedAuthor := SanitizeAuthorSegment(authorName)
+	sanitizedTitle := SanitizePathSegment(title)
+
+	targetDir := filepath.Join(in.libraryDir, sanitizedAuthor, sanitizedTitle)
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return nil, fmt.Errorf("creating book directory: %w", err)
+	}
+
+	ext := strings.ToLower(filepath.Ext(originalFilename))
+	if ext == "" {
+		ext = ".epub"
+	}
+
+	finalFilename := sanitizedTitle + ext
+	finalFilePath := filepath.Join(targetDir, finalFilename)
+
+	if err := MoveFileAtomic(stagedPath, finalFilePath); err != nil {
+		return nil, fmt.Errorf("moving upload to destination: %w", err)
+	}
+
+	relPath := filepath.Join(sanitizedAuthor, sanitizedTitle, finalFilename)
+	return in.IngestFile(ctx, finalFilePath, relPath)
 }
 
 // SaveUpload securely saves an uploaded media stream directly into Audiobookshelf structure:
@@ -584,11 +838,57 @@ func (in *Ingester) SaveUpload(ctx context.Context, authorName, title, originalF
 	return in.IngestFile(ctx, finalFilePath, relPath)
 }
 
-// ReparseBookChapters reads the EPUB file on disk for a book and updates its layout and chapters in the repository.
+// ReparseBookChapters reads the primary EPUB or PDF file(s) on disk for a book and updates
+// its layout, chapters, and paragraphs in the repository.
 func (in *Ingester) ReparseBookChapters(ctx context.Context, bookID string) error {
 	book, err := in.repo.GetBookByID(ctx, bookID)
 	if err != nil {
 		return fmt.Errorf("fetching book: %w", err)
+	}
+
+	files, _ := in.repo.GetBookFilesByBookID(ctx, bookID)
+	hasEpub := false
+	var pdfFiles []*repository.BookFile
+	for _, bf := range files {
+		if bf == nil {
+			continue
+		}
+		if bf.FileType == "epub" {
+			hasEpub = true
+		} else if bf.FileType == "pdf" {
+			pdfFiles = append(pdfFiles, bf)
+		}
+	}
+
+	// Route standalone PDFs and audiobook+companion-PDF books (without EPUB) through pdfRunner.ParseFull.
+	if book.Layout == "pdf" || (!hasEpub && len(pdfFiles) > 0) {
+		_ = in.repo.DeleteRecapCacheByBook(ctx, bookID)
+		if len(pdfFiles) == 0 && strings.HasSuffix(strings.ToLower(book.FilePath), ".pdf") {
+			// Ensure book_files is populated first
+			_ = in.syncBookFiles(ctx, bookID, filepath.Join(in.libraryDir, book.FilePath), nil)
+			files, _ = in.repo.GetBookFilesByBookID(ctx, bookID)
+			for _, bf := range files {
+				if bf != nil && bf.FileType == "pdf" {
+					pdfFiles = append(pdfFiles, bf)
+				}
+			}
+		}
+
+		nextChapterIdx := 1
+		for _, bf := range pdfFiles {
+			_ = in.repo.DeleteChaptersByBookFileID(ctx, bf.ID)
+			fullPath := filepath.Join(in.libraryDir, bf.FilePath)
+			parsed, parseErr := in.PDFParser().ParseFull(ctx, fullPath, "")
+			if parseErr != nil {
+				return fmt.Errorf("reparsing pdf %s: %w", bf.FilePath, parseErr)
+			}
+			_ = in.repo.UpdateBookFilePDFMetadata(ctx, bf.ID, parsed.PageCount, parsed.TextLayerStatus)
+			nextChapterIdx, err = in.indexPDFChaptersForFile(ctx, bookID, bf.ID, parsed, nextChapterIdx)
+			if err != nil {
+				return fmt.Errorf("indexing reparsed pdf chapters: %w", err)
+			}
+		}
+		return nil
 	}
 
 	fullPath := filepath.Join(in.libraryDir, book.FilePath)
@@ -612,6 +912,7 @@ func (in *Ingester) ReparseBookChapters(ctx context.Context, bookID string) erro
 		book.PageProgressionDirection = parsed.PageProgressionDirection
 	}
 	_ = in.repo.UpdateBook(ctx, book)
+	_ = in.repo.DeleteRecapCacheByBook(ctx, bookID)
 
 	return in.reparseChaptersFromReader(ctx, bookID, reader)
 }
@@ -622,7 +923,7 @@ func (in *Ingester) reparseChaptersFromReader(ctx context.Context, bookID string
 		return fmt.Errorf("extracting chapters: %w", err)
 	}
 
-	existingChapters, err := in.repo.GetChaptersByBookID(ctx, bookID)
+	existingChapters, err := in.repo.GetChaptersByFormat(ctx, bookID, "epub")
 	if err != nil {
 		return fmt.Errorf("fetching existing chapters: %w", err)
 	}
@@ -635,7 +936,6 @@ func (in *Ingester) reparseChaptersFromReader(ctx context.Context, bookID string
 	// Delete existing paragraphs for this book so they are re-chunked and re-indexed
 	_ = in.repo.DeleteParagraphsByBookID(ctx, bookID)
 
-	var allParagraphs []*repository.Paragraph
 	for _, ch := range chapters {
 		var chapterID string
 		var chapterIndex int
@@ -646,6 +946,7 @@ func (in *Ingester) reparseChaptersFromReader(ctx context.Context, bookID string
 			existing.PageWidth = ch.PageWidth
 			existing.PageHeight = ch.PageHeight
 			existing.PageSpread = ch.PageSpread
+			existing.SourceFormat = "epub"
 			if err := in.repo.UpdateChapter(ctx, existing); err != nil {
 				return fmt.Errorf("updating chapter %d: %w", ch.Index, err)
 			}
@@ -662,6 +963,7 @@ func (in *Ingester) reparseChaptersFromReader(ctx context.Context, bookID string
 				PageWidth:    ch.PageWidth,
 				PageHeight:   ch.PageHeight,
 				PageSpread:   ch.PageSpread,
+				SourceFormat: "epub",
 			}
 			if err := in.repo.CreateChapter(ctx, chapter); err != nil {
 				return fmt.Errorf("creating chapter %d: %w", ch.Index, err)
@@ -670,20 +972,21 @@ func (in *Ingester) reparseChaptersFromReader(ctx context.Context, bookID string
 			chapterIndex = chapter.ChapterIndex
 		}
 
-		chunks := epub.ChunkChapterParagraphs(ch.ContentPlain, 400, 1200)
-		for _, chk := range chunks {
-			allParagraphs = append(allParagraphs, &repository.Paragraph{
-				BookID:         bookID,
-				ChapterID:      chapterID,
-				ChapterIndex:   chapterIndex,
-				StartParagraph: chk.StartParagraph,
-				EndParagraph:   chk.EndParagraph,
-				Content:        chk.Content,
-			})
+		chunks := epub.ChunkChapterParagraphs(ch.ContentPlain, 300, epub.DefaultMaxChunkChars)
+		if len(chunks) > 0 {
+			chapterParagraphs := make([]*repository.Paragraph, 0, len(chunks))
+			for _, chk := range chunks {
+				chapterParagraphs = append(chapterParagraphs, &repository.Paragraph{
+					BookID:         bookID,
+					ChapterID:      chapterID,
+					ChapterIndex:   chapterIndex,
+					StartParagraph: chk.StartParagraph,
+					EndParagraph:   chk.EndParagraph,
+					Content:        chk.Content,
+				})
+			}
+			_ = in.repo.CreateParagraphs(ctx, chapterParagraphs)
 		}
-	}
-	if len(allParagraphs) > 0 {
-		_ = in.repo.CreateParagraphs(ctx, allParagraphs)
 	}
 
 	return nil
@@ -971,7 +1274,210 @@ func (in *Ingester) resolveAudioCover(meta *audio.Metadata, bookDirFull, bookDir
 	return nil
 }
 
-func (in *Ingester) syncBookFiles(ctx context.Context, bookID, bookFullPath string) error {
+func (in *Ingester) importNewPDF(ctx context.Context, fullPath, relativePath string, fi os.FileInfo) (*repository.Book, *pdf.ParseResult, error) {
+	sizeBytes := fi.Size()
+	modTime := fi.ModTime().UTC().Truncate(time.Second)
+	bookID := uuid.NewString()
+	bookDirRel := filepath.Dir(relativePath)
+
+	// Reuse pre-existing sibling cover in /library if present; otherwise render page 1 to a temp file
+	// and persist exclusively under /data/covers/<bookID>.jpg (zero /library sidecars).
+	coverRelPath := ResolveExistingLibraryCover(in.libraryDir, bookDirRel)
+	var tmpCoverPath string
+	if coverRelPath == nil {
+		tmpFile, err := os.CreateTemp("", "shelfd-pdf-cover-*.jpg")
+		if err == nil {
+			tmpCoverPath = tmpFile.Name()
+			_ = tmpFile.Close()
+			defer os.Remove(tmpCoverPath)
+		}
+	}
+
+	parsed, err := in.PDFParser().ParseFull(ctx, fullPath, tmpCoverPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parsing pdf: %w", err)
+	}
+
+	if coverRelPath == nil && tmpCoverPath != "" && parsed.CoverRendered {
+		if coverBytes, readErr := os.ReadFile(tmpCoverPath); readErr == nil && len(coverBytes) > 0 {
+			if persisted, covErr := PersistBookCover(in.libraryDir, in.dataDir, bookID, bookDirRel, true, coverBytes, ".jpg"); covErr == nil && persisted != nil {
+				coverRelPath = persisted
+			}
+		}
+	}
+
+	title := strings.TrimSpace(parsed.Title)
+	if title == "" {
+		title = pdf.SanitizeMetadataTitle("", fullPath)
+	}
+
+	book := &repository.Book{
+		ID:             bookID,
+		Title:          title,
+		FilePath:       relativePath,
+		CoverPath:      coverRelPath,
+		FileSizeBytes:  &sizeBytes,
+		FileModifiedAt: &modTime,
+		Layout:         "pdf",
+		BookType:       "ebook",
+	}
+	if strings.TrimSpace(parsed.Subject) != "" {
+		subj := strings.TrimSpace(parsed.Subject)
+		book.Description = &subj
+	}
+
+	if err := in.repo.CreateBook(ctx, book); err != nil {
+		return nil, nil, fmt.Errorf("saving pdf book to database: %w", err)
+	}
+
+	// Link authors from PDF metadata, falling back to /library/<Author>/... directory segment.
+	var parsedAuthors []epub.ParsedAuthor
+	for _, a := range parsed.Authors {
+		for _, norm := range splitAuthors(a) {
+			parsedAuthors = append(parsedAuthors, epub.ParsedAuthor{Name: norm, Role: "Author"})
+		}
+	}
+	for _, a := range resolveAuthors(parsedAuthors, relativePath) {
+		if author, err := in.repo.UpsertAuthor(ctx, a.Name); err == nil {
+			role := a.Role
+			if role == "" {
+				role = "Author"
+			}
+			_ = in.repo.LinkBookAuthor(ctx, book.ID, author.ID, role)
+		}
+	}
+
+	return book, parsed, nil
+}
+
+func (in *Ingester) updateModifiedPDF(ctx context.Context, book *repository.Book, fullPath, relativePath string, fi os.FileInfo) (*repository.Book, *pdf.ParseResult, error) {
+	sizeBytes := fi.Size()
+	modTime := fi.ModTime().UTC().Truncate(time.Second)
+	bookDirRel := filepath.Dir(relativePath)
+
+	var tmpCoverPath string
+	if book.CoverPath == nil || *book.CoverPath == "" {
+		if sibling := ResolveExistingLibraryCover(in.libraryDir, bookDirRel); sibling != nil {
+			book.CoverPath = sibling
+		} else if tmpFile, err := os.CreateTemp("", "shelfd-pdf-cover-*.jpg"); err == nil {
+			tmpCoverPath = tmpFile.Name()
+			_ = tmpFile.Close()
+			defer os.Remove(tmpCoverPath)
+		}
+	}
+
+	parsed, err := in.PDFParser().ParseFull(ctx, fullPath, tmpCoverPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parsing modified pdf: %w", err)
+	}
+
+	if (book.CoverPath == nil || *book.CoverPath == "") && tmpCoverPath != "" && parsed.CoverRendered {
+		if coverBytes, readErr := os.ReadFile(tmpCoverPath); readErr == nil && len(coverBytes) > 0 {
+			if persisted, covErr := PersistBookCover(in.libraryDir, in.dataDir, book.ID, bookDirRel, true, coverBytes, ".jpg"); covErr == nil && persisted != nil {
+				book.CoverPath = persisted
+			}
+		}
+	}
+
+	if strings.TrimSpace(book.Title) == "" && strings.TrimSpace(parsed.Title) != "" {
+		book.Title = strings.TrimSpace(parsed.Title)
+	}
+	book.FilePath = relativePath
+	book.FileSizeBytes = &sizeBytes
+	book.FileModifiedAt = &modTime
+	book.Layout = "pdf"
+	book.BookType = "ebook"
+
+	if err := in.repo.UpdateBook(ctx, book); err != nil {
+		return nil, nil, fmt.Errorf("updating modified pdf book: %w", err)
+	}
+
+	_ = in.repo.DeleteChaptersByFormat(ctx, book.ID, "pdf")
+	_ = in.repo.DeleteRecapCacheByBook(ctx, book.ID)
+
+	return book, parsed, nil
+}
+
+// indexPDFChaptersForFile inserts non-empty PDF sections as chapters (source_format = 'pdf',
+// book_file_id = bookFileID) and chunks/inserts paragraphs one chapter at a time.
+// Returns the next monotonic chapter_index to use for any subsequent companion PDF.
+func (in *Ingester) indexPDFChaptersForFile(ctx context.Context, bookID, bookFileID string, parsed *pdf.ParseResult, startChapterIndex int) (int, error) {
+	if parsed == nil || len(parsed.Sections) == 0 {
+		return startChapterIndex, nil
+	}
+	nextIdx := startChapterIndex
+	if nextIdx < 1 {
+		nextIdx = 1
+	}
+
+	for _, sec := range parsed.Sections {
+		if strings.TrimSpace(sec.Text) == "" {
+			continue
+		}
+		href := sec.Href
+		if href == "" {
+			href = fmt.Sprintf("page=%d-%d", sec.StartPage, sec.EndPage)
+		}
+		bfID := bookFileID
+		secTitle := sec.Title
+		ch := &repository.Chapter{
+			BookID:       bookID,
+			BookFileID:   &bfID,
+			SourceFormat: "pdf",
+			ChapterIndex: nextIdx,
+			Title:        &secTitle,
+			Summary:      "",
+			ContentPlain: sec.Text,
+			Href:         &href,
+		}
+		if err := in.repo.CreateChapter(ctx, ch); err != nil {
+			return nextIdx, fmt.Errorf("creating pdf chapter %d: %w", nextIdx, err)
+		}
+
+		// Chunk per-page text so each paragraph preserves accurate [StartPage, EndPage] provenance.
+		pagedInputs := make([]epub.PagedText, 0, len(sec.Pages))
+		for _, p := range sec.Pages {
+			if strings.TrimSpace(p.Text) != "" {
+				pagedInputs = append(pagedInputs, epub.PagedText{
+					PageNumber: p.PageNumber,
+					Text:       p.Text,
+				})
+			}
+		}
+		if len(pagedInputs) == 0 {
+			pagedInputs = []epub.PagedText{{PageNumber: sec.StartPage, Text: sec.Text}}
+		}
+
+		chunks := epub.ChunkPagedParagraphs(pagedInputs, 300, epub.DefaultMaxChunkChars)
+		if len(chunks) > 0 {
+			chapterParagraphs := make([]*repository.Paragraph, 0, len(chunks))
+			for _, chk := range chunks {
+				chapterParagraphs = append(chapterParagraphs, &repository.Paragraph{
+					BookID:         bookID,
+					ChapterID:      ch.ID,
+					ChapterIndex:   ch.ChapterIndex,
+					StartParagraph: chk.StartParagraph,
+					EndParagraph:   chk.EndParagraph,
+					StartPage:      chk.StartPage,
+					EndPage:        chk.EndPage,
+					Content:        chk.Content,
+				})
+			}
+			if err := in.repo.CreateParagraphs(ctx, chapterParagraphs); err != nil {
+				return nextIdx, fmt.Errorf("creating pdf paragraphs for chapter %d: %w", nextIdx, err)
+			}
+		}
+		nextIdx++
+	}
+	return nextIdx, nil
+}
+
+// SyncBookFiles reconciles all physical files for a book directory and indexes any unparsed PDFs.
+func (in *Ingester) SyncBookFiles(ctx context.Context, bookID, bookFullPath string) error {
+	return in.syncBookFiles(ctx, bookID, bookFullPath, nil)
+}
+
+func (in *Ingester) syncBookFiles(ctx context.Context, bookID, bookFullPath string, preParsedPDFs map[string]*pdf.ParseResult) error {
 	bookDirFull := filepath.Dir(bookFullPath)
 	s := NewScanner(in.libraryDir)
 	discovered, err := s.ScanBookDirectory(bookDirFull)
@@ -1046,14 +1552,12 @@ func (in *Ingester) syncBookFiles(ctx context.Context, bookID, bookFullPath stri
 		return naturalLess(filepath.Base(t1.file.FullPath), filepath.Base(t2.file.FullPath))
 	})
 
-	// Sort non-audio files (EPUB first, then others by natural name)
+	// Sort non-audio files (EPUB first, then PDF, then others by natural name)
 	sort.SliceStable(nonAudioFiles, func(i, j int) bool {
 		f1, f2 := nonAudioFiles[i], nonAudioFiles[j]
-		if f1.FileType == "epub" && f2.FileType != "epub" {
-			return true
-		}
-		if f1.FileType != "epub" && f2.FileType == "epub" {
-			return false
+		p1, p2 := FormatPriority(f1.FileType), FormatPriority(f2.FileType)
+		if p1 != p2 {
+			return p1 > p2
 		}
 		return naturalLess(filepath.Base(f1.FullPath), filepath.Base(f2.FullPath))
 	})
@@ -1072,6 +1576,10 @@ func (in *Ingester) syncBookFiles(ctx context.Context, bookID, bookFullPath stri
 			FilePath:       f.RelativePath,
 			FileSizeBytes:  &size,
 			FileModifiedAt: &mod,
+		}
+		if f.FileType == "pdf" {
+			mime := "application/pdf"
+			bf.MimeType = &mime
 		}
 		bookFiles = append(bookFiles, bf)
 	}
@@ -1214,10 +1722,60 @@ func (in *Ingester) syncBookFiles(ctx context.Context, bookID, bookFullPath stri
 		_ = in.repo.CreateAudioChapters(ctx, audioChapters)
 	}
 
-	// Update book files in DB
-	_ = in.repo.DeleteBookFilesByBookID(ctx, bookID)
-	if len(bookFiles) > 0 {
-		return in.repo.CreateBookFiles(ctx, bookFiles)
+	// Reconcile book_files in place, preserving ULIDs and cached PDF metadata for unmodified rows.
+	reconciled, err := in.repo.ReconcileBookFiles(ctx, bookID, bookFiles)
+	if err != nil {
+		return err
 	}
+
+	// Determine whether the book has an EPUB (which takes precedence for indexed chapters).
+	hasEpub := false
+	for _, bf := range reconciled {
+		if bf != nil && bf.FileType == "epub" {
+			hasEpub = true
+			break
+		}
+	}
+
+	// Track monotonic max chapter_index across existing chapters so multi-companion PDFs never collide.
+	maxChapterIdx := 0
+	if existingChs, chErr := in.repo.GetChaptersByBookID(ctx, bookID); chErr == nil {
+		for _, ch := range existingChs {
+			if ch.ChapterIndex > maxChapterIdx {
+				maxChapterIdx = ch.ChapterIndex
+			}
+		}
+	}
+
+	for _, bf := range reconciled {
+		if bf == nil || bf.FileType != "pdf" {
+			continue
+		}
+		var parsed *pdf.ParseResult
+		if preParsedPDFs != nil {
+			parsed = preParsedPDFs[bf.FilePath]
+		}
+		needsParse := parsed == nil && (bf.PageCount == nil || bf.TextLayerStatus == nil)
+		if needsParse {
+			pdfFull := filepath.Join(in.libraryDir, bf.FilePath)
+			p, parseErr := in.PDFParser().ParseFull(ctx, pdfFull, "")
+			if parseErr != nil {
+				continue
+			}
+			parsed = p
+		}
+		if parsed != nil {
+			_ = in.repo.UpdateBookFilePDFMetadata(ctx, bf.ID, parsed.PageCount, parsed.TextLayerStatus)
+			if !hasEpub {
+				_ = in.repo.DeleteChaptersByBookFileID(ctx, bf.ID)
+				nextIdx, idxErr := in.indexPDFChaptersForFile(ctx, bookID, bf.ID, parsed, maxChapterIdx+1)
+				if idxErr == nil && nextIdx-1 > maxChapterIdx {
+					maxChapterIdx = nextIdx - 1
+				}
+			}
+		}
+	}
+
 	return nil
 }
+

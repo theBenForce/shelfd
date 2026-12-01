@@ -139,7 +139,12 @@ func (r *SQLiteStorageEngine) GetBookByDirectory(ctx context.Context, dirRelPath
 		SELECT b.id, b.title, b.description, b.language, b.publisher, b.identifier, b.file_path, b.cover_path, b.file_size_bytes, b.file_modified_at, b.published_date, b.layout, b.rendition_spread, b.rendition_orientation, b.page_progression_direction, b.book_type, b.duration_seconds, b.created_at
 		FROM books b
 		WHERE b.file_path LIKE ? OR b.file_path LIKE ?
-		ORDER BY CASE WHEN b.file_path LIKE '%.epub' THEN 0 ELSE 1 END, b.created_at ASC
+		ORDER BY CASE
+			WHEN LOWER(b.file_path) LIKE '%.epub' THEN 0
+			WHEN b.book_type = 'audiobook' THEN 1
+			WHEN LOWER(b.file_path) LIKE '%.pdf' THEN 2
+			ELSE 3
+		END, b.created_at ASC
 		LIMIT 1
 	`
 	b := &Book{}
@@ -992,16 +997,19 @@ func (r *SQLiteStorageEngine) CreateChapter(ctx context.Context, c *Chapter) err
 	if c.ID == "" {
 		c.ID = ulid.New()
 	}
+	if c.SourceFormat == "" {
+		c.SourceFormat = "epub"
+	}
 	if c.CreatedAt.IsZero() {
 		c.CreatedAt = time.Now().UTC()
 	}
 
 	query := `
-		INSERT INTO chapters (id, book_id, chapter_index, title, summary, content_plain, href, page_width, page_height, page_spread, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO chapters (id, book_id, book_file_id, source_format, chapter_index, title, summary, content_plain, href, page_width, page_height, page_spread, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 	_, err := r.db.ExecContext(ctx, query,
-		c.ID, c.BookID, c.ChapterIndex, c.Title, c.Summary, c.ContentPlain,
+		c.ID, c.BookID, c.BookFileID, c.SourceFormat, c.ChapterIndex, c.Title, c.Summary, c.ContentPlain,
 		c.Href, c.PageWidth, c.PageHeight, c.PageSpread, c.CreatedAt,
 	)
 	if err != nil {
@@ -1010,9 +1018,44 @@ func (r *SQLiteStorageEngine) CreateChapter(ctx context.Context, c *Chapter) err
 	return nil
 }
 
+func scanSQLiteChapter(scanner interface{ Scan(...any) error }) (*Chapter, error) {
+	c := &Chapter{}
+	var bookFileID, sourceFormat, href, pageSpread sql.NullString
+	var pageWidth, pageHeight sql.NullInt64
+	if err := scanner.Scan(
+		&c.ID, &c.BookID, &bookFileID, &sourceFormat, &c.ChapterIndex, &c.Title, &c.Summary, &c.ContentPlain,
+		&href, &pageWidth, &pageHeight, &pageSpread, &c.CreatedAt,
+	); err != nil {
+		return nil, err
+	}
+	if bookFileID.Valid {
+		c.BookFileID = &bookFileID.String
+	}
+	if sourceFormat.Valid && sourceFormat.String != "" {
+		c.SourceFormat = sourceFormat.String
+	} else {
+		c.SourceFormat = "epub"
+	}
+	if href.Valid {
+		c.Href = &href.String
+	}
+	if pageWidth.Valid {
+		w := int(pageWidth.Int64)
+		c.PageWidth = &w
+	}
+	if pageHeight.Valid {
+		h := int(pageHeight.Int64)
+		c.PageHeight = &h
+	}
+	if pageSpread.Valid {
+		c.PageSpread = &pageSpread.String
+	}
+	return c, nil
+}
+
 func (r *SQLiteStorageEngine) GetChaptersByBookID(ctx context.Context, bookID string) ([]*Chapter, error) {
 	query := `
-		SELECT id, book_id, chapter_index, title, summary, content_plain, href, page_width, page_height, page_spread, created_at
+		SELECT id, book_id, book_file_id, source_format, chapter_index, title, summary, content_plain, href, page_width, page_height, page_spread, created_at
 		FROM chapters
 		WHERE book_id = ?
 		ORDER BY chapter_index ASC
@@ -1025,39 +1068,110 @@ func (r *SQLiteStorageEngine) GetChaptersByBookID(ctx context.Context, bookID st
 
 	var chapters []*Chapter
 	for rows.Next() {
-		c := &Chapter{}
-		var href, pageSpread sql.NullString
-		var pageWidth, pageHeight sql.NullInt64
-		if err := rows.Scan(
-			&c.ID, &c.BookID, &c.ChapterIndex, &c.Title, &c.Summary, &c.ContentPlain,
-			&href, &pageWidth, &pageHeight, &pageSpread, &c.CreatedAt,
-		); err != nil {
+		c, err := scanSQLiteChapter(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scanning chapter row: %w", err)
-		}
-		if href.Valid {
-			c.Href = &href.String
-		}
-		if pageWidth.Valid {
-			w := int(pageWidth.Int64)
-			c.PageWidth = &w
-		}
-		if pageHeight.Valid {
-			h := int(pageHeight.Int64)
-			c.PageHeight = &h
-		}
-		if pageSpread.Valid {
-			c.PageSpread = &pageSpread.String
 		}
 		chapters = append(chapters, c)
 	}
 	return chapters, rows.Err()
 }
 
+func (r *SQLiteStorageEngine) GetChaptersByFormat(ctx context.Context, bookID string, sourceFormat string) ([]*Chapter, error) {
+	query := `
+		SELECT id, book_id, book_file_id, source_format, chapter_index, title, summary, content_plain, href, page_width, page_height, page_spread, created_at
+		FROM chapters
+		WHERE book_id = ? AND source_format = ?
+		ORDER BY chapter_index ASC
+	`
+	rows, err := r.db.QueryContext(ctx, query, bookID, sourceFormat)
+	if err != nil {
+		return nil, fmt.Errorf("getting chapters by format: %w", err)
+	}
+	defer rows.Close()
+
+	var chapters []*Chapter
+	for rows.Next() {
+		c, err := scanSQLiteChapter(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scanning chapter row: %w", err)
+		}
+		chapters = append(chapters, c)
+	}
+	return chapters, rows.Err()
+}
+
+func (r *SQLiteStorageEngine) DeleteChaptersByFormat(ctx context.Context, bookID string, sourceFormat string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("starting delete chapters by format tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM vec_paragraphs
+		WHERE paragraph_id IN (
+			SELECT p.id FROM paragraphs p
+			JOIN chapters c ON p.chapter_id = c.id
+			WHERE c.book_id = ? AND c.source_format = ?
+		)
+	`, bookID, sourceFormat); err != nil {
+		return fmt.Errorf("deleting vec_paragraphs by format: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM paragraphs
+		WHERE chapter_id IN (
+			SELECT id FROM chapters WHERE book_id = ? AND source_format = ?
+		)
+	`, bookID, sourceFormat); err != nil {
+		return fmt.Errorf("deleting paragraphs by format: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM chapters WHERE book_id = ? AND source_format = ?
+	`, bookID, sourceFormat); err != nil {
+		return fmt.Errorf("deleting chapters by format: %w", err)
+	}
+	return tx.Commit()
+}
+
+func (r *SQLiteStorageEngine) DeleteChaptersByBookFileID(ctx context.Context, bookFileID string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("starting delete chapters by book file tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM vec_paragraphs
+		WHERE paragraph_id IN (
+			SELECT p.id FROM paragraphs p
+			JOIN chapters c ON p.chapter_id = c.id
+			WHERE c.book_file_id = ?
+		)
+	`, bookFileID); err != nil {
+		return fmt.Errorf("deleting vec_paragraphs by book_file_id: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM paragraphs
+		WHERE chapter_id IN (
+			SELECT id FROM chapters WHERE book_file_id = ?
+		)
+	`, bookFileID); err != nil {
+		return fmt.Errorf("deleting paragraphs by book_file_id: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM chapters WHERE book_file_id = ?
+	`, bookFileID); err != nil {
+		return fmt.Errorf("deleting chapters by book_file_id: %w", err)
+	}
+	return tx.Commit()
+}
+
 func (r *SQLiteStorageEngine) GetBookSpine(ctx context.Context, bookID string) ([]*SpineItem, error) {
 	query := `
-		SELECT id, book_id, chapter_index, title, summary, href, page_width, page_height, page_spread
+		SELECT id, book_id, book_file_id, source_format, chapter_index, title, summary, href, page_width, page_height, page_spread
 		FROM chapters
-		WHERE book_id = ?
+		WHERE book_id = ? AND source_format = 'epub'
 		ORDER BY chapter_index ASC
 	`
 	rows, err := r.db.QueryContext(ctx, query, bookID)
@@ -1069,13 +1183,21 @@ func (r *SQLiteStorageEngine) GetBookSpine(ctx context.Context, bookID string) (
 	var spine []*SpineItem
 	for rows.Next() {
 		item := &SpineItem{}
-		var href, pageSpread sql.NullString
+		var bookFileID, sourceFormat, href, pageSpread sql.NullString
 		var pageWidth, pageHeight sql.NullInt64
 		if err := rows.Scan(
-			&item.ID, &item.BookID, &item.ChapterIndex, &item.Title, &item.Summary,
+			&item.ID, &item.BookID, &bookFileID, &sourceFormat, &item.ChapterIndex, &item.Title, &item.Summary,
 			&href, &pageWidth, &pageHeight, &pageSpread,
 		); err != nil {
 			return nil, fmt.Errorf("scanning spine row: %w", err)
+		}
+		if bookFileID.Valid {
+			item.BookFileID = &bookFileID.String
+		}
+		if sourceFormat.Valid && sourceFormat.String != "" {
+			item.SourceFormat = sourceFormat.String
+		} else {
+			item.SourceFormat = "epub"
 		}
 		if href.Valid {
 			item.Href = &href.String
@@ -1098,70 +1220,30 @@ func (r *SQLiteStorageEngine) GetBookSpine(ctx context.Context, bookID string) (
 
 func (r *SQLiteStorageEngine) GetChapterByID(ctx context.Context, id string) (*Chapter, error) {
 	query := `
-		SELECT id, book_id, chapter_index, title, summary, content_plain, href, page_width, page_height, page_spread, created_at
+		SELECT id, book_id, book_file_id, source_format, chapter_index, title, summary, content_plain, href, page_width, page_height, page_spread, created_at
 		FROM chapters WHERE id = ?
 	`
-	c := &Chapter{}
-	var href, pageSpread sql.NullString
-	var pageWidth, pageHeight sql.NullInt64
-	err := r.db.QueryRowContext(ctx, query, id).Scan(
-		&c.ID, &c.BookID, &c.ChapterIndex, &c.Title, &c.Summary, &c.ContentPlain,
-		&href, &pageWidth, &pageHeight, &pageSpread, &c.CreatedAt,
-	)
+	c, err := scanSQLiteChapter(r.db.QueryRowContext(ctx, query, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("querying chapter by id: %w", err)
 	}
-	if href.Valid {
-		c.Href = &href.String
-	}
-	if pageWidth.Valid {
-		w := int(pageWidth.Int64)
-		c.PageWidth = &w
-	}
-	if pageHeight.Valid {
-		h := int(pageHeight.Int64)
-		c.PageHeight = &h
-	}
-	if pageSpread.Valid {
-		c.PageSpread = &pageSpread.String
-	}
 	return c, nil
 }
 
 func (r *SQLiteStorageEngine) GetChapterByBookAndIndex(ctx context.Context, bookID string, chapterIndex int) (*Chapter, error) {
 	query := `
-		SELECT id, book_id, chapter_index, title, summary, content_plain, href, page_width, page_height, page_spread, created_at
+		SELECT id, book_id, book_file_id, source_format, chapter_index, title, summary, content_plain, href, page_width, page_height, page_spread, created_at
 		FROM chapters WHERE book_id = ? AND chapter_index = ?
 	`
-	c := &Chapter{}
-	var href, pageSpread sql.NullString
-	var pageWidth, pageHeight sql.NullInt64
-	err := r.db.QueryRowContext(ctx, query, bookID, chapterIndex).Scan(
-		&c.ID, &c.BookID, &c.ChapterIndex, &c.Title, &c.Summary, &c.ContentPlain,
-		&href, &pageWidth, &pageHeight, &pageSpread, &c.CreatedAt,
-	)
+	c, err := scanSQLiteChapter(r.db.QueryRowContext(ctx, query, bookID, chapterIndex))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("querying chapter by book and index: %w", err)
-	}
-	if href.Valid {
-		c.Href = &href.String
-	}
-	if pageWidth.Valid {
-		w := int(pageWidth.Int64)
-		c.PageWidth = &w
-	}
-	if pageHeight.Valid {
-		h := int(pageHeight.Int64)
-		c.PageHeight = &h
-	}
-	if pageSpread.Valid {
-		c.PageSpread = &pageSpread.String
 	}
 	return c, nil
 }
@@ -1772,18 +1854,25 @@ func (r *SQLiteStorageEngine) CreateBookmark(ctx context.Context, bookmark *Book
 	if bookmark.ID == "" {
 		bookmark.ID = uuid.NewString()
 	}
+	if bookmark.Format == "" {
+		bookmark.Format = "epub"
+	}
 	if bookmark.CreatedAt.IsZero() {
 		bookmark.CreatedAt = time.Now()
 	}
 
 	query := `
-		INSERT INTO bookmarks (id, book_id, chapter_id, title, progress, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)
+		INSERT INTO bookmarks (id, book_id, chapter_id, format, book_file_id, page_number, location, title, progress, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 	_, err := r.db.ExecContext(ctx, query,
 		bookmark.ID,
 		bookmark.BookID,
 		bookmark.ChapterID,
+		bookmark.Format,
+		bookmark.BookFileID,
+		bookmark.PageNumber,
+		bookmark.Location,
 		bookmark.Title,
 		bookmark.Progress,
 		bookmark.CreatedAt,
@@ -1796,7 +1885,7 @@ func (r *SQLiteStorageEngine) CreateBookmark(ctx context.Context, bookmark *Book
 
 func (r *SQLiteStorageEngine) ListBookmarksByBookID(ctx context.Context, bookID string) ([]*Bookmark, error) {
 	query := `
-		SELECT id, book_id, chapter_id, title, progress, created_at
+		SELECT id, book_id, chapter_id, format, book_file_id, page_number, location, title, progress, created_at
 		FROM bookmarks
 		WHERE book_id = ?
 		ORDER BY created_at DESC
@@ -1810,8 +1899,14 @@ func (r *SQLiteStorageEngine) ListBookmarksByBookID(ctx context.Context, bookID 
 	var bookmarks []*Bookmark
 	for rows.Next() {
 		b := &Bookmark{}
-		if err := rows.Scan(&b.ID, &b.BookID, &b.ChapterID, &b.Title, &b.Progress, &b.CreatedAt); err != nil {
+		var format sql.NullString
+		if err := rows.Scan(&b.ID, &b.BookID, &b.ChapterID, &format, &b.BookFileID, &b.PageNumber, &b.Location, &b.Title, &b.Progress, &b.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scanning bookmark: %w", err)
+		}
+		if format.Valid && format.String != "" {
+			b.Format = format.String
+		} else {
+			b.Format = "epub"
 		}
 		bookmarks = append(bookmarks, b)
 	}
@@ -1840,6 +1935,9 @@ func (r *SQLiteStorageEngine) CreateHighlight(ctx context.Context, highlight *Hi
 	if highlight.ID == "" {
 		highlight.ID = uuid.NewString()
 	}
+	if highlight.Format == "" {
+		highlight.Format = "epub"
+	}
 	if highlight.CreatedAt.IsZero() {
 		highlight.CreatedAt = time.Now()
 	}
@@ -1848,13 +1946,16 @@ func (r *SQLiteStorageEngine) CreateHighlight(ctx context.Context, highlight *Hi
 	}
 
 	query := `
-		INSERT INTO highlights (id, book_id, chapter_id, selected_text, note, color, start_offset, end_offset, start_paragraph, end_paragraph, location, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO highlights (id, book_id, chapter_id, format, book_file_id, page_number, selected_text, note, color, start_offset, end_offset, start_paragraph, end_paragraph, location, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 	_, err := r.db.ExecContext(ctx, query,
 		highlight.ID,
 		highlight.BookID,
 		highlight.ChapterID,
+		highlight.Format,
+		highlight.BookFileID,
+		highlight.PageNumber,
 		highlight.SelectedText,
 		highlight.Note,
 		highlight.Color,
@@ -1873,7 +1974,7 @@ func (r *SQLiteStorageEngine) CreateHighlight(ctx context.Context, highlight *Hi
 
 func (r *SQLiteStorageEngine) ListHighlightsByBookID(ctx context.Context, bookID string) ([]*Highlight, error) {
 	query := `
-		SELECT id, book_id, chapter_id, selected_text, note, color, start_offset, end_offset, start_paragraph, end_paragraph, location, created_at
+		SELECT id, book_id, chapter_id, format, book_file_id, page_number, selected_text, note, color, start_offset, end_offset, start_paragraph, end_paragraph, location, created_at
 		FROM highlights
 		WHERE book_id = ?
 		ORDER BY created_at DESC
@@ -1887,10 +1988,14 @@ func (r *SQLiteStorageEngine) ListHighlightsByBookID(ctx context.Context, bookID
 	var highlights []*Highlight
 	for rows.Next() {
 		h := &Highlight{}
+		var format sql.NullString
 		if err := rows.Scan(
 			&h.ID,
 			&h.BookID,
 			&h.ChapterID,
+			&format,
+			&h.BookFileID,
+			&h.PageNumber,
 			&h.SelectedText,
 			&h.Note,
 			&h.Color,
@@ -1902,6 +2007,11 @@ func (r *SQLiteStorageEngine) ListHighlightsByBookID(ctx context.Context, bookID
 			&h.CreatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scanning highlight: %w", err)
+		}
+		if format.Valid && format.String != "" {
+			h.Format = format.String
+		} else {
+			h.Format = "epub"
 		}
 		highlights = append(highlights, h)
 	}
@@ -1952,8 +2062,8 @@ func (r *SQLiteStorageEngine) CreateParagraphs(ctx context.Context, paragraphs [
 	defer tx.Rollback()
 
 	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO paragraphs (id, book_id, chapter_id, chapter_index, start_paragraph, end_paragraph, content, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO paragraphs (id, book_id, chapter_id, chapter_index, start_paragraph, end_paragraph, start_page, end_page, content, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return fmt.Errorf("preparing paragraph insert: %w", err)
@@ -1975,6 +2085,8 @@ func (r *SQLiteStorageEngine) CreateParagraphs(ctx context.Context, paragraphs [
 			p.ChapterIndex,
 			p.StartParagraph,
 			p.EndParagraph,
+			p.StartPage,
+			p.EndPage,
 			p.Content,
 			p.CreatedAt,
 		)
@@ -1991,10 +2103,11 @@ func (r *SQLiteStorageEngine) CreateParagraphs(ctx context.Context, paragraphs [
 
 func (r *SQLiteStorageEngine) GetParagraphsByBookID(ctx context.Context, bookID string) ([]*Paragraph, error) {
 	query := `
-		SELECT id, book_id, chapter_id, chapter_index, start_paragraph, end_paragraph, content, created_at
-		FROM paragraphs
-		WHERE book_id = ?
-		ORDER BY chapter_index ASC, start_paragraph ASC
+		SELECT p.id, p.book_id, p.chapter_id, p.chapter_index, p.start_paragraph, p.end_paragraph, p.start_page, p.end_page, c.source_format, c.book_file_id, p.content, p.created_at
+		FROM paragraphs p
+		LEFT JOIN chapters c ON p.chapter_id = c.id
+		WHERE p.book_id = ?
+		ORDER BY p.chapter_index ASC, p.start_paragraph ASC
 	`
 	rows, err := r.db.QueryContext(ctx, query, bookID)
 	if err != nil {
@@ -2005,8 +2118,12 @@ func (r *SQLiteStorageEngine) GetParagraphsByBookID(ctx context.Context, bookID 
 	var paras []*Paragraph
 	for rows.Next() {
 		p := &Paragraph{}
-		if err := rows.Scan(&p.ID, &p.BookID, &p.ChapterID, &p.ChapterIndex, &p.StartParagraph, &p.EndParagraph, &p.Content, &p.CreatedAt); err != nil {
+		var sourceFormat sql.NullString
+		if err := rows.Scan(&p.ID, &p.BookID, &p.ChapterID, &p.ChapterIndex, &p.StartParagraph, &p.EndParagraph, &p.StartPage, &p.EndPage, &sourceFormat, &p.BookFileID, &p.Content, &p.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scanning paragraph: %w", err)
+		}
+		if sourceFormat.Valid {
+			p.SourceFormat = sourceFormat.String
 		}
 		paras = append(paras, p)
 	}
@@ -2021,10 +2138,11 @@ func (r *SQLiteStorageEngine) GetParagraphsByBookID(ctx context.Context, bookID 
 
 func (r *SQLiteStorageEngine) GetParagraphsByChapterID(ctx context.Context, chapterID string) ([]*Paragraph, error) {
 	query := `
-		SELECT id, book_id, chapter_id, chapter_index, start_paragraph, end_paragraph, content, created_at
-		FROM paragraphs
-		WHERE chapter_id = ?
-		ORDER BY start_paragraph ASC
+		SELECT p.id, p.book_id, p.chapter_id, p.chapter_index, p.start_paragraph, p.end_paragraph, p.start_page, p.end_page, c.source_format, c.book_file_id, p.content, p.created_at
+		FROM paragraphs p
+		LEFT JOIN chapters c ON p.chapter_id = c.id
+		WHERE p.chapter_id = ?
+		ORDER BY p.start_paragraph ASC
 	`
 	rows, err := r.db.QueryContext(ctx, query, chapterID)
 	if err != nil {
@@ -2035,8 +2153,12 @@ func (r *SQLiteStorageEngine) GetParagraphsByChapterID(ctx context.Context, chap
 	var paras []*Paragraph
 	for rows.Next() {
 		p := &Paragraph{}
-		if err := rows.Scan(&p.ID, &p.BookID, &p.ChapterID, &p.ChapterIndex, &p.StartParagraph, &p.EndParagraph, &p.Content, &p.CreatedAt); err != nil {
+		var sourceFormat sql.NullString
+		if err := rows.Scan(&p.ID, &p.BookID, &p.ChapterID, &p.ChapterIndex, &p.StartParagraph, &p.EndParagraph, &p.StartPage, &p.EndPage, &sourceFormat, &p.BookFileID, &p.Content, &p.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scanning paragraph: %w", err)
+		}
+		if sourceFormat.Valid {
+			p.SourceFormat = sourceFormat.String
 		}
 		paras = append(paras, p)
 	}
@@ -2054,7 +2176,7 @@ func (r *SQLiteStorageEngine) GetUnindexedParagraphs(ctx context.Context, limit 
 		limit = 50
 	}
 	query := `
-		SELECT id, book_id, chapter_id, chapter_index, start_paragraph, end_paragraph, content, created_at
+		SELECT id, book_id, chapter_id, chapter_index, start_paragraph, end_paragraph, start_page, end_page, content, created_at
 		FROM paragraphs
 		WHERE is_embedded = 0
 		ORDER BY created_at ASC, chapter_index ASC, start_paragraph ASC
@@ -2069,7 +2191,7 @@ func (r *SQLiteStorageEngine) GetUnindexedParagraphs(ctx context.Context, limit 
 	var paras []*Paragraph
 	for rows.Next() {
 		p := &Paragraph{}
-		if err := rows.Scan(&p.ID, &p.BookID, &p.ChapterID, &p.ChapterIndex, &p.StartParagraph, &p.EndParagraph, &p.Content, &p.CreatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.BookID, &p.ChapterID, &p.ChapterIndex, &p.StartParagraph, &p.EndParagraph, &p.StartPage, &p.EndPage, &p.Content, &p.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scanning unindexed paragraph: %w", err)
 		}
 		paras = append(paras, p)
@@ -2081,7 +2203,11 @@ func (r *SQLiteStorageEngine) GetUnindexedParagraphs(ctx context.Context, limit 
 }
 
 func (r *SQLiteStorageEngine) DeleteParagraphsByBookID(ctx context.Context, bookID string) error {
-	_, err := r.db.ExecContext(ctx, "DELETE FROM paragraphs WHERE book_id = ?", bookID)
+	_, err := r.db.ExecContext(ctx, "DELETE FROM vec_paragraphs WHERE paragraph_id IN (SELECT id FROM paragraphs WHERE book_id = ?)", bookID)
+	if err != nil {
+		return fmt.Errorf("deleting vec_paragraphs by book ID: %w", err)
+	}
+	_, err = r.db.ExecContext(ctx, "DELETE FROM paragraphs WHERE book_id = ?", bookID)
 	if err != nil {
 		return fmt.Errorf("deleting paragraphs by book ID: %w", err)
 	}
@@ -2177,6 +2303,10 @@ func (r *SQLiteStorageEngine) SearchVectorParagraphs(ctx context.Context, queryE
 			c.title AS chapter_title,
 			p.start_paragraph AS start_paragraph,
 			p.end_paragraph AS end_paragraph,
+			p.start_page AS start_page,
+			p.end_page AS end_page,
+			c.source_format AS source_format,
+			c.book_file_id AS book_file_id,
 			p.content AS content,
 			vec_distance_cosine(v.embedding, ?) AS distance
 		FROM vec_paragraphs v
@@ -2202,6 +2332,7 @@ func (r *SQLiteStorageEngine) SearchVectorParagraphs(ctx context.Context, queryE
 	var hits []*SearchHit
 	for rows.Next() {
 		hit := &SearchHit{}
+		var sourceFormat sql.NullString
 		if err := rows.Scan(
 			&hit.BookID,
 			&hit.BookTitle,
@@ -2214,10 +2345,17 @@ func (r *SQLiteStorageEngine) SearchVectorParagraphs(ctx context.Context, queryE
 			&hit.ChapterTitle,
 			&hit.StartParagraph,
 			&hit.EndParagraph,
+			&hit.StartPage,
+			&hit.EndPage,
+			&sourceFormat,
+			&hit.BookFileID,
 			&hit.Content,
 			&hit.Distance,
 		); err != nil {
 			return nil, fmt.Errorf("scanning search hit: %w", err)
+		}
+		if sourceFormat.Valid {
+			hit.SourceFormat = sourceFormat.String
 		}
 		hit.Summary = hit.Content
 		hits = append(hits, hit)
@@ -2261,6 +2399,10 @@ func (r *SQLiteStorageEngine) SearchFTSParagraphs(ctx context.Context, queryText
 			c.title AS chapter_title,
 			p.start_paragraph AS start_paragraph,
 			p.end_paragraph AS end_paragraph,
+			p.start_page AS start_page,
+			p.end_page AS end_page,
+			c.source_format AS source_format,
+			c.book_file_id AS book_file_id,
 			p.content AS content,
 			bm25(paragraphs_fts) AS rank
 		FROM paragraphs_fts f
@@ -2286,6 +2428,7 @@ func (r *SQLiteStorageEngine) SearchFTSParagraphs(ctx context.Context, queryText
 	var hits []*SearchHit
 	for rows.Next() {
 		hit := &SearchHit{}
+		var sourceFormat sql.NullString
 		var rank float64
 		if err := rows.Scan(
 			&hit.BookID,
@@ -2299,10 +2442,17 @@ func (r *SQLiteStorageEngine) SearchFTSParagraphs(ctx context.Context, queryText
 			&hit.ChapterTitle,
 			&hit.StartParagraph,
 			&hit.EndParagraph,
+			&hit.StartPage,
+			&hit.EndPage,
+			&sourceFormat,
+			&hit.BookFileID,
 			&hit.Content,
 			&rank,
 		); err != nil {
 			return nil, fmt.Errorf("scanning FTS search hit: %w", err)
+		}
+		if sourceFormat.Valid {
+			hit.SourceFormat = sourceFormat.String
 		}
 		hit.Distance = rank
 		hit.Summary = hit.Content
@@ -2321,7 +2471,8 @@ func (r *SQLiteStorageEngine) BackfillParagraphs(ctx context.Context) (int, erro
 	query := `
 		SELECT id, book_id, chapter_index, content_plain
 		FROM chapters
-		WHERE id NOT IN (SELECT DISTINCT chapter_id FROM paragraphs)
+		WHERE TRIM(content_plain) <> ''
+		  AND id NOT IN (SELECT DISTINCT chapter_id FROM paragraphs)
 		ORDER BY book_id ASC, chapter_index ASC
 	`
 	rows, err := r.db.QueryContext(ctx, query)
@@ -2351,7 +2502,7 @@ func (r *SQLiteStorageEngine) BackfillParagraphs(ctx context.Context) (int, erro
 
 	totalBackfilled := 0
 	for _, c := range toChunk {
-		chunks := epub.ChunkChapterParagraphs(c.contentPlain, 400, 1200)
+		chunks := epub.ChunkChapterParagraphs(c.contentPlain, epub.DefaultMinChunkChars, epub.DefaultMaxChunkChars)
 		if len(chunks) == 0 {
 			continue
 		}
@@ -2539,8 +2690,8 @@ func (r *SQLiteStorageEngine) CreateBookFiles(ctx context.Context, files []*Book
 	defer tx.Rollback()
 
 	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO book_files (id, book_id, file_type, file_path, file_size_bytes, duration_seconds, bitrate_kbps, page_count, mime_type, file_modified_at, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO book_files (id, book_id, file_type, file_path, file_size_bytes, duration_seconds, bitrate_kbps, page_count, text_layer_status, mime_type, file_modified_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return fmt.Errorf("preparing book file insert: %w", err)
@@ -2555,16 +2706,206 @@ func (r *SQLiteStorageEngine) CreateBookFiles(ctx context.Context, files []*Book
 		if f.CreatedAt.IsZero() {
 			f.CreatedAt = now
 		}
-		if _, err := stmt.ExecContext(ctx, f.ID, f.BookID, f.FileType, f.FilePath, f.FileSizeBytes, f.DurationSeconds, f.BitrateKbps, f.PageCount, f.MimeType, f.FileModifiedAt, f.CreatedAt); err != nil {
+		if _, err := stmt.ExecContext(ctx, f.ID, f.BookID, f.FileType, f.FilePath, f.FileSizeBytes, f.DurationSeconds, f.BitrateKbps, f.PageCount, f.TextLayerStatus, f.MimeType, f.FileModifiedAt, f.CreatedAt); err != nil {
 			return fmt.Errorf("inserting book file: %w", err)
 		}
 	}
 	return tx.Commit()
 }
 
+func (r *SQLiteStorageEngine) ReconcileBookFiles(ctx context.Context, bookID string, discovered []*BookFile) ([]*BookFile, error) {
+	existing, err := r.GetBookFilesByBookID(ctx, bookID)
+	if err != nil {
+		return nil, fmt.Errorf("loading existing book files for reconcile: %w", err)
+	}
+
+	existingByPath := make(map[string]*BookFile, len(existing))
+	for _, ef := range existing {
+		existingByPath[ef.FilePath] = ef
+	}
+
+	seenPaths := make(map[string]bool, len(discovered))
+	now := time.Now().UTC()
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("starting reconcile book_files tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	result := make([]*BookFile, 0, len(discovered))
+	for _, df := range discovered {
+		if df == nil {
+			continue
+		}
+		df.BookID = bookID
+		seenPaths[df.FilePath] = true
+
+		if ef, ok := existingByPath[df.FilePath]; ok {
+			df.ID = ef.ID
+			df.CreatedAt = ef.CreatedAt
+			sameSize := (ef.FileSizeBytes == nil && df.FileSizeBytes == nil) ||
+				(ef.FileSizeBytes != nil && df.FileSizeBytes != nil && *ef.FileSizeBytes == *df.FileSizeBytes)
+			sameMod := (ef.FileModifiedAt == nil && df.FileModifiedAt == nil) ||
+				(ef.FileModifiedAt != nil && df.FileModifiedAt != nil && ef.FileModifiedAt.Unix() == df.FileModifiedAt.Unix())
+			if sameSize && sameMod {
+				if df.PageCount == nil {
+					df.PageCount = ef.PageCount
+				}
+				if df.TextLayerStatus == nil {
+					df.TextLayerStatus = ef.TextLayerStatus
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE book_files
+				SET file_type = ?, file_size_bytes = ?, duration_seconds = ?, bitrate_kbps = ?, page_count = ?, text_layer_status = ?, mime_type = ?, file_modified_at = ?
+				WHERE id = ?
+			`, df.FileType, df.FileSizeBytes, df.DurationSeconds, df.BitrateKbps, df.PageCount, df.TextLayerStatus, df.MimeType, df.FileModifiedAt, df.ID); err != nil {
+				return nil, fmt.Errorf("updating book_file %s: %w", df.ID, err)
+			}
+			result = append(result, df)
+			continue
+		}
+
+		if df.ID == "" {
+			df.ID = ulid.New()
+		}
+		if df.CreatedAt.IsZero() {
+			df.CreatedAt = now
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO book_files (id, book_id, file_type, file_path, file_size_bytes, duration_seconds, bitrate_kbps, page_count, text_layer_status, mime_type, file_modified_at, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, df.ID, df.BookID, df.FileType, df.FilePath, df.FileSizeBytes, df.DurationSeconds, df.BitrateKbps, df.PageCount, df.TextLayerStatus, df.MimeType, df.FileModifiedAt, df.CreatedAt); err != nil {
+			return nil, fmt.Errorf("inserting reconciled book_file %s: %w", df.FilePath, err)
+		}
+		result = append(result, df)
+	}
+
+	// Remove book_files that no longer exist on disk (cleaning vec_paragraphs first).
+	for _, ef := range existing {
+		if seenPaths[ef.FilePath] {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM vec_paragraphs
+			WHERE paragraph_id IN (
+				SELECT p.id FROM paragraphs p
+				JOIN chapters c ON p.chapter_id = c.id
+				WHERE c.book_file_id = ?
+			)
+		`, ef.ID); err != nil {
+			return nil, fmt.Errorf("cleaning vec_paragraphs for removed book_file %s: %w", ef.ID, err)
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM book_files WHERE id = ?", ef.ID); err != nil {
+			return nil, fmt.Errorf("deleting removed book_file %s: %w", ef.ID, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("committing reconcile book_files: %w", err)
+	}
+	return result, nil
+}
+
+func (r *SQLiteStorageEngine) UpdateBookFilePDFMetadata(ctx context.Context, fileID string, pageCount int, textLayerStatus string) error {
+	var tls *string
+	if strings.TrimSpace(textLayerStatus) != "" {
+		s := strings.TrimSpace(textLayerStatus)
+		tls = &s
+	}
+	res, err := r.db.ExecContext(ctx, `
+		UPDATE book_files SET page_count = ?, text_layer_status = ? WHERE id = ?
+	`, pageCount, tls, fileID)
+	if err != nil {
+		return fmt.Errorf("updating book file pdf metadata: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *SQLiteStorageEngine) ReparentBookFiles(ctx context.Context, fromBookID, toBookID string) error {
+	fromFiles, err := r.GetBookFilesByBookID(ctx, fromBookID)
+	if err != nil {
+		return fmt.Errorf("loading source book_files: %w", err)
+	}
+	toFiles, err := r.GetBookFilesByBookID(ctx, toBookID)
+	if err != nil {
+		return fmt.Errorf("loading target book_files: %w", err)
+	}
+
+	toByPath := make(map[string]*BookFile, len(toFiles))
+	var targetPrimaryPDF *BookFile
+	for _, tf := range toFiles {
+		toByPath[tf.FilePath] = tf
+		if tf.FileType == "pdf" && targetPrimaryPDF == nil {
+			targetPrimaryPDF = tf
+		}
+	}
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("starting reparent book_files tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	for _, ff := range fromFiles {
+		var collisionTarget *BookFile
+		if existing, ok := toByPath[ff.FilePath]; ok {
+			collisionTarget = existing
+		} else if ff.FileType == "pdf" && targetPrimaryPDF != nil {
+			collisionTarget = targetPrimaryPDF
+		}
+
+		if collisionTarget != nil {
+			if _, err := tx.ExecContext(ctx, "UPDATE highlights SET book_file_id = ? WHERE book_file_id = ?", collisionTarget.ID, ff.ID); err != nil {
+				return fmt.Errorf("remapping highlights book_file_id: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, "UPDATE bookmarks SET book_file_id = ? WHERE book_file_id = ?", collisionTarget.ID, ff.ID); err != nil {
+				return fmt.Errorf("remapping bookmarks book_file_id: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, "UPDATE reading_progress SET file_id = ? WHERE file_id = ?", collisionTarget.ID, ff.ID); err != nil {
+				return fmt.Errorf("remapping reading_progress file_id: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `
+				DELETE FROM vec_paragraphs
+				WHERE paragraph_id IN (
+					SELECT p.id FROM paragraphs p
+					JOIN chapters c ON p.chapter_id = c.id
+					WHERE c.book_file_id = ?
+				)
+			`, ff.ID); err != nil {
+				return fmt.Errorf("cleaning duplicate book_file vec_paragraphs: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM chapters WHERE book_file_id = ?", ff.ID); err != nil {
+				return fmt.Errorf("deleting duplicate book_file chapters: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM book_files WHERE id = ?", ff.ID); err != nil {
+				return fmt.Errorf("deleting duplicate book_file: %w", err)
+			}
+			continue
+		}
+
+		if _, err := tx.ExecContext(ctx, "UPDATE book_files SET book_id = ? WHERE id = ?", toBookID, ff.ID); err != nil {
+			return fmt.Errorf("reparenting book_file %s: %w", ff.ID, err)
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE chapters SET book_id = ? WHERE book_file_id = ?", toBookID, ff.ID); err != nil {
+			return fmt.Errorf("reparenting chapters for book_file %s: %w", ff.ID, err)
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE paragraphs SET book_id = ? WHERE chapter_id IN (SELECT id FROM chapters WHERE book_file_id = ?)", toBookID, ff.ID); err != nil {
+			return fmt.Errorf("reparenting paragraphs for book_file %s: %w", ff.ID, err)
+		}
+	}
+
+	return tx.Commit()
+}
+
 func (r *SQLiteStorageEngine) GetBookFilesByBookID(ctx context.Context, bookID string) ([]*BookFile, error) {
 	query := `
-		SELECT id, book_id, file_type, file_path, file_size_bytes, duration_seconds, bitrate_kbps, page_count, mime_type, file_modified_at, created_at
+		SELECT id, book_id, file_type, file_path, file_size_bytes, duration_seconds, bitrate_kbps, page_count, text_layer_status, mime_type, file_modified_at, created_at
 		FROM book_files
 		WHERE book_id = ?
 		ORDER BY created_at ASC
@@ -2579,7 +2920,7 @@ func (r *SQLiteStorageEngine) GetBookFilesByBookID(ctx context.Context, bookID s
 	for rows.Next() {
 		f := &BookFile{}
 		var fileModAt sql.NullTime
-		if err := rows.Scan(&f.ID, &f.BookID, &f.FileType, &f.FilePath, &f.FileSizeBytes, &f.DurationSeconds, &f.BitrateKbps, &f.PageCount, &f.MimeType, &fileModAt, &f.CreatedAt); err != nil {
+		if err := rows.Scan(&f.ID, &f.BookID, &f.FileType, &f.FilePath, &f.FileSizeBytes, &f.DurationSeconds, &f.BitrateKbps, &f.PageCount, &f.TextLayerStatus, &f.MimeType, &fileModAt, &f.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scanning book file: %w", err)
 		}
 		if fileModAt.Valid {
@@ -2598,13 +2939,13 @@ func (r *SQLiteStorageEngine) GetBookFilesByBookID(ctx context.Context, bookID s
 
 func (r *SQLiteStorageEngine) GetBookFileByID(ctx context.Context, id string) (*BookFile, error) {
 	query := `
-		SELECT id, book_id, file_type, file_path, file_size_bytes, duration_seconds, bitrate_kbps, page_count, mime_type, file_modified_at, created_at
+		SELECT id, book_id, file_type, file_path, file_size_bytes, duration_seconds, bitrate_kbps, page_count, text_layer_status, mime_type, file_modified_at, created_at
 		FROM book_files
 		WHERE id = ?
 	`
 	f := &BookFile{}
 	var fileModAt sql.NullTime
-	err := r.db.QueryRowContext(ctx, query, id).Scan(&f.ID, &f.BookID, &f.FileType, &f.FilePath, &f.FileSizeBytes, &f.DurationSeconds, &f.BitrateKbps, &f.PageCount, &f.MimeType, &fileModAt, &f.CreatedAt)
+	err := r.db.QueryRowContext(ctx, query, id).Scan(&f.ID, &f.BookID, &f.FileType, &f.FilePath, &f.FileSizeBytes, &f.DurationSeconds, &f.BitrateKbps, &f.PageCount, &f.TextLayerStatus, &f.MimeType, &fileModAt, &f.CreatedAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -2619,7 +2960,7 @@ func (r *SQLiteStorageEngine) GetBookFileByID(ctx context.Context, id string) (*
 
 func (r *SQLiteStorageEngine) GetBookFileByFilePath(ctx context.Context, filePath string) (*BookFile, error) {
 	query := `
-		SELECT id, book_id, file_type, file_path, file_size_bytes, duration_seconds, bitrate_kbps, page_count, mime_type, file_modified_at, created_at
+		SELECT id, book_id, file_type, file_path, file_size_bytes, duration_seconds, bitrate_kbps, page_count, text_layer_status, mime_type, file_modified_at, created_at
 		FROM book_files
 		WHERE file_path = ?
 		LIMIT 1
@@ -2627,7 +2968,7 @@ func (r *SQLiteStorageEngine) GetBookFileByFilePath(ctx context.Context, filePat
 	f := &BookFile{}
 	var fileModAt sql.NullTime
 	err := r.db.QueryRowContext(ctx, query, filePath).Scan(
-		&f.ID, &f.BookID, &f.FileType, &f.FilePath, &f.FileSizeBytes, &f.DurationSeconds, &f.BitrateKbps, &f.PageCount, &f.MimeType, &fileModAt, &f.CreatedAt,
+		&f.ID, &f.BookID, &f.FileType, &f.FilePath, &f.FileSizeBytes, &f.DurationSeconds, &f.BitrateKbps, &f.PageCount, &f.TextLayerStatus, &f.MimeType, &fileModAt, &f.CreatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -2642,6 +2983,7 @@ func (r *SQLiteStorageEngine) GetBookFileByFilePath(ctx context.Context, filePat
 }
 
 func (r *SQLiteStorageEngine) DeleteBookFile(ctx context.Context, id string) error {
+	_ = r.DeleteChaptersByBookFileID(ctx, id)
 	res, err := r.db.ExecContext(ctx, "DELETE FROM book_files WHERE id = ?", id)
 	if err != nil {
 		return fmt.Errorf("deleting book file: %w", err)
@@ -3098,4 +3440,199 @@ func (r *SQLiteStorageEngine) UpsertRecapCache(ctx context.Context, entry *Recap
 	}
 	return nil
 }
+
+func (r *SQLiteStorageEngine) DeleteRecapCacheByBook(ctx context.Context, bookID string) error {
+	if _, err := r.db.ExecContext(ctx, "DELETE FROM recap_cache WHERE book_id = ?", bookID); err != nil {
+		return fmt.Errorf("deleting recap cache by book: %w", err)
+	}
+	return nil
+}
+
+func (r *SQLiteStorageEngine) DeleteExpiredStagedUploadJobs(ctx context.Context, olderThan time.Time) ([]*UploadJob, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, filename, staged_path, status, metadata, has_cover, book_id, error_message, created_at, updated_at
+		FROM upload_jobs
+		WHERE status = 'staged' AND created_at < ?
+	`, olderThan.UTC())
+	if err != nil {
+		return nil, fmt.Errorf("querying expired staged upload jobs: %w", err)
+	}
+	defer rows.Close()
+
+	var expired []*UploadJob
+	for rows.Next() {
+		j := &UploadJob{}
+		if err := rows.Scan(&j.ID, &j.Filename, &j.StagedPath, &j.Status, &j.Metadata, &j.HasCover, &j.BookID, &j.ErrorMessage, &j.CreatedAt, &j.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scanning expired staged upload job: %w", err)
+		}
+		expired = append(expired, j)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating expired staged upload jobs: %w", err)
+	}
+	if len(expired) == 0 {
+		return []*UploadJob{}, nil
+	}
+
+	if _, err := r.db.ExecContext(ctx, "DELETE FROM upload_jobs WHERE status = 'staged' AND created_at < ?", olderThan.UTC()); err != nil {
+		return nil, fmt.Errorf("deleting expired staged upload jobs: %w", err)
+	}
+	return expired, nil
+}
+
+// --- Unified Ebook / PDF Reading Progress ---
+
+func (r *SQLiteStorageEngine) UpsertReadingProgress(ctx context.Context, progress *ReadingProgress) error {
+	if progress.ID == "" {
+		progress.ID = ulid.New()
+	}
+	if progress.Format == "" {
+		progress.Format = "epub"
+	}
+	progress.UpdatedAt = time.Now().UTC()
+
+	query := `
+		INSERT INTO reading_progress (id, book_id, user_id, format, file_id, chapter_index, page_number, total_pages, progress, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (book_id, user_id, format) DO UPDATE SET
+			file_id = excluded.file_id,
+			chapter_index = excluded.chapter_index,
+			page_number = excluded.page_number,
+			total_pages = excluded.total_pages,
+			progress = excluded.progress,
+			updated_at = excluded.updated_at
+	`
+	_, err := r.db.ExecContext(ctx, query,
+		progress.ID,
+		progress.BookID,
+		progress.UserID,
+		progress.Format,
+		progress.FileID,
+		progress.ChapterIndex,
+		progress.PageNumber,
+		progress.TotalPages,
+		progress.Progress,
+		progress.UpdatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("upserting reading progress: %w", err)
+	}
+	return nil
+}
+
+func (r *SQLiteStorageEngine) GetReadingProgress(ctx context.Context, userID, bookID string) ([]*ReadingProgress, error) {
+	query := `
+		SELECT id, book_id, user_id, format, file_id, chapter_index, page_number, total_pages, progress, updated_at
+		FROM reading_progress
+		WHERE user_id = ? AND book_id = ?
+		ORDER BY updated_at DESC
+	`
+	rows, err := r.db.QueryContext(ctx, query, userID, bookID)
+	if err != nil {
+		return nil, fmt.Errorf("querying reading progress: %w", err)
+	}
+	defer rows.Close()
+
+	var out []*ReadingProgress
+	for rows.Next() {
+		rp := &ReadingProgress{}
+		if err := rows.Scan(&rp.ID, &rp.BookID, &rp.UserID, &rp.Format, &rp.FileID, &rp.ChapterIndex, &rp.PageNumber, &rp.TotalPages, &rp.Progress, &rp.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scanning reading progress: %w", err)
+		}
+		out = append(out, rp)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating reading progress: %w", err)
+	}
+	if out == nil {
+		out = []*ReadingProgress{}
+	}
+	return out, nil
+}
+
+func (r *SQLiteStorageEngine) GetReadingProgressBatch(ctx context.Context, userID string, bookIDs []string) (map[string][]*ReadingProgress, error) {
+	result := make(map[string][]*ReadingProgress)
+	cleanIDs := nonEmptyStrings(bookIDs)
+	if len(cleanIDs) == 0 {
+		return result, nil
+	}
+
+	query := `
+		SELECT id, book_id, user_id, format, file_id, chapter_index, page_number, total_pages, progress, updated_at
+		FROM reading_progress
+		WHERE user_id = ? AND book_id IN (` + placeholders(len(cleanIDs)) + `)
+		ORDER BY updated_at DESC
+	`
+	args := make([]any, 0, 1+len(cleanIDs))
+	args = append(args, userID)
+	for _, id := range cleanIDs {
+		args = append(args, id)
+	}
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("querying reading progress batch: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		rp := &ReadingProgress{}
+		if err := rows.Scan(&rp.ID, &rp.BookID, &rp.UserID, &rp.Format, &rp.FileID, &rp.ChapterIndex, &rp.PageNumber, &rp.TotalPages, &rp.Progress, &rp.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scanning reading progress batch: %w", err)
+		}
+		result[rp.BookID] = append(result[rp.BookID], rp)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating reading progress batch: %w", err)
+	}
+	return result, nil
+}
+
+func (r *SQLiteStorageEngine) TransferReadingProgress(ctx context.Context, fromBookID, toBookID string) error {
+	// Transfer rows that do not conflict with existing (toBookID, user_id, format), keeping the newer updated_at on conflict.
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, user_id, format, file_id, chapter_index, page_number, total_pages, progress, updated_at
+		FROM reading_progress
+		WHERE book_id = ?
+	`, fromBookID)
+	if err != nil {
+		return fmt.Errorf("querying source reading progress: %w", err)
+	}
+	defer rows.Close()
+
+	var source []*ReadingProgress
+	for rows.Next() {
+		rp := &ReadingProgress{BookID: toBookID}
+		if err := rows.Scan(&rp.ID, &rp.UserID, &rp.Format, &rp.FileID, &rp.ChapterIndex, &rp.PageNumber, &rp.TotalPages, &rp.Progress, &rp.UpdatedAt); err != nil {
+			return fmt.Errorf("scanning source reading progress: %w", err)
+		}
+		source = append(source, rp)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterating source reading progress: %w", err)
+	}
+
+	for _, rp := range source {
+		_, err := r.db.ExecContext(ctx, `
+			INSERT INTO reading_progress (id, book_id, user_id, format, file_id, chapter_index, page_number, total_pages, progress, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT (book_id, user_id, format) DO UPDATE SET
+				file_id = CASE WHEN excluded.updated_at > reading_progress.updated_at THEN excluded.file_id ELSE reading_progress.file_id END,
+				chapter_index = CASE WHEN excluded.updated_at > reading_progress.updated_at THEN excluded.chapter_index ELSE reading_progress.chapter_index END,
+				page_number = CASE WHEN excluded.updated_at > reading_progress.updated_at THEN excluded.page_number ELSE reading_progress.page_number END,
+				total_pages = CASE WHEN excluded.updated_at > reading_progress.updated_at THEN excluded.total_pages ELSE reading_progress.total_pages END,
+				progress = CASE WHEN excluded.updated_at > reading_progress.updated_at THEN excluded.progress ELSE reading_progress.progress END,
+				updated_at = CASE WHEN excluded.updated_at > reading_progress.updated_at THEN excluded.updated_at ELSE reading_progress.updated_at END
+		`, ulid.New(), toBookID, rp.UserID, rp.Format, rp.FileID, rp.ChapterIndex, rp.PageNumber, rp.TotalPages, rp.Progress, rp.UpdatedAt)
+		if err != nil {
+			return fmt.Errorf("transferring reading progress: %w", err)
+		}
+	}
+	_, err = r.db.ExecContext(ctx, "DELETE FROM reading_progress WHERE book_id = ?", fromBookID)
+	if err != nil {
+		return fmt.Errorf("cleaning transferred reading progress: %w", err)
+	}
+	return nil
+}
+
 

@@ -4,13 +4,16 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/shelfd/shelfd/internal/pdf"
 	"github.com/shelfd/shelfd/internal/repository"
 	"github.com/shelfd/shelfd/internal/scanner"
 	"github.com/shelfd/shelfd/internal/worker"
@@ -305,3 +308,127 @@ func TestUploadWorker_StartupRecoveryAndTrigger(t *testing.T) {
 
 	w.Stop()
 }
+
+type stubWorkerPDFParser struct{}
+
+func (s *stubWorkerPDFParser) ParseMetadataOnly(_ context.Context, _ string, _ string) (*pdf.ParseResult, error) {
+	return &pdf.ParseResult{
+		Title:     "Raw PDF Title",
+		Authors:   []string{"Raw Author"},
+		PageCount: 15,
+	}, nil
+}
+
+func (s *stubWorkerPDFParser) ParseFull(_ context.Context, _ string, coverOutPath string) (*pdf.ParseResult, error) {
+	if coverOutPath != "" {
+		_ = os.WriteFile(coverOutPath, []byte{0xFF, 0xD8, 0xFF, 0xE0}, 0o644)
+	}
+	return &pdf.ParseResult{
+		Title:           "Raw PDF Title",
+		Authors:         []string{"Raw Author"},
+		PageCount:       15,
+		TextLayerStatus: pdf.TextLayerFull,
+		CoverRendered:   coverOutPath != "",
+		Sections: []pdf.SectionResult{
+			{
+				Index: 1, Title: "Pages 1–15", StartPage: 1, EndPage: 15, Href: "page=1-15",
+				Text:  "PDF chapter content ready for embedding.",
+				Pages: []pdf.PageText{{PageNumber: 1, Text: "PDF chapter content ready for embedding."}},
+			},
+		},
+	}, nil
+}
+
+func TestUploadWorker_PDFCommitMetadataAndCompanionAttachment(t *testing.T) {
+	ctx := context.Background()
+	db, repo := setupTestDB(t)
+	defer db.Close()
+	defer repo.Close()
+
+	tempDir := t.TempDir()
+	libraryDir := filepath.Join(tempDir, "library")
+	dataDir := filepath.Join(tempDir, "data")
+	uploadsDir := filepath.Join(dataDir, "uploads")
+	_ = os.MkdirAll(uploadsDir, 0o755)
+
+	ingester := scanner.NewIngester(repo, libraryDir, dataDir)
+	ingester.SetPDFParser(&stubWorkerPDFParser{})
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	w := worker.NewUploadWorker(repo, ingester, nil, worker.UploadWorkerConfig{Logger: logger})
+
+	// 1. Queued PDF commit with confirmed CommitUploadRequest metadata & staged cover.
+	stagedPath := filepath.Join(uploadsDir, "pdf-job-1.pdf")
+	_ = os.WriteFile(stagedPath, []byte("%PDF-1.4 payload"), 0o644)
+	_ = os.WriteFile(filepath.Join(uploadsDir, "pdf-job-1.cover"), []byte{0xFF, 0xD8, 0xFF, 0xE0}, 0o644)
+
+	desc := "Confirmed PDF description"
+	metaBytes, _ := json.Marshal(worker.QueuedCommitMetadata{
+		Title:       "Confirmed Systems Book",
+		Authors:     []string{"Jane Doe, Jr."},
+		Description: &desc,
+	})
+	metaStr := string(metaBytes)
+
+	if err := repo.CreateUploadJob(ctx, &repository.UploadJob{
+		ID:         "pdf-job-1",
+		Filename:   "draft.pdf",
+		StagedPath: stagedPath,
+		Status:     "queued",
+		Metadata:   &metaStr,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	processed, err := w.ProcessNext(ctx)
+	if err != nil || !processed {
+		t.Fatalf("ProcessNext PDF failed: processed=%v err=%v", processed, err)
+	}
+
+	jobAfter, _ := repo.GetUploadJob(ctx, "pdf-job-1")
+	if jobAfter.Status != "completed" || jobAfter.BookID == nil {
+		t.Fatalf("expected completed PDF job with BookID, got %+v", jobAfter)
+	}
+	book, err := repo.GetBookByID(ctx, *jobAfter.BookID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if book.Title != "Confirmed Systems Book" || book.Layout != "pdf" {
+		t.Fatalf("unexpected PDF book: %+v", book)
+	}
+	if book.CoverPath == nil || !strings.HasPrefix(*book.CoverPath, "covers/") {
+		t.Fatalf("expected /data/covers path for PDF, got %v", book.CoverPath)
+	}
+	// Verify zero cover sidecars in /library
+	bookDir := filepath.Join(libraryDir, filepath.Dir(book.FilePath))
+	if _, err := os.Stat(filepath.Join(bookDir, "cover.jpg")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected cover.jpg written to /library for PDF upload")
+	}
+
+	// 2. Companion PDF attachment preserves target book's existing CoverPath.
+	origCover := "existing/cover.png"
+	book.CoverPath = &origCover
+	_ = repo.UpdateBook(ctx, book)
+
+	compStaged := filepath.Join(uploadsDir, "pdf-job-2.pdf")
+	_ = os.WriteFile(compStaged, []byte("%PDF-1.4 companion"), 0o644)
+	compMetaBytes, _ := json.Marshal(worker.QueuedCommitMetadata{
+		Title:          "Map Supplement",
+		AttachToBookID: &book.ID,
+	})
+	compMetaStr := string(compMetaBytes)
+	_ = repo.CreateUploadJob(ctx, &repository.UploadJob{
+		ID:         "pdf-job-2",
+		Filename:   "map.pdf",
+		StagedPath: compStaged,
+		Status:     "queued",
+		Metadata:   &compMetaStr,
+	})
+	if processed, err := w.ProcessNext(ctx); err != nil || !processed {
+		t.Fatalf("ProcessNext companion PDF failed: %v", err)
+	}
+	reloaded, _ := repo.GetBookByID(ctx, book.ID)
+	if reloaded.CoverPath == nil || *reloaded.CoverPath != origCover {
+		t.Fatalf("expected companion PDF attachment to preserve existing cover %q, got %v", origCover, reloaded.CoverPath)
+	}
+}
+

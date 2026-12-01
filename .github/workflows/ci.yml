@@ -131,6 +131,16 @@ jobs:
       - name: Build Flutter web application
         run: pnpm turbo run build:web
 
+      - name: Verify local pdfium.wasm and zero external CDN references
+        run: |
+          set -euo pipefail
+          test -f "apps/app/build/web/assets/packages/pdfrx/assets/pdfium.wasm"
+          if grep -REq 'https?://(cdn\.jsdelivr\.net|cdnjs\.cloudflare\.com|unpkg\.com)/' \
+              apps/app/build/web/index.html apps/app/build/web/assets/packages/pdfrx; then
+            echo "Found unexpected external CDN reference in web build" >&2
+            exit 1
+          fi
+
       - name: Build debug Android App Bundle
         run: pnpm --filter @shelfd/app build:aab --debug
 
@@ -147,6 +157,12 @@ jobs:
           test -f "${AAB}"
           EXTRACT_DIR="$(mktemp -d)"
           unzip -q "${AAB}" 'base/lib/arm64-v8a/*.so' 'base/lib/x86_64/*.so' -d "${EXTRACT_DIR}"
+          for required_lib in libpdfium.so libpdfrx_pdfium_gate.so; do
+            if [ -z "$(find "${EXTRACT_DIR}/base/lib" -name "${required_lib}")" ]; then
+              echo "Missing required native library ${required_lib} in ${AAB}" >&2
+              exit 1
+            fi
+          done
           SO_COUNT=0
           while IFS= read -r -d '' so_file; do
             SO_COUNT=$((SO_COUNT + 1))

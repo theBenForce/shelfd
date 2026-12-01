@@ -1,5 +1,37 @@
 import 'dart:convert';
 
+class MatchedBookRef {
+  final String id;
+  final String title;
+  final String bookType;
+  final String? filePath;
+
+  const MatchedBookRef({
+    required this.id,
+    required this.title,
+    this.bookType = 'ebook',
+    this.filePath,
+  });
+
+  factory MatchedBookRef.fromJson(Map<String, dynamic> json) {
+    return MatchedBookRef(
+      id: json['id'] as String? ?? '',
+      title: json['title'] as String? ?? '',
+      bookType: json['book_type'] as String? ?? 'ebook',
+      filePath: json['file_path'] as String?,
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'id': id,
+      'title': title,
+      'book_type': bookType,
+      if (filePath != null) 'file_path': filePath,
+    };
+  }
+}
+
 class StagedMetadata {
   final String title;
   final List<String> authors;
@@ -13,6 +45,10 @@ class StagedMetadata {
   final String bookType;
   final String? narrator;
   final double? durationSeconds;
+  final int? pageCount;
+  final MatchedBookRef? matchedBook;
+  final String? attachToBookId;
+  final bool forceSeparateBook;
 
   const StagedMetadata({
     required this.title,
@@ -27,7 +63,13 @@ class StagedMetadata {
     this.bookType = 'epub',
     this.narrator,
     this.durationSeconds,
+    this.pageCount,
+    this.matchedBook,
+    this.attachToBookId,
+    this.forceSeparateBook = false,
   });
+
+  bool get isPdf => bookType.toLowerCase() == 'pdf';
 
   String get primaryAuthor {
     if (authors.isEmpty || authors.first.trim().isEmpty) {
@@ -51,6 +93,8 @@ class StagedMetadata {
       ext = '.${originalFilename.split('.').last.toLowerCase()}';
     } else if (bookType == 'audiobook') {
       ext = '.m4b';
+    } else if (bookType == 'pdf') {
+      ext = '.pdf';
     } else {
       ext = '.epub';
     }
@@ -70,6 +114,10 @@ class StagedMetadata {
     String? bookType,
     String? narrator,
     double? durationSeconds,
+    int? pageCount,
+    MatchedBookRef? matchedBook,
+    String? attachToBookId,
+    bool? forceSeparateBook,
   }) {
     return StagedMetadata(
       title: title ?? this.title,
@@ -84,6 +132,10 @@ class StagedMetadata {
       bookType: bookType ?? this.bookType,
       narrator: narrator ?? this.narrator,
       durationSeconds: durationSeconds ?? this.durationSeconds,
+      pageCount: pageCount ?? this.pageCount,
+      matchedBook: matchedBook ?? this.matchedBook,
+      attachToBookId: attachToBookId ?? this.attachToBookId,
+      forceSeparateBook: forceSeparateBook ?? this.forceSeparateBook,
     );
   }
 
@@ -99,6 +151,11 @@ class StagedMetadata {
       parsedAuthors = ['Unknown'];
     }
 
+    MatchedBookRef? matched;
+    if (json['matched_book'] is Map) {
+      matched = MatchedBookRef.fromJson(Map<String, dynamic>.from(json['matched_book'] as Map));
+    }
+
     return StagedMetadata(
       title: json['title'] as String? ?? 'Untitled',
       authors: parsedAuthors,
@@ -112,6 +169,10 @@ class StagedMetadata {
       bookType: json['book_type'] as String? ?? 'epub',
       narrator: json['narrator'] as String?,
       durationSeconds: (json['duration_seconds'] as num?)?.toDouble(),
+      pageCount: (json['page_count'] as num?)?.toInt(),
+      matchedBook: matched,
+      attachToBookId: json['attach_to_book_id'] as String?,
+      forceSeparateBook: json['force_separate_book'] as bool? ?? false,
     );
   }
 
@@ -130,6 +191,11 @@ class StagedMetadata {
       'book_type': bookType,
       if (narrator != null && narrator!.trim().isNotEmpty) 'narrator': narrator!.trim(),
       if (durationSeconds != null) 'duration_seconds': durationSeconds,
+      if (pageCount != null) 'page_count': pageCount,
+      if (matchedBook != null) 'matched_book': matchedBook!.toJson(),
+      if (attachToBookId != null && attachToBookId!.trim().isNotEmpty)
+        'attach_to_book_id': attachToBookId!.trim(),
+      if (forceSeparateBook) 'force_separate_book': true,
     };
   }
 }
@@ -186,12 +252,14 @@ class StagedUploadJob {
     final warnings = rawWarnings.map((w) => w.toString()).toList();
     if (warnings.isEmpty) {
       final isAudio = metadata.bookType == 'audiobook';
+      final isPdf = metadata.bookType == 'pdf';
+      final formatLabel = isAudio ? 'audiobook' : (isPdf ? 'PDF' : 'EPUB');
       if (metadata.authors.isEmpty ||
           (metadata.authors.length == 1 && metadata.authors[0].toLowerCase() == 'unknown')) {
-        warnings.add(isAudio ? 'No author found in audiobook metadata' : 'No author found in EPUB metadata');
+        warnings.add('No author found in $formatLabel metadata');
       }
       if (metadata.title == 'Untitled' || metadata.title.isEmpty) {
-        warnings.add(isAudio ? 'No title found in audiobook metadata' : 'No title found in EPUB metadata');
+        warnings.add('No title found in $formatLabel metadata');
       }
     }
 
@@ -239,6 +307,36 @@ class StagedUploadJob {
   String get destinationPath => metadata.destinationPath(filename);
   String destinationPathPreview([String? originalFilename]) =>
       metadata.destinationPath(originalFilename ?? filename);
+  MatchedBookRef? get matchedBook => metadata.matchedBook;
+
+  String formatDestinationPreview([String? originalFilename]) {
+    final cleanAuthor = metadata.primaryAuthor
+        .replaceAll(RegExp(r'[/\\:*?"<>|]'), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    final authorSegment = StagedMetadata.sanitizePathSegment(
+      cleanAuthor.isEmpty ? 'Unknown' : cleanAuthor,
+    );
+    final cleanTitle = metadata.title
+        .replaceAll(RegExp(r'[/\\:*?"<>|]'), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    final titleSegment = StagedMetadata.sanitizePathSegment(
+      cleanTitle.isEmpty ? 'Untitled' : cleanTitle,
+    );
+    final name = originalFilename ?? filename;
+    final String ext;
+    if (name.contains('.')) {
+      ext = '.${name.split('.').last.toLowerCase()}';
+    } else if (metadata.bookType == 'audiobook') {
+      ext = '.m4b';
+    } else if (metadata.bookType == 'pdf') {
+      ext = '.pdf';
+    } else {
+      ext = '.epub';
+    }
+    return '/library/$authorSegment/$titleSegment/$titleSegment$ext';
+  }
 
   Map<String, dynamic> toJson() {
     return {

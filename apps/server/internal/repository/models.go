@@ -96,10 +96,12 @@ type BookSeriesDetail struct {
 	SequenceNumber *float64 `json:"sequence_number,omitempty"`
 }
 
-// Chapter represents a parsed section/spine item from an EPUB with summary and text content.
+// Chapter represents a parsed section/spine item from an EPUB or PDF with summary and text content.
 type Chapter struct {
 	ID           string    `json:"id" bun:"id,pk"`
 	BookID       string    `json:"book_id" bun:"book_id,notnull"`
+	BookFileID   *string   `json:"book_file_id,omitempty" bun:"book_file_id"`
+	SourceFormat string    `json:"source_format,omitempty" bun:"source_format,notnull,default:'epub'"`
 	ChapterIndex int       `json:"chapter_index" bun:"chapter_index,notnull"`
 	Title        *string   `json:"title,omitempty" bun:"title"`
 	Summary      string    `json:"summary" bun:"summary,notnull"`
@@ -115,6 +117,8 @@ type Chapter struct {
 type SpineItem struct {
 	ID           string  `json:"id" bun:"id,pk"`
 	BookID       string  `json:"book_id" bun:"book_id,notnull"`
+	BookFileID   *string `json:"book_file_id,omitempty" bun:"book_file_id"`
+	SourceFormat string  `json:"source_format,omitempty" bun:"source_format"`
 	ChapterIndex int     `json:"chapter_index" bun:"chapter_index,notnull"`
 	Title        *string `json:"title,omitempty" bun:"title"`
 	Summary      string  `json:"summary,omitempty" bun:"summary"`
@@ -184,6 +188,10 @@ type Paragraph struct {
 	ChapterIndex   int       `json:"chapter_index" bun:"chapter_index,notnull"`
 	StartParagraph int       `json:"start_paragraph" bun:"start_paragraph,notnull"`
 	EndParagraph   int       `json:"end_paragraph" bun:"end_paragraph,notnull"`
+	StartPage      *int      `json:"start_page,omitempty" bun:"start_page"`
+	EndPage        *int      `json:"end_page,omitempty" bun:"end_page"`
+	SourceFormat   string    `json:"source_format,omitempty" bun:"-"`
+	BookFileID     *string   `json:"book_file_id,omitempty" bun:"-"`
 	Content        string    `json:"content" bun:"content,notnull"`
 	IsEmbedded     bool      `json:"is_embedded" bun:"is_embedded,notnull,default:false"`
 	CreatedAt      time.Time `json:"created_at" bun:"created_at,nullzero,default:current_timestamp"`
@@ -208,6 +216,10 @@ type SearchHit struct {
 	ChapterTitle   *string  `json:"chapter_title,omitempty"`
 	StartParagraph int      `json:"start_paragraph,omitempty"`
 	EndParagraph   int      `json:"end_paragraph,omitempty"`
+	StartPage      *int     `json:"start_page,omitempty"`
+	EndPage        *int     `json:"end_page,omitempty"`
+	SourceFormat   string   `json:"source_format,omitempty"`
+	BookFileID     *string  `json:"book_file_id,omitempty"`
 	Content        string   `json:"content,omitempty"`
 	Summary        string   `json:"summary"` // Maintained for backward compatibility
 	Distance       float64  `json:"distance"`
@@ -322,12 +334,16 @@ func sqliteKNNLimit(limit int, filter SearchFilter) int {
 
 // Bookmark represents a saved reading location or user bookmark.
 type Bookmark struct {
-	ID        string    `json:"id" bun:"id,pk"`
-	BookID    string    `json:"book_id" bun:"book_id,notnull"`
-	ChapterID *string   `json:"chapter_id,omitempty" bun:"chapter_id"`
-	Title     string    `json:"title" bun:"title,notnull"`
-	Progress  float64   `json:"progress" bun:"progress,notnull"`
-	CreatedAt time.Time `json:"created_at" bun:"created_at,nullzero,default:current_timestamp"`
+	ID         string    `json:"id" bun:"id,pk"`
+	BookID     string    `json:"book_id" bun:"book_id,notnull"`
+	ChapterID  *string   `json:"chapter_id,omitempty" bun:"chapter_id"`
+	Format     string    `json:"format,omitempty" bun:"format,notnull,default:'epub'"`
+	BookFileID *string   `json:"book_file_id,omitempty" bun:"book_file_id"`
+	PageNumber *int      `json:"page_number,omitempty" bun:"page_number"`
+	Location   *string   `json:"location,omitempty" bun:"location"`
+	Title      string    `json:"title" bun:"title,notnull"`
+	Progress   float64   `json:"progress" bun:"progress,notnull"`
+	CreatedAt  time.Time `json:"created_at" bun:"created_at,nullzero,default:current_timestamp"`
 }
 
 // Highlight represents a user-highlighted text passage with optional notes.
@@ -335,6 +351,9 @@ type Highlight struct {
 	ID             string    `json:"id" bun:"id,pk"`
 	BookID         string    `json:"book_id" bun:"book_id,notnull"`
 	ChapterID      *string   `json:"chapter_id,omitempty" bun:"chapter_id"`
+	Format         string    `json:"format,omitempty" bun:"format,notnull,default:'epub'"`
+	BookFileID     *string   `json:"book_file_id,omitempty" bun:"book_file_id"`
+	PageNumber     *int      `json:"page_number,omitempty" bun:"page_number"`
 	SelectedText   string    `json:"selected_text" bun:"selected_text,notnull"`
 	Note           *string   `json:"note,omitempty" bun:"note"`
 	Color          string    `json:"color" bun:"color,notnull"`
@@ -383,6 +402,7 @@ type BookFile struct {
 	DurationSeconds *float64   `json:"duration_seconds,omitempty" bun:"duration_seconds"`
 	BitrateKbps     *int       `json:"bitrate_kbps,omitempty" bun:"bitrate_kbps"`
 	PageCount       *int       `json:"page_count,omitempty" bun:"page_count"`
+	TextLayerStatus *string    `json:"text_layer_status,omitempty" bun:"text_layer_status"`
 	MimeType        *string    `json:"mime_type,omitempty" bun:"mime_type"`
 	FileModifiedAt  *time.Time `json:"file_modified_at,omitempty" bun:"file_modified_at"`
 	CreatedAt       time.Time  `json:"created_at" bun:"created_at,nullzero,default:current_timestamp"`
@@ -399,6 +419,21 @@ type AudiobookProgress struct {
 	IsCompleted     bool      `json:"is_completed" bun:"is_completed,notnull,default:false"`
 	CreatedAt       time.Time `json:"created_at" bun:"created_at,nullzero,default:current_timestamp"`
 	UpdatedAt       time.Time `json:"updated_at" bun:"updated_at,nullzero,default:current_timestamp"`
+}
+
+// ReadingProgress represents cross-device reading position for an ebook (epub) or PDF (pdf).
+type ReadingProgress struct {
+	bun.BaseModel `bun:"table:reading_progress"`
+	ID            string    `json:"id" bun:"id,pk"`
+	BookID        string    `json:"book_id" bun:"book_id,notnull"`
+	UserID        string    `json:"user_id" bun:"user_id,notnull,default:''"`
+	Format        string    `json:"format" bun:"format,notnull"` // "epub" or "pdf"
+	FileID        *string   `json:"file_id,omitempty" bun:"file_id"`
+	ChapterIndex  *int      `json:"chapter_index,omitempty" bun:"chapter_index"`
+	PageNumber    *int      `json:"page_number,omitempty" bun:"page_number"`
+	TotalPages    *int      `json:"total_pages,omitempty" bun:"total_pages"`
+	Progress      float64   `json:"progress" bun:"progress,notnull,default:0"`
+	UpdatedAt     time.Time `json:"updated_at" bun:"updated_at,nullzero,default:current_timestamp"`
 }
 
 // QueueStatus represents the aggregate state of background processing jobs.

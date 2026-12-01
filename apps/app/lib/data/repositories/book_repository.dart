@@ -1,3 +1,5 @@
+import 'dart:async';
+import '../../ui/core/file_saver/file_saver.dart';
 import '../models/author.dart';
 import '../models/background_job.dart';
 import '../models/book.dart';
@@ -8,6 +10,7 @@ import '../models/genre.dart';
 import '../models/highlight.dart';
 import '../models/metadata_search_result.dart';
 import '../models/paginated_books.dart';
+import '../models/reading_progress.dart';
 import '../models/recap.dart';
 import '../models/series.dart';
 import '../models/topic.dart';
@@ -23,6 +26,74 @@ class BookRepository {
     required this.apiService,
     required this.storageService,
   });
+
+  Future<Book> _hydrateBookProgress(Book book) async {
+    final primaryFormat = book.isStandalonePdf ? 'pdf' : 'epub';
+    final serverByFormat = Map<String, BookReadingProgress>.from(
+      book.readingProgressByFormat,
+    );
+
+    // One-time lazy backfill of legacy unscoped shelfd_progress_<bookId> into
+    // server 'epub' progress and user-scoped local cache, then delete legacy key.
+    final legacyProgress = storageService.getLegacyReadingProgress(book.id);
+    if (legacyProgress != null) {
+      final serverEpub = serverByFormat['epub'];
+      if (legacyProgress > 0.0 && serverEpub?.updatedAt == null) {
+        await storageService.saveReadingProgress(
+          book.id,
+          legacyProgress,
+          format: 'epub',
+        );
+        serverByFormat['epub'] = BookReadingProgress(
+          format: 'epub',
+          progress: legacyProgress,
+          updatedAt: DateTime.now().toUtc(),
+        );
+        unawaited(
+          apiService
+              .saveReadingProgress(
+                book.id,
+                format: 'epub',
+                progress: legacyProgress,
+              )
+              .catchError((_) => serverByFormat['epub']!),
+        );
+      }
+      await storageService.removeLegacyReadingProgress(book.id);
+    }
+
+    // Cache any non-zero server progress values locally for offline fallback.
+    for (final entry in serverByFormat.entries) {
+      if (entry.value.progress > 0.0) {
+        await storageService.saveReadingProgress(
+          book.id,
+          entry.value.progress,
+          format: entry.key,
+        );
+      }
+    }
+
+    final serverPrimary = serverByFormat[primaryFormat];
+    final localPrimary = storageService.getReadingProgress(
+      book.id,
+      format: primaryFormat,
+    );
+
+    double resolvedProgress;
+    if (serverPrimary != null &&
+        (serverPrimary.progress > 0.0 || serverPrimary.updatedAt != null)) {
+      resolvedProgress = serverPrimary.progress;
+    } else if (book.readingProgress > 0.0) {
+      resolvedProgress = book.readingProgress;
+    } else {
+      resolvedProgress = localPrimary;
+    }
+
+    return book.copyWith(
+      readingProgress: resolvedProgress,
+      readingProgressByFormat: serverByFormat,
+    );
+  }
 
   Future<PaginatedBooks> getBooksPage({
     int page = 1,
@@ -49,10 +120,10 @@ class BookRepository {
       search: search,
     );
 
-    final hydratedBooks = paginated.books.map((book) {
-      final progress = storageService.getReadingProgress(book.id);
-      return book.copyWith(readingProgress: progress);
-    }).toList();
+    final hydratedBooks = <Book>[];
+    for (final book in paginated.books) {
+      hydratedBooks.add(await _hydrateBookProgress(book));
+    }
 
     return PaginatedBooks(
       books: hydratedBooks,
@@ -93,8 +164,7 @@ class BookRepository {
 
   Future<Book> getBookDetail(String id) async {
     final book = await apiService.getBook(id);
-    final progress = storageService.getReadingProgress(book.id);
-    return book.copyWith(readingProgress: progress);
+    return _hydrateBookProgress(book);
   }
 
   Future<ReadalongManifest> getBookReadalong(String id) =>
@@ -106,6 +176,24 @@ class BookRepository {
 
   Future<List<int>> downloadBookFile(String bookId, String fileId) =>
       apiService.downloadBookFile(bookId, fileId);
+
+  Future<bool> downloadBookPdf(String bookId, {String? fileId}) async {
+    final mediaToken = await apiService.mintBookMediaToken(
+      bookId,
+      ttlSeconds: 60,
+    );
+    final url = (fileId != null && fileId.isNotEmpty)
+        ? apiService.getBookFileDownloadUrl(
+            bookId,
+            fileId,
+            mediaToken: mediaToken.token,
+          )
+        : apiService.getBookDownloadUrl(
+            bookId,
+            mediaToken: mediaToken.token,
+          );
+    return openExternalUrl(url);
+  }
 
   Future<void> deleteBookFile(String bookId, String fileId) =>
       apiService.deleteBookFile(bookId, fileId);
@@ -137,12 +225,20 @@ class BookRepository {
     required String title,
     double progress = 0.0,
     String? chapterId,
+    String? format,
+    String? bookFileId,
+    int? pageNumber,
+    String? location,
   }) =>
       apiService.createBookmark(
         bookId,
         title: title,
         progress: progress,
         chapterId: chapterId,
+        format: format,
+        bookFileId: bookFileId,
+        pageNumber: pageNumber,
+        location: location,
       );
 
   Future<List<Bookmark>> getBookmarks(String bookId) => apiService.getBookmarks(bookId);
@@ -161,6 +257,9 @@ class BookRepository {
     int? startParagraph,
     int? endParagraph,
     String? location,
+    String? format,
+    String? bookFileId,
+    int? pageNumber,
   }) =>
       apiService.createHighlight(
         bookId,
@@ -173,6 +272,9 @@ class BookRepository {
         startParagraph: startParagraph,
         endParagraph: endParagraph,
         location: location,
+        format: format,
+        bookFileId: bookFileId,
+        pageNumber: pageNumber,
       );
 
   Future<List<Highlight>> getHighlights(String bookId) => apiService.getHighlights(bookId);
@@ -206,16 +308,44 @@ class BookRepository {
     required List<int> bytes,
     String? coverFilename,
     List<int>? coverBytes,
+    void Function(int sent, int total)? onProgress,
   }) =>
       apiService.stageUploadBook(
         filename: filename,
         bytes: bytes,
         coverFilename: coverFilename,
         coverBytes: coverBytes,
+        onProgress: onProgress,
       );
 
-  Future<Book> commitUpload(String jobId, StagedMetadata metadata) =>
-      apiService.commitUploadJob(jobId, metadata);
+  Future<StagedUploadJob> stageUploadStream({
+    required String filename,
+    Stream<List<int>> Function()? openRead,
+    Future<int> Function()? length,
+    Object? webBlob,
+    List<int>? bytes,
+    String? coverFilename,
+    List<int>? coverBytes,
+    Object? coverWebBlob,
+    void Function(int sent, int total)? onProgress,
+  }) =>
+      apiService.stageUploadBookStream(
+        filename: filename,
+        openRead: openRead,
+        length: length,
+        webBlob: webBlob,
+        bytes: bytes,
+        coverFilename: coverFilename,
+        coverBytes: coverBytes,
+        coverWebBlob: coverWebBlob,
+        onProgress: onProgress,
+      );
+
+  Future<Book?> commitUpload(String jobId, StagedMetadata metadata) async {
+    final book = await apiService.commitUploadJob(jobId, metadata);
+    if (book == null) return null;
+    return _hydrateBookProgress(book);
+  }
 
   Future<List<StagedUploadJob>> getStagedUploadJobs() =>
       apiService.getStagedUploadJobs();
@@ -247,8 +377,7 @@ class BookRepository {
       genres: genres,
       topics: topics,
     );
-    final progress = storageService.getReadingProgress(book.id);
-    return book.copyWith(readingProgress: progress);
+    return _hydrateBookProgress(book);
   }
 
   Future<void> uploadBookCover({
@@ -275,8 +404,7 @@ class BookRepository {
       duplicateBookIds: duplicateBookIds,
       options: options,
     );
-    final progress = storageService.getReadingProgress(book.id);
-    return book.copyWith(readingProgress: progress);
+    return _hydrateBookProgress(book);
   }
 
   Future<List<MetadataSearchResult>> searchMetadata({

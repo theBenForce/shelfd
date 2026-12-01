@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../../platform/pdf_cache.dart';
 
 abstract class SecureTokenStorage {
   Future<String?> read(String key);
@@ -79,7 +80,9 @@ class StorageService {
   static const _keyAuthToken = 'shelfd_auth_token';
   static const _keyAuthTokenId = 'shelfd_auth_token_id';
   static const _keySavedUsername = 'shelfd_saved_username';
+  static const _keySavedUserId = 'shelfd_saved_user_id';
   static const _keyThemeMode = 'shelfd_theme_mode';
+  static const _keyPdfColorMode = 'shelfd_pdf_color_mode';
   static const _keyFontSize = 'shelfd_font_size';
   static const _keyLineHeight = 'shelfd_line_height';
   static const _keyFontFamily = 'shelfd_font_family';
@@ -171,10 +174,30 @@ class StorageService {
     await _prefs.setString(_keySavedUsername, username);
   }
 
+  String? getSavedUserId() => _prefs.getString(_keySavedUserId);
+
+  Future<void> saveSavedUserId(String userId) async {
+    final trimmed = userId.trim();
+    if (trimmed.isEmpty) {
+      await _prefs.remove(_keySavedUserId);
+      return;
+    }
+    await _prefs.setString(_keySavedUserId, trimmed);
+  }
+
+  String get activeUserScope {
+    final uid = getSavedUserId()?.trim();
+    if (uid != null && uid.isNotEmpty) return uid;
+    final uname = getSavedUsername()?.trim();
+    if (uname != null && uname.isNotEmpty) return uname;
+    return 'anonymous';
+  }
+
   Future<void> saveServerConnection(
     String url,
     String token, {
     String? username,
+    String? userId,
     String? tokenId,
   }) async {
     _cachedToken = token.isNotEmpty ? token : null;
@@ -183,6 +206,9 @@ class StorageService {
     await _prefs.setString(_keyServerUrl, url);
     if (username != null && username.isNotEmpty) {
       await _prefs.setString(_keySavedUsername, username);
+    }
+    if (userId != null && userId.trim().isNotEmpty) {
+      await _prefs.setString(_keySavedUserId, userId.trim());
     }
 
     final secure = _secureStorage;
@@ -214,6 +240,16 @@ class StorageService {
     }
   }
 
+  Future<void> clearCachedReadingProgress() async {
+    final keysToRemove = _prefs
+        .getKeys()
+        .where((k) => k.startsWith(_prefixProgress))
+        .toList();
+    for (final key in keysToRemove) {
+      await _prefs.remove(key);
+    }
+  }
+
   Future<void> clearAuthToken() async {
     _cachedToken = null;
     _cachedTokenId = null;
@@ -226,6 +262,11 @@ class StorageService {
     }
     await _prefs.remove(_keyAuthToken);
     await _prefs.remove(_keyAuthTokenId);
+    await _prefs.remove(_keySavedUserId);
+    await clearCachedReadingProgress();
+    try {
+      await purgePdfDiskCache();
+    } catch (_) {}
   }
 
   Future<void> clearServerConnection() async {
@@ -236,6 +277,14 @@ class StorageService {
   String getThemeMode() => _prefs.getString(_keyThemeMode) ?? 'bone';
   Future<void> saveThemeMode(String mode) =>
       _prefs.setString(_keyThemeMode, mode);
+
+  String getPdfColorMode() {
+    final raw = _prefs.getString(_keyPdfColorMode);
+    return raw == 'dark' ? 'dark' : 'original';
+  }
+
+  Future<void> savePdfColorMode(String mode) =>
+      _prefs.setString(_keyPdfColorMode, mode == 'dark' ? 'dark' : 'original');
 
   double getFontSize() => _prefs.getDouble(_keyFontSize) ?? 18.0;
   Future<void> saveFontSize(double size) =>
@@ -253,12 +302,29 @@ class StorageService {
   Future<void> saveAutoCommitUploads(bool enabled) =>
       _prefs.setBool(_keyAutoCommitUploads, enabled);
 
-  double getReadingProgress(String bookId) {
-    return _prefs.getDouble('$_prefixProgress$bookId') ?? 0.0;
+  String _scopedProgressKey(String bookId, String format) {
+    final normalizedFormat = format.trim().isEmpty ? 'epub' : format.trim();
+    return '$_prefixProgress${activeUserScope}_${normalizedFormat}_$bookId';
   }
 
-  Future<void> saveReadingProgress(String bookId, double progress) async {
-    await _prefs.setDouble('$_prefixProgress$bookId', progress);
+  double getReadingProgress(String bookId, {String format = 'epub'}) {
+    return _prefs.getDouble(_scopedProgressKey(bookId, format)) ?? 0.0;
+  }
+
+  Future<void> saveReadingProgress(
+    String bookId,
+    double progress, {
+    String format = 'epub',
+  }) async {
+    await _prefs.setDouble(_scopedProgressKey(bookId, format), progress);
+  }
+
+  double? getLegacyReadingProgress(String bookId) {
+    return _prefs.getDouble('$_prefixProgress$bookId');
+  }
+
+  Future<void> removeLegacyReadingProgress(String bookId) async {
+    await _prefs.remove('$_prefixProgress$bookId');
   }
 
   double getAudiobookProgress(String bookId) {

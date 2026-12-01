@@ -1,6 +1,9 @@
 package repository
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // StorageEngine defines the storage abstraction for Shelfd.
 // Handlers and services must interact solely through this interface
@@ -62,6 +65,9 @@ type StorageEngine interface {
 	// Chapters
 	CreateChapter(ctx context.Context, chapter *Chapter) error
 	GetChaptersByBookID(ctx context.Context, bookID string) ([]*Chapter, error)
+	GetChaptersByFormat(ctx context.Context, bookID string, sourceFormat string) ([]*Chapter, error)
+	DeleteChaptersByFormat(ctx context.Context, bookID string, sourceFormat string) error
+	DeleteChaptersByBookFileID(ctx context.Context, bookFileID string) error
 	GetBookSpine(ctx context.Context, bookID string) ([]*SpineItem, error)
 	GetChapterByID(ctx context.Context, id string) (*Chapter, error)
 	GetChapterByBookAndIndex(ctx context.Context, bookID string, chapterIndex int) (*Chapter, error)
@@ -77,6 +83,9 @@ type StorageEngine interface {
 
 	// Book Files
 	CreateBookFiles(ctx context.Context, files []*BookFile) error
+	ReconcileBookFiles(ctx context.Context, bookID string, discovered []*BookFile) ([]*BookFile, error)
+	UpdateBookFilePDFMetadata(ctx context.Context, fileID string, pageCount int, textLayerStatus string) error
+	ReparentBookFiles(ctx context.Context, fromBookID, toBookID string) error
 	GetBookFilesByBookID(ctx context.Context, bookID string) ([]*BookFile, error)
 	GetBookFileByID(ctx context.Context, id string) (*BookFile, error)
 	GetBookFileByFilePath(ctx context.Context, filePath string) (*BookFile, error)
@@ -87,6 +96,12 @@ type StorageEngine interface {
 	UpsertAudiobookProgress(ctx context.Context, progress *AudiobookProgress) error
 	GetAudiobookProgress(ctx context.Context, bookID string, userID string) (*AudiobookProgress, error)
 	DeleteAudiobookProgress(ctx context.Context, bookID string, userID string) error
+
+	// Unified Ebook / PDF Reading Progress
+	UpsertReadingProgress(ctx context.Context, progress *ReadingProgress) error
+	GetReadingProgress(ctx context.Context, userID, bookID string) ([]*ReadingProgress, error)
+	GetReadingProgressBatch(ctx context.Context, userID string, bookIDs []string) (map[string][]*ReadingProgress, error)
+	TransferReadingProgress(ctx context.Context, fromBookID, toBookID string) error
 
 	// Paragraphs
 	CreateParagraphs(ctx context.Context, paragraphs []*Paragraph) error
@@ -121,6 +136,7 @@ type StorageEngine interface {
 	UpdateUploadJobCommit(ctx context.Context, id string, status string, metadata *string) error
 	UpdateUploadJobCover(ctx context.Context, id string, hasCover bool) error
 	DeleteUploadJob(ctx context.Context, id string) error
+	DeleteExpiredStagedUploadJobs(ctx context.Context, olderThan time.Time) ([]*UploadJob, error)
 	GetPendingUploadJobs(ctx context.Context, limit int) ([]*UploadJob, error)
 	ListUploadJobs(ctx context.Context, limit int, status ...string) ([]*UploadJob, error)
 
@@ -162,6 +178,7 @@ type StorageEngine interface {
 	// Recap Cache
 	GetRecapCache(ctx context.Context, bookID string, chapterIndex int, paragraphOffset int) (*RecapCacheEntry, error)
 	UpsertRecapCache(ctx context.Context, entry *RecapCacheEntry) error
+	DeleteRecapCacheByBook(ctx context.Context, bookID string) error
 
 	// Lifecycle
 	Close() error

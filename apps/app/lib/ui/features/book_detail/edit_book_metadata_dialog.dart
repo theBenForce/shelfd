@@ -765,7 +765,13 @@ class _EditBookMetadataContentState extends ConsumerState<EditBookMetadataConten
                     )
                   : const Icon(Icons.check_rounded, size: 18),
               label: Text(
-                _isSaving ? 'Saving & Syncing...' : 'Save & Sync EPUB',
+                _isSaving
+                    ? (widget.book.hasReadableEpub
+                        ? 'Saving & Syncing...'
+                        : 'Saving...')
+                    : (widget.book.hasReadableEpub
+                        ? 'Save & Sync EPUB'
+                        : 'Save Metadata'),
                 overflow: TextOverflow.ellipsis,
               ),
               onPressed: _isSaving ? null : _saveMetadata,
