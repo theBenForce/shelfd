@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/shelfd/shelfd/internal/audio"
 	nethtml "golang.org/x/net/html"
 )
 
@@ -326,6 +327,61 @@ func splitHrefAndFragment(src, smilFullPath string) (resolvedDocPath string, fra
 	return resolved, strings.TrimSpace(fragmentID)
 }
 
+type overlayEntryKind int
+
+const (
+	overlayValid overlayEntryKind = iota
+	overlayFallback
+)
+
+func (r *Reader) probeAudioDuration(audioFullPath string) float64 {
+	if audioFullPath == "" {
+		return 0
+	}
+	zf := r.findFile(audioFullPath)
+	if zf == nil {
+		return 0
+	}
+	data, err := readZipFile(zf)
+	if err != nil || len(data) == 0 {
+		return 0
+	}
+	meta, err := audio.ExtractMetadataFromReader(bytes.NewReader(data), int64(len(data)), strings.ToLower(path.Ext(audioFullPath)))
+	if err != nil || meta == nil || meta.DurationSeconds <= 0 {
+		return 0
+	}
+	return meta.DurationSeconds
+}
+
+func (r *Reader) findManifestAudioPath() string {
+	if r.opf == nil {
+		return ""
+	}
+	for _, item := range r.opf.Manifest.Items {
+		href := strings.TrimSpace(item.Href)
+		if href == "" {
+			continue
+		}
+		mt := strings.ToLower(strings.TrimSpace(item.MediaType))
+		isAudio := strings.HasPrefix(mt, "audio/")
+		if !isAudio {
+			switch strings.ToLower(path.Ext(href)) {
+			case ".mp3", ".m4a", ".m4b", ".mp4", ".ogg", ".wav":
+				isAudio = true
+			}
+		}
+		if !isAudio {
+			continue
+		}
+		fullPath := href
+		if r.rootBase != "" {
+			fullPath = path.Join(r.rootBase, href)
+		}
+		return path.Clean(fullPath)
+	}
+	return ""
+}
+
 // ExtractMediaOverlays extracts the EPUB 3 Media Overlays (SMIL) configuration and timeline segments
 // across all spine chapters in reading order.
 func (r *Reader) ExtractMediaOverlays() (*MediaOverlaysManifest, error) {
@@ -386,6 +442,7 @@ func (r *Reader) ExtractMediaOverlays() (*MediaOverlaysManifest, error) {
 		relHref        string
 		mediaOverlayID string
 		idTextMap      map[string]string
+		textLen        int
 	}
 
 	isPrePaginated := r.IsPrePaginated()
@@ -419,7 +476,8 @@ func (r *Reader) ExtractMediaOverlays() (*MediaOverlaysManifest, error) {
 		}
 		rawHTMLStr := string(rawHTML)
 		_, plaintext := extractTextFromHTMLWithContext(rawHTMLStr, parsedBook.Title, fullPath)
-		if !isPrePaginated && strings.TrimSpace(plaintext) == "" {
+		trimmedText := strings.TrimSpace(plaintext)
+		if !isPrePaginated && trimmedText == "" {
 			continue
 		}
 
@@ -430,6 +488,7 @@ func (r *Reader) ExtractMediaOverlays() (*MediaOverlaysManifest, error) {
 			relHref:        path.Clean(item.Href),
 			mediaOverlayID: strings.TrimSpace(item.MediaOverlay),
 			idTextMap:      extractElementTextByIDMap(rawHTMLStr),
+			textLen:        len(trimmedText),
 		}
 		spineChapters = append(spineChapters, info)
 	}
@@ -442,6 +501,7 @@ func (r *Reader) ExtractMediaOverlays() (*MediaOverlaysManifest, error) {
 	}
 
 	type rawOverlayEntry struct {
+		kind      overlayEntryKind
 		overlayID string
 		smilPath  string
 		defChap   *spineChapterInfo
@@ -451,43 +511,48 @@ func (r *Reader) ExtractMediaOverlays() (*MediaOverlaysManifest, error) {
 	var entries []rawOverlayEntry
 	visitedOverlays := make(map[string]bool)
 
-	// 1. Collect SMIL overlays referenced directly by spine items in spine order
 	for i := range spineChapters {
 		ch := &spineChapters[i]
 		if ch.mediaOverlayID == "" || visitedOverlays[ch.mediaOverlayID] {
 			continue
 		}
-		smilItem, ok := manifestMap[ch.mediaOverlayID]
-		if !ok || visitedOverlays[smilItem.ID] {
-			continue
+		visitedOverlays[ch.mediaOverlayID] = true
+
+		var smilFullPath string
+		var pars []SMILPar
+		if smilItem, ok := manifestMap[ch.mediaOverlayID]; ok {
+			smilFullPath = smilItem.Href
+			if r.rootBase != "" {
+				smilFullPath = path.Join(r.rootBase, smilItem.Href)
+			}
+			smilFullPath = path.Clean(smilFullPath)
+			if zf := r.findFile(smilFullPath); zf != nil {
+				if smilBytes, err := readZipFile(zf); err == nil {
+					if parsed, err := ParseSMIL(smilBytes); err == nil && len(parsed) > 0 {
+						pars = parsed
+					}
+				}
+			}
 		}
-		smilFullPath := smilItem.Href
-		if r.rootBase != "" {
-			smilFullPath = path.Join(r.rootBase, smilItem.Href)
+
+		if len(pars) > 0 {
+			entries = append(entries, rawOverlayEntry{
+				kind:      overlayValid,
+				overlayID: ch.mediaOverlayID,
+				smilPath:  smilFullPath,
+				defChap:   ch,
+				pars:      pars,
+			})
+		} else {
+			entries = append(entries, rawOverlayEntry{
+				kind:      overlayFallback,
+				overlayID: ch.mediaOverlayID,
+				smilPath:  smilFullPath,
+				defChap:   ch,
+			})
 		}
-		smilFullPath = path.Clean(smilFullPath)
-		zf := r.findFile(smilFullPath)
-		if zf == nil {
-			continue
-		}
-		smilBytes, err := readZipFile(zf)
-		if err != nil {
-			continue
-		}
-		pars, err := ParseSMIL(smilBytes)
-		if err != nil || len(pars) == 0 {
-			continue
-		}
-		visitedOverlays[smilItem.ID] = true
-		entries = append(entries, rawOverlayEntry{
-			overlayID: smilItem.ID,
-			smilPath:  smilFullPath,
-			defChap:   ch,
-			pars:      pars,
-		})
 	}
 
-	// 2. Also collect any unreferenced application/smil+xml items in manifest order
 	for _, item := range r.opf.Manifest.Items {
 		if visitedOverlays[item.ID] {
 			continue
@@ -515,6 +580,7 @@ func (r *Reader) ExtractMediaOverlays() (*MediaOverlaysManifest, error) {
 		}
 		visitedOverlays[item.ID] = true
 		entries = append(entries, rawOverlayEntry{
+			kind:      overlayValid,
 			overlayID: item.ID,
 			smilPath:  smilFullPath,
 			defChap:   nil,
@@ -528,11 +594,24 @@ func (r *Reader) ExtractMediaOverlays() (*MediaOverlaysManifest, error) {
 
 	manifest.HasMediaOverlays = true
 
-	// Build segments and compute cumulative global timeline across tracks
 	var prevAudioPath string
-	var prevOverlayID string
 	var currentTrackOffset float64
 	var currentTrackMaxEnd float64
+	var currentTrackOverlayID string
+	var currentTrackMultiOverlay bool
+	var validPageDurSum float64
+	var validPageCount int
+
+	noteTrackOverlay := func(overlayID string) {
+		if overlayID == "" {
+			return
+		}
+		if currentTrackOverlayID == "" {
+			currentTrackOverlayID = overlayID
+		} else if currentTrackOverlayID != overlayID {
+			currentTrackMultiOverlay = true
+		}
+	}
 
 	finalizeTrack := func(audioSrc, overlayID string, offset, maxEnd float64) float64 {
 		trackDur := maxEnd
@@ -552,104 +631,272 @@ func (r *Reader) ExtractMediaOverlays() (*MediaOverlaysManifest, error) {
 		return trackDur
 	}
 
-	for _, entry := range entries {
-		for parIdx, par := range entry.pars {
-			docPath, fragID := splitHrefAndFragment(par.TextSrc, entry.smilPath)
-			var targetChap *spineChapterInfo
-			if docPath != "" {
-				if c, ok := chapterByPath[strings.ToLower(docPath)]; ok {
-					targetChap = c
-				} else if c, ok := chapterByPath[strings.ToLower(path.Base(docPath))]; ok {
-					targetChap = c
+	for idx := 0; idx < len(entries); {
+		entry := entries[idx]
+		if entry.kind == overlayValid {
+			segStartIdx := len(manifest.Segments)
+			for parIdx, par := range entry.pars {
+				docPath, fragID := splitHrefAndFragment(par.TextSrc, entry.smilPath)
+				var targetChap *spineChapterInfo
+				if docPath != "" {
+					if c, ok := chapterByPath[strings.ToLower(docPath)]; ok {
+						targetChap = c
+					} else if c, ok := chapterByPath[strings.ToLower(path.Base(docPath))]; ok {
+						targetChap = c
+					}
+				}
+				if targetChap == nil {
+					targetChap = entry.defChap
+				}
+				if targetChap == nil && len(spineChapters) > 0 {
+					targetChap = &spineChapters[0]
+				}
+				if targetChap == nil {
+					continue
+				}
+
+				var resolvedAudio string
+				if par.AudioSrc != "" {
+					resolvedAudio, _ = splitHrefAndFragment(par.AudioSrc, entry.smilPath)
+				}
+
+				// Every distinct audio file in SMIL has its own 0-based local clock.
+				if resolvedAudio != "" && prevAudioPath != "" && !strings.EqualFold(resolvedAudio, prevAudioPath) {
+					overlayForPrev := ""
+					if !currentTrackMultiOverlay && currentTrackOverlayID != "" && currentTrackOverlayID != entry.overlayID {
+						overlayForPrev = currentTrackOverlayID
+					}
+					trackDur := finalizeTrack(prevAudioPath, overlayForPrev, currentTrackOffset, currentTrackMaxEnd)
+					currentTrackOffset += trackDur
+					currentTrackMaxEnd = 0
+					currentTrackOverlayID = ""
+					currentTrackMultiOverlay = false
+				}
+
+				clipBegin := par.ClipBegin
+				clipEnd := par.ClipEnd
+				if !par.HasClipEnd {
+					inferred := 0.0
+					if parIdx+1 < len(entry.pars) {
+						nextPar := entry.pars[parIdx+1]
+						nextAudio := ""
+						if nextPar.AudioSrc != "" {
+							nextAudio, _ = splitHrefAndFragment(nextPar.AudioSrc, entry.smilPath)
+						}
+						sameTrack := nextAudio == "" || resolvedAudio == "" || strings.EqualFold(nextAudio, resolvedAudio)
+						if sameTrack && nextPar.ClipBegin > clipBegin {
+							inferred = nextPar.ClipBegin
+						}
+					}
+					if inferred <= clipBegin {
+						if opfDur, ok := overlayDurations[entry.overlayID]; ok && opfDur > clipBegin {
+							inferred = opfDur
+						}
+					}
+					if inferred > clipBegin {
+						clipEnd = inferred
+					}
+				}
+				if clipEnd < clipBegin {
+					clipEnd = clipBegin
+				}
+				if clipEnd > currentTrackMaxEnd {
+					currentTrackMaxEnd = clipEnd
+				}
+				if resolvedAudio != "" {
+					prevAudioPath = resolvedAudio
+				}
+				noteTrackOverlay(entry.overlayID)
+
+				globalBegin := currentTrackOffset + clipBegin
+				globalEnd := currentTrackOffset + clipEnd
+
+				var fragText string
+				if fragID != "" && targetChap.idTextMap != nil {
+					fragText = targetChap.idTextMap[fragID]
+				}
+
+				manifest.Segments = append(manifest.Segments, MediaOverlaySegment{
+					ChapterIndex: targetChap.chapterIndex,
+					ChapterHref:  targetChap.fullPath,
+					OverlayID:    entry.overlayID,
+					ParID:        par.ID,
+					FragmentID:   fragID,
+					Text:         fragText,
+					AudioSrc:     resolvedAudio,
+					ClipBegin:    clipBegin,
+					ClipEnd:      clipEnd,
+					GlobalBegin:  globalBegin,
+					GlobalEnd:    globalEnd,
+				})
+			}
+			if len(manifest.Segments) > segStartIdx {
+				pageDur := manifest.Segments[len(manifest.Segments)-1].GlobalEnd - manifest.Segments[segStartIdx].GlobalBegin
+				if pageDur > 0 {
+					validPageDurSum += pageDur
+					validPageCount++
 				}
 			}
-			if targetChap == nil {
-				targetChap = entry.defChap
-			}
-			if targetChap == nil && len(spineChapters) > 0 {
-				targetChap = &spineChapters[0]
-			}
-			if targetChap == nil {
-				continue
-			}
+			idx++
+			continue
+		}
 
-			var resolvedAudio string
-			if par.AudioSrc != "" {
-				resolvedAudio, _ = splitHrefAndFragment(par.AudioSrc, entry.smilPath)
-			}
+		runStart := idx
+		runEnd := idx
+		for runEnd < len(entries) && entries[runEnd].kind == overlayFallback {
+			runEnd++
+		}
+		run := entries[runStart:runEnd]
 
-			// Every distinct audio file in SMIL has its own 0-based local clock.
-			if resolvedAudio != "" && prevAudioPath != "" && !strings.EqualFold(resolvedAudio, prevAudioPath) {
+		fallbackAudio := prevAudioPath
+		if fallbackAudio == "" {
+			for k := runEnd; k < len(entries) && fallbackAudio == ""; k++ {
+				if entries[k].kind != overlayValid {
+					continue
+				}
+				for _, par := range entries[k].pars {
+					if par.AudioSrc != "" {
+						resolved, _ := splitHrefAndFragment(par.AudioSrc, entries[k].smilPath)
+						if resolved != "" {
+							fallbackAudio = resolved
+							break
+						}
+					}
+				}
+			}
+		}
+		if fallbackAudio == "" {
+			fallbackAudio = r.findManifestAudioPath()
+		}
+
+		var localStart float64
+		if fallbackAudio != "" && strings.EqualFold(fallbackAudio, prevAudioPath) {
+			localStart = currentTrackMaxEnd
+		} else {
+			if prevAudioPath != "" && fallbackAudio != "" {
 				overlayForPrev := ""
-				if prevOverlayID != "" && prevOverlayID != entry.overlayID {
-					overlayForPrev = prevOverlayID
+				if !currentTrackMultiOverlay && currentTrackOverlayID != "" && currentTrackOverlayID != run[0].overlayID {
+					overlayForPrev = currentTrackOverlayID
 				}
 				trackDur := finalizeTrack(prevAudioPath, overlayForPrev, currentTrackOffset, currentTrackMaxEnd)
 				currentTrackOffset += trackDur
 				currentTrackMaxEnd = 0
+				currentTrackOverlayID = ""
+				currentTrackMultiOverlay = false
 			}
-
-			clipBegin := par.ClipBegin
-			clipEnd := par.ClipEnd
-			if !par.HasClipEnd {
-				inferred := 0.0
-				if parIdx+1 < len(entry.pars) {
-					nextPar := entry.pars[parIdx+1]
-					nextAudio := ""
-					if nextPar.AudioSrc != "" {
-						nextAudio, _ = splitHrefAndFragment(nextPar.AudioSrc, entry.smilPath)
-					}
-					sameTrack := nextAudio == "" || resolvedAudio == "" || strings.EqualFold(nextAudio, resolvedAudio)
-					if sameTrack && nextPar.ClipBegin > clipBegin {
-						inferred = nextPar.ClipBegin
-					}
-				}
-				if inferred <= clipBegin {
-					if opfDur, ok := overlayDurations[entry.overlayID]; ok && opfDur > clipBegin {
-						inferred = opfDur
-					}
-				}
-				if inferred > clipBegin {
-					clipEnd = inferred
-				}
-			}
-			if clipEnd < clipBegin {
-				clipEnd = clipBegin
-			}
-			if clipEnd > currentTrackMaxEnd {
-				currentTrackMaxEnd = clipEnd
-			}
-			if resolvedAudio != "" {
-				prevAudioPath = resolvedAudio
-			}
-			prevOverlayID = entry.overlayID
-
-			globalBegin := currentTrackOffset + clipBegin
-			globalEnd := currentTrackOffset + clipEnd
-
-			var fragText string
-			if fragID != "" && targetChap.idTextMap != nil {
-				fragText = targetChap.idTextMap[fragID]
-			}
-
-			manifest.Segments = append(manifest.Segments, MediaOverlaySegment{
-				ChapterIndex: targetChap.chapterIndex,
-				ChapterHref:  targetChap.fullPath,
-				OverlayID:    entry.overlayID,
-				ParID:        par.ID,
-				FragmentID:   fragID,
-				Text:         fragText,
-				AudioSrc:     resolvedAudio,
-				ClipBegin:    clipBegin,
-				ClipEnd:      clipEnd,
-				GlobalBegin:  globalBegin,
-				GlobalEnd:    globalEnd,
-			})
+			localStart = 0.0
 		}
+
+		var nonZeroOPFSum float64
+		var nonZeroOPFCount int
+		for _, e := range run {
+			if d := overlayDurations[e.overlayID]; d > 0 {
+				nonZeroOPFSum += d
+				nonZeroOPFCount++
+			}
+		}
+
+		var runBudget float64
+		if runEnd < len(entries) && entries[runEnd].kind == overlayValid && fallbackAudio != "" {
+			nextEntry := entries[runEnd]
+			nextPar := nextEntry.pars[0]
+			var nextAudio string
+			if nextPar.AudioSrc != "" {
+				nextAudio, _ = splitHrefAndFragment(nextPar.AudioSrc, nextEntry.smilPath)
+			}
+			if nextAudio != "" && strings.EqualFold(nextAudio, fallbackAudio) && nextPar.ClipBegin > localStart {
+				runBudget = nextPar.ClipBegin - localStart
+			}
+		}
+		if runBudget <= 0 && fallbackAudio != "" {
+			if probedDur := r.probeAudioDuration(fallbackAudio); probedDur > localStart {
+				runBudget = probedDur - localStart
+			}
+		}
+		if runBudget <= 0 && nonZeroOPFCount > 0 {
+			avgOPF := nonZeroOPFSum / float64(nonZeroOPFCount)
+			runBudget = nonZeroOPFSum + avgOPF*float64(len(run)-nonZeroOPFCount)
+		}
+		if runBudget <= 0 {
+			if validPageCount > 0 && validPageDurSum > 0 {
+				runBudget = (validPageDurSum / float64(validPageCount)) * float64(len(run))
+			} else {
+				runBudget = 5.0 * float64(len(run))
+			}
+		}
+
+		weights := make([]float64, len(run))
+		var totalWeight float64
+		if nonZeroOPFCount > 0 {
+			avgOPF := nonZeroOPFSum / float64(nonZeroOPFCount)
+			for i, e := range run {
+				w := overlayDurations[e.overlayID]
+				if w <= 0 {
+					w = avgOPF
+				}
+				weights[i] = w
+				totalWeight += w
+			}
+		} else {
+			anyText := false
+			for _, e := range run {
+				if e.defChap != nil && e.defChap.textLen > 0 {
+					anyText = true
+					break
+				}
+			}
+			for i, e := range run {
+				w := 1.0
+				if anyText {
+					tl := 0
+					if e.defChap != nil {
+						tl = e.defChap.textLen
+					}
+					w = float64(max(tl, 20))
+				}
+				weights[i] = w
+				totalWeight += w
+			}
+		}
+
+		cursor := localStart
+		for i, e := range run {
+			ch := e.defChap
+			if ch == nil {
+				continue
+			}
+			segDur := runBudget * (weights[i] / totalWeight)
+			manifest.Segments = append(manifest.Segments, MediaOverlaySegment{
+				ChapterIndex: ch.chapterIndex,
+				ChapterHref:  ch.fullPath,
+				OverlayID:    e.overlayID,
+				ParID:        fmt.Sprintf("fallback_ch%d", ch.chapterIndex),
+				FragmentID:   "",
+				AudioSrc:     fallbackAudio,
+				ClipBegin:    cursor,
+				ClipEnd:      cursor + segDur,
+				GlobalBegin:  currentTrackOffset + cursor,
+				GlobalEnd:    currentTrackOffset + cursor + segDur,
+			})
+			cursor += segDur
+			if cursor > currentTrackMaxEnd {
+				currentTrackMaxEnd = cursor
+			}
+			if fallbackAudio != "" {
+				prevAudioPath = fallbackAudio
+			}
+			noteTrackOverlay(e.overlayID)
+		}
+
+		idx = runEnd
 	}
 
 	if prevAudioPath != "" {
-		finalizeTrack(prevAudioPath, prevOverlayID, currentTrackOffset, currentTrackMaxEnd)
+		overlayForFinal := ""
+		if !currentTrackMultiOverlay && currentTrackOverlayID != "" {
+			overlayForFinal = currentTrackOverlayID
+		}
+		finalizeTrack(prevAudioPath, overlayForFinal, currentTrackOffset, currentTrackMaxEnd)
 	}
 
 	if manifest.DurationSeconds == nil && len(manifest.Segments) > 0 {
