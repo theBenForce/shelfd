@@ -1370,18 +1370,15 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
       final (leftW, leftH) = _effectivePageDimensions(leftPage);
       final (rightW, rightH) = _effectivePageDimensions(rightPage);
 
-      const spineDividerWidth = 2.0;
       final combinedW = leftW + rightW;
       final combinedH = max(leftH, rightH);
-      final usableStageW = max(40.0, stageW - spineDividerWidth);
 
-      final scale = min(usableStageW / combinedW, stageH / combinedH).clamp(0.05, 2.0);
+      final scale = min(stageW / combinedW, stageH / combinedH).clamp(0.05, 2.0);
 
       final leftDisplayW = leftW * scale;
       final leftDisplayH = leftH * scale;
       final rightDisplayW = rightW * scale;
       final rightDisplayH = rightH * scale;
-      final displayH = max(leftDisplayH, rightDisplayH);
       final (leftRenderW, leftRenderH) = _frameRenderDimensions(leftW, leftH);
       final (rightRenderW, rightRenderH) = _frameRenderDimensions(rightW, rightH);
 
@@ -1440,19 +1437,6 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
                     onSwipePage: _handleSwipeDelta,
                     onPageDimensions: (w, h) =>
                         _recordDetectedPageDimensions(leftPage, w, h),
-                  ),
-                ),
-              ),
-              Container(
-                width: spineDividerWidth,
-                height: displayH,
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    colors: [
-                      Colors.black54,
-                      Colors.black12,
-                      Colors.black54,
-                    ],
                   ),
                 ),
               ),
