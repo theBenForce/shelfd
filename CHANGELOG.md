@@ -1,3 +1,10 @@
+# [1.42.0](https://github.com/theBenForce/shelfd/compare/v1.41.1...v1.42.0) (2026-12-02)
+
+
+### Features
+
+* **epub:** synthesize page-turn fallback when SMIL overlays fail ([#129](https://github.com/theBenForce/shelfd/issues/129)) ([a190807](https://github.com/theBenForce/shelfd/commit/a1908076530f9b4a4e03f6a6f23f2025f058057d))
+
 ## [1.41.1](https://github.com/theBenForce/shelfd/compare/v1.41.0...v1.41.1) (2026-12-02)
 
 
