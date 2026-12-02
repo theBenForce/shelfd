@@ -1,3 +1,10 @@
+## [1.41.1](https://github.com/theBenForce/shelfd/compare/v1.41.0...v1.41.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **reader:** remove grey spine divider between fixed-layout pages ([#128](https://github.com/theBenForce/shelfd/issues/128)) ([b8195ff](https://github.com/theBenForce/shelfd/commit/b8195ffc1758b921c845c93ebbdaab53061a7b97))
+
 # [1.41.0](https://github.com/theBenForce/shelfd/compare/v1.40.2...v1.41.0) (2026-12-01)
 
 
