@@ -38,9 +38,12 @@ class _StubBookDetailNotifier extends BookDetailNotifier {
 }
 
 class _MockReadalongApiService extends ApiService {
-  _MockReadalongApiService(this.manifest) : super(baseUrl: 'http://localhost:8080');
+  _MockReadalongApiService(this.manifest, {this.initialProgress})
+      : super(baseUrl: 'http://localhost:8080');
 
   final ReadalongManifest manifest;
+  AudiobookProgress? initialProgress;
+  AudiobookProgress? lastSavedProgress;
 
   @override
   Future<ReadalongManifest> getBookReadalong(String id) async => manifest;
@@ -50,6 +53,7 @@ class _MockReadalongApiService extends ApiService {
 
   @override
   Future<AudiobookProgress> getAudiobookProgress(String bookId) async =>
+      initialProgress ??
       AudiobookProgress(bookId: bookId, positionSeconds: 0.0, speed: 1.0);
 
   @override
@@ -58,13 +62,17 @@ class _MockReadalongApiService extends ApiService {
     required double positionSeconds,
     double speed = 1.0,
     bool isCompleted = false,
-  }) async =>
-      AudiobookProgress(
-        bookId: bookId,
-        positionSeconds: positionSeconds,
-        speed: speed,
-        isCompleted: isCompleted,
-      );
+  }) async {
+    final saved = AudiobookProgress(
+      bookId: bookId,
+      positionSeconds: positionSeconds,
+      speed: speed,
+      isCompleted: isCompleted,
+    );
+    initialProgress = saved;
+    lastSavedProgress = saved;
+    return saved;
+  }
 
   @override
   String getAudioStreamUrl(String bookId) =>
@@ -740,6 +748,253 @@ void main() {
         expect(wakeLock.isEnabled, isFalse);
 
         await engine.stop();
+      },
+    );
+
+    testWidgets(
+      'restarts read-along from beginning and returns to first page when play is tapped after finishing',
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+
+        const manifest = ReadalongManifest(
+          bookId: 'b-finish',
+          hasReadalong: true,
+          hasMediaOverlays: true,
+          durationSeconds: 9.0,
+          segments: [
+            ReadalongSegment(
+              chapterIndex: 1,
+              chapterHref: 'OEBPS/xhtml/page01.xhtml',
+              fragmentId: 'w1',
+              text: 'Page one',
+              clipBegin: 0.0,
+              clipEnd: 4.0,
+              globalBegin: 0.0,
+              globalEnd: 4.0,
+            ),
+            ReadalongSegment(
+              chapterIndex: 2,
+              chapterHref: 'OEBPS/xhtml/page02.xhtml',
+              fragmentId: 'w2',
+              text: 'Page two',
+              clipBegin: 0.0,
+              clipEnd: 5.0,
+              globalBegin: 4.0,
+              globalEnd: 9.0,
+            ),
+          ],
+        );
+
+        const book = Book(
+          id: 'b-finish',
+          title: 'Finish Restart Book',
+          layout: 'pre-paginated',
+          bookType: 'ebook',
+          hasReadalong: true,
+          durationSeconds: 9.0,
+          spine: [
+            SpineItem(
+              id: 'ch1',
+              bookId: 'b-finish',
+              chapterIndex: 1,
+              title: 'Page 1',
+              href: 'OEBPS/xhtml/page01.xhtml',
+              pageWidth: 600,
+              pageHeight: 800,
+            ),
+            SpineItem(
+              id: 'ch2',
+              bookId: 'b-finish',
+              chapterIndex: 2,
+              title: 'Page 2',
+              href: 'OEBPS/xhtml/page02.xhtml',
+              pageWidth: 600,
+              pageHeight: 800,
+            ),
+          ],
+        );
+
+        final engine = SimulatedAudioPlayerEngine(
+          initialDuration: const Duration(seconds: 9),
+        );
+        final api = _MockReadalongApiService(manifest);
+
+        final container = ProviderContainer(
+          overrides: [
+            sharedPreferencesProvider.overrideWithValue(prefs),
+            apiServiceProvider.overrideWithValue(api),
+            audioPlayerEngineProvider.overrideWithValue(engine),
+          ],
+        );
+        addTearDown(() => container.dispose());
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const MaterialApp(
+              home: FixedLayoutReader(
+                book: book,
+                initialReadalongManifest: manifest,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Start playback, advance near end, and let engine finish
+        await tester.tap(find.byKey(const Key('readalong-play-pause-button')));
+        await tester.pump();
+        await engine.seek(const Duration(milliseconds: 8850));
+        await tester.pump();
+        expect(find.text('Page 2 of 2'), findsOneWidget);
+
+        await tester.pump(const Duration(milliseconds: 300));
+        var state = container.read(audioPlayerProvider);
+        expect(state.status, AudioPlaybackStatus.completed);
+        expect(state.isCompleted, isTrue);
+        expect(state.isPlaying, isFalse);
+
+        // Tap Play again -> flips back to Page 1 and restarts from 0:00
+        await tester.tap(find.byKey(const Key('readalong-play-pause-button')));
+        await tester.pump();
+
+        state = container.read(audioPlayerProvider);
+        expect(state.isPlaying, isTrue);
+        expect(state.isCompleted, isFalse);
+        expect(state.position, lessThan(const Duration(seconds: 1)));
+        expect(find.text('Page 1 of 2'), findsOneWidget);
+        expect(activeFragmentForViewKey('fixed_b-finish_1'), 'w1');
+
+        await container.read(audioPlayerProvider.notifier).stop();
+        await tester.pump();
+      },
+    );
+
+    testWidgets(
+      'restarts read-along from 0:00 when opening book with saved completed progress',
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+
+        const manifest = ReadalongManifest(
+          bookId: 'b-saved-end',
+          hasReadalong: true,
+          hasMediaOverlays: true,
+          durationSeconds: 9.0,
+          segments: [
+            ReadalongSegment(
+              chapterIndex: 1,
+              chapterHref: 'OEBPS/xhtml/page01.xhtml',
+              fragmentId: 'w1',
+              text: 'Start line',
+              clipBegin: 0.0,
+              clipEnd: 4.0,
+              globalBegin: 0.0,
+              globalEnd: 4.0,
+            ),
+            ReadalongSegment(
+              chapterIndex: 2,
+              chapterHref: 'OEBPS/xhtml/page02.xhtml',
+              fragmentId: 'w2',
+              text: 'End line',
+              clipBegin: 0.0,
+              clipEnd: 5.0,
+              globalBegin: 4.0,
+              globalEnd: 9.0,
+            ),
+          ],
+        );
+
+        const book = Book(
+          id: 'b-saved-end',
+          title: 'Saved End Readalong',
+          layout: 'pre-paginated',
+          bookType: 'ebook',
+          hasReadalong: true,
+          durationSeconds: 9.0,
+          spine: [
+            SpineItem(
+              id: 'ch1',
+              bookId: 'b-saved-end',
+              chapterIndex: 1,
+              title: 'Page 1',
+              href: 'OEBPS/xhtml/page01.xhtml',
+              pageWidth: 600,
+              pageHeight: 800,
+            ),
+            SpineItem(
+              id: 'ch2',
+              bookId: 'b-saved-end',
+              chapterIndex: 2,
+              title: 'Page 2',
+              href: 'OEBPS/xhtml/page02.xhtml',
+              pageWidth: 600,
+              pageHeight: 800,
+            ),
+          ],
+        );
+
+        final engine = SimulatedAudioPlayerEngine(
+          initialDuration: const Duration(seconds: 9),
+        );
+        final api = _MockReadalongApiService(
+          manifest,
+          initialProgress: AudiobookProgress(
+            bookId: 'b-saved-end',
+            positionSeconds: 9.0,
+            speed: 1.0,
+            isCompleted: true,
+          ),
+        );
+
+        final container = ProviderContainer(
+          overrides: [
+            sharedPreferencesProvider.overrideWithValue(prefs),
+            apiServiceProvider.overrideWithValue(api),
+            audioPlayerEngineProvider.overrideWithValue(engine),
+          ],
+        );
+        addTearDown(() => container.dispose());
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const MaterialApp(
+              home: FixedLayoutReader(
+                book: book,
+                initialReadalongManifest: manifest,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Tap Play on freshly opened completed book -> starts from 0:00, does not finish immediately
+        await tester.tap(find.byKey(const Key('readalong-play-pause-button')));
+        await tester.pump();
+
+        var state = container.read(audioPlayerProvider);
+        expect(state.isPlaying, isTrue);
+        expect(state.isCompleted, isFalse);
+        expect(state.position, lessThan(const Duration(seconds: 1)));
+        expect(find.text('Page 1 of 2'), findsOneWidget);
+        expect(api.lastSavedProgress?.positionSeconds, 0.0);
+        expect(api.lastSavedProgress?.isCompleted, isFalse);
+
+        // Seek near end of completed book and verify play(restartIfAtEnd: false) plays that spot
+        await container.read(audioPlayerProvider.notifier).pause();
+        await container.read(audioPlayerProvider.notifier).seek(const Duration(milliseconds: 8600));
+        await container.read(audioPlayerProvider.notifier).play(restartIfAtEnd: false);
+        await tester.pump();
+
+        state = container.read(audioPlayerProvider);
+        expect(state.isPlaying, isTrue);
+        expect(state.position, greaterThanOrEqualTo(const Duration(milliseconds: 8600)));
+        expect(activeFragmentForViewKey('fixed_b-saved-end_2'), 'w2');
+
+        await container.read(audioPlayerProvider.notifier).stop();
+        await tester.pump();
       },
     );
   });

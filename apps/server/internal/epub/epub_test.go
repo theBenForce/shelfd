@@ -1597,4 +1597,35 @@ func TestExtractChapters_LinkedStylesheetAndInlineBodyDimensions(t *testing.T) {
 	}
 }
 
+func TestRewritePageHTML_LocksScrollOnFixedLayoutPages(t *testing.T) {
+	pw, ph := 1024, 1536
+	raw := `<!DOCTYPE html>
+<html>
+<head><title>Page 1</title></head>
+<body><div style="width:1024px;height:1536px"><span id="w1">Hello</span></div></body>
+</html>`
 
+	rewritten := epub.RewritePageHTML(raw, "book-scroll-lock", "OEBPS/xhtml/page1.xhtml", &pw, &ph)
+
+	for _, needle := range []string{
+		"position: fixed !important;",
+		"inset: 0 !important;",
+		"overflow: clip !important;",
+		"overscroll-behavior: none !important;",
+		"touch-action: none !important;",
+		"background-color: #ffffff;",
+		"transform-origin: 0 0 !important;",
+		"touchmove",
+		"wheel",
+		"__shelfdResetScroll",
+		"shelfd:swipe",
+		"shelfd:readalong-click",
+	} {
+		if !strings.Contains(rewritten, needle) {
+			t.Errorf("expected rewritten HTML to contain %q", needle)
+		}
+	}
+	if strings.Contains(rewritten, "bs.setProperty('position', 'absolute', 'important')") {
+		t.Errorf("expected fit() not to use position: absolute")
+	}
+}

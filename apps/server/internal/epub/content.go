@@ -627,17 +627,57 @@ func RewritePageHTML(rawHTML, bookID, chapterHref string, pageWidth, pageHeight 
   }
 
   window.__shelfdGestureBridgeInstalled = true;
+  window.__shelfdScrollLockInstalled = true;
+
+  function resetScroll(ev) {
+    try {
+      if (window.scrollX !== 0 || window.scrollY !== 0) {
+        window.scrollTo(0, 0);
+      }
+    } catch (_) {}
+    if (document.documentElement) {
+      if (document.documentElement.scrollTop !== 0) document.documentElement.scrollTop = 0;
+      if (document.documentElement.scrollLeft !== 0) document.documentElement.scrollLeft = 0;
+    }
+    if (document.body) {
+      if (document.body.scrollTop !== 0) document.body.scrollTop = 0;
+      if (document.body.scrollLeft !== 0) document.body.scrollLeft = 0;
+    }
+    if (ev && ev.target && ev.target.nodeType === 1) {
+      if (ev.target.scrollTop !== 0) ev.target.scrollTop = 0;
+      if (ev.target.scrollLeft !== 0) ev.target.scrollLeft = 0;
+    }
+  }
+  window.__shelfdResetScroll = resetScroll;
+
   var touchStartX = 0;
   var touchStartY = 0;
   var touchStartTime = 0;
+  var touchMoved = false;
   var lastSwipeAt = 0;
+  var lastDragAt = 0;
 
   document.addEventListener('touchstart', function(ev) {
     if (!ev.touches || ev.touches.length !== 1) return;
     touchStartX = ev.touches[0].clientX;
     touchStartY = ev.touches[0].clientY;
     touchStartTime = Date.now();
+    touchMoved = false;
   }, { passive: true });
+
+  document.addEventListener('touchmove', function(ev) {
+    if (ev.touches && ev.touches.length > 1) {
+      if (ev.cancelable) ev.preventDefault();
+      return;
+    }
+    if (!touchStartTime || !ev.touches || ev.touches.length !== 1) return;
+    var dx = ev.touches[0].clientX - touchStartX;
+    var dy = ev.touches[0].clientY - touchStartY;
+    if (Math.abs(dx) > 6 || Math.abs(dy) > 6) {
+      touchMoved = true;
+      if (ev.cancelable) ev.preventDefault();
+    }
+  }, { passive: false });
 
   document.addEventListener('touchend', function(ev) {
     if (!ev.changedTouches || ev.changedTouches.length !== 1 || !touchStartTime) return;
@@ -645,6 +685,10 @@ func RewritePageHTML(rawHTML, bookID, chapterHref string, pageWidth, pageHeight 
     var dy = ev.changedTouches[0].clientY - touchStartY;
     var dt = Date.now() - touchStartTime;
     touchStartTime = 0;
+    if (touchMoved || Math.abs(dx) > 12 || Math.abs(dy) > 12) {
+      lastDragAt = Date.now();
+    }
+    touchMoved = false;
     if (Math.abs(dx) >= 40 && Math.abs(dx) > Math.abs(dy) * 1.3 && dt < 800) {
       lastSwipeAt = Date.now();
       postMessageEverywhere({
@@ -656,8 +700,20 @@ func RewritePageHTML(rawHTML, bookID, chapterHref string, pageWidth, pageHeight 
     }
   }, { passive: true });
 
+  document.addEventListener('touchcancel', function() {
+    touchStartTime = 0;
+    touchMoved = false;
+  }, { passive: true });
+
+  document.addEventListener('wheel', function(ev) {
+    if (ev.cancelable) ev.preventDefault();
+  }, { passive: false });
+
+  window.addEventListener('scroll', resetScroll, true);
+  document.addEventListener('scroll', resetScroll, true);
+
   document.addEventListener('click', function(ev) {
-    if (Date.now() - lastSwipeAt < 350) return;
+    if (Date.now() - lastSwipeAt < 350 || Date.now() - lastDragAt < 350) return;
     var sel = window.getSelection ? String(window.getSelection()).trim() : '';
     var targetEl = ev.target && ev.target.nodeType === 1 ? ev.target : (ev.target ? ev.target.parentElement : null);
     var isInteractive = targetEl && targetEl.closest && targetEl.closest('a, button, input, select, textarea, audio, video, [data-shelfd-readalong-id]');
@@ -719,7 +775,7 @@ func RewritePageHTML(rawHTML, bookID, chapterHref string, pageWidth, pageHeight 
 body {
   width: %dpx !important;
   height: %dpx !important;
-  position: absolute !important;
+  position: fixed !important;
   left: 0 !important;
   top: 0 !important;
 }`, dw, dh)
@@ -750,9 +806,14 @@ img, svg {
 html {
   margin: 0 !important;
   padding: 0 !important;
+  position: fixed !important;
+  inset: 0 !important;
   width: 100% !important;
   height: 100% !important;
   overflow: hidden !important;
+  overflow: clip !important;
+  overscroll-behavior: none !important;
+  touch-action: none !important;
   background-color: #ffffff;
 }
 html[data-shelfd-fit-pending="true"] body {
@@ -761,9 +822,19 @@ html[data-shelfd-fit-pending="true"] body {
 body {
   margin: 0 !important;
   padding: 0 !important;
+  position: fixed !important;
+  left: 0;
+  top: 0;
   overflow: hidden !important;
+  overflow: clip !important;
+  overscroll-behavior: none !important;
+  touch-action: none !important;
   background-color: #ffffff;
   transform-origin: 0 0 !important;
+}
+* {
+  touch-action: none !important;
+  overscroll-behavior: none !important;
 }` + extraCSS + `
 </style>
 ` + readalongBridge + `
@@ -863,12 +934,16 @@ body {
     var bs = document.body.style;
     bs.setProperty('width', pageW + 'px', 'important');
     bs.setProperty('height', pageH + 'px', 'important');
-    bs.setProperty('position', 'absolute', 'important');
+    bs.setProperty('position', 'fixed', 'important');
     bs.setProperty('left', ox + 'px', 'important');
     bs.setProperty('top', oy + 'px', 'important');
     bs.setProperty('transform-origin', '0 0', 'important');
     bs.setProperty('transform', 'scale(' + scale + ')', 'important');
     bs.setProperty('overflow', 'hidden', 'important');
+    bs.setProperty('overflow', 'clip', 'important');
+    if (typeof window.__shelfdResetScroll === 'function') {
+      window.__shelfdResetScroll();
+    }
     revealPage();
 
     if (!reportedDims) {

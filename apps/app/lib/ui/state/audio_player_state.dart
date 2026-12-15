@@ -101,8 +101,20 @@ class AudioPlayerState {
     this.activeCastDevice,
   });
 
+  static bool isPositionAtEnd(Duration position, Duration duration) {
+    if (duration <= Duration.zero) return false;
+    if (position >= duration) return true;
+    final fivePercentMs = (duration.inMilliseconds * 0.05).round();
+    final thresholdMs = fivePercentMs.clamp(250, 2000);
+    return position.inMilliseconds >= duration.inMilliseconds - thresholdMs;
+  }
+
   bool get isPlaying => status == AudioPlaybackStatus.playing;
   bool get isLoading => status == AudioPlaybackStatus.loading;
+  bool get isAtEnd =>
+      status == AudioPlaybackStatus.completed ||
+      isCompleted ||
+      isPositionAtEnd(position, duration);
   bool get hasTrack => book != null;
   bool get isCasting => activeCastDevice != null;
 

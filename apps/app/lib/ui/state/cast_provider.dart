@@ -161,7 +161,9 @@ class CastNotifier extends Notifier<CastState> {
       final snap = await _api.startCastSession(
         deviceId: device.id,
         bookId: book.id,
-        positionSeconds: playerState.position.inMilliseconds / 1000.0,
+        positionSeconds: playerState.isAtEnd
+            ? 0.0
+            : playerState.position.inMilliseconds / 1000.0,
         speed: playerState.speed,
         captionsEnabled: wantCaptions,
       );

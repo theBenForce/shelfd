@@ -191,7 +191,8 @@ class _ReaderViewState extends ConsumerState<ReaderView>
           widget.chapterIndex != null;
       if (!hasExplicitChapter &&
           audioState.book?.id == widget.bookId &&
-          audioState.status != AudioPlaybackStatus.idle) {
+          audioState.status != AudioPlaybackStatus.idle &&
+          !audioState.isAtEnd) {
         final posSec = audioState.position.inMilliseconds / 1000.0;
         final seg = _readalongManifest?.segmentAt(posSec);
         if (seg != null) {
@@ -222,7 +223,33 @@ class _ReaderViewState extends ConsumerState<ReaderView>
     return chapterIndex;
   }
 
-  void _onAudioStateChanged(AudioPlayerState audioState, List<SpineItem> effectiveSpine) {
+  void _jumpToStartChapter(List<SpineItem> effectiveSpine) {
+    final firstSeg = _readalongManifest?.segmentAt(0.0);
+    final dynamic target;
+    if (firstSeg != null && firstSeg.chapterIndex > 0) {
+      if (_currentChapter?.chapterIndex == firstSeg.chapterIndex) return;
+      target = _resolveSpineTarget(firstSeg.chapterIndex, effectiveSpine);
+    } else if (effectiveSpine.isNotEmpty) {
+      final first = effectiveSpine.first;
+      if (_currentChapter != null &&
+          ((first.id.isNotEmpty && _currentChapter!.id == first.id) ||
+              (first.chapterIndex > 0 &&
+                  _currentChapter!.chapterIndex == first.chapterIndex))) {
+        return;
+      }
+      target = first.id.isNotEmpty ? first.id : 1;
+    } else {
+      if (_currentChapter?.chapterIndex == 1) return;
+      target = 1;
+    }
+    _loadChapter(target);
+  }
+
+  void _onAudioStateChanged(
+    AudioPlayerState audioState,
+    List<SpineItem> effectiveSpine, {
+    AudioPlayerState? previousState,
+  }) {
     _syncWakeLock(audioState);
     if (audioState.book?.id != widget.bookId) return;
     final manifest = _readalongManifest;
@@ -251,6 +278,18 @@ class _ReaderViewState extends ConsumerState<ReaderView>
         _currentChapter!.chapterIndex != seg.chapterIndex) {
       final target = _resolveSpineTarget(seg.chapterIndex, effectiveSpine);
       _loadChapter(target);
+    } else if (_autoTurnPages &&
+        audioState.isPlaying &&
+        seg == null &&
+        audioState.position <= const Duration(milliseconds: 500) &&
+        !_isLoading &&
+        _currentChapter != null &&
+        _currentChapter!.chapterIndex > 1 &&
+        (previousState == null ||
+            previousState.book?.id != widget.bookId ||
+            !previousState.isPlaying ||
+            previousState.isAtEnd)) {
+      _jumpToStartChapter(effectiveSpine);
     }
   }
 
@@ -272,6 +311,7 @@ class _ReaderViewState extends ConsumerState<ReaderView>
       notifier.syncBookMetadata(book);
     }
     final targetBook = book ?? Book(id: widget.bookId, title: _currentChapter?.title ?? 'Book', hasReadalong: true);
+    final effectiveSpine = _spine.isNotEmpty ? _spine : (book?.spine ?? const []);
     if (audioState.book?.id != widget.bookId ||
         audioState.status == AudioPlaybackStatus.idle ||
         audioState.status == AudioPlaybackStatus.error) {
@@ -282,6 +322,19 @@ class _ReaderViewState extends ConsumerState<ReaderView>
           startPos = firstSeg.globalBegin;
         }
       }
+      final isLastChapter = effectiveSpine.isNotEmpty &&
+          _getSpineIndex(effectiveSpine) == effectiveSpine.length - 1;
+      if (startPos != null && isLastChapter) {
+        final durSec = _readalongManifest?.durationSeconds ?? book?.durationSeconds;
+        if (durSec != null &&
+            durSec > 0 &&
+            AudioPlayerState.isPositionAtEnd(
+              Duration(milliseconds: (startPos * 1000).round()),
+              Duration(milliseconds: (durSec * 1000).round()),
+            )) {
+          startPos = null;
+        }
+      }
       await notifier.loadBook(
         targetBook,
         initialPosition: startPos,
@@ -289,6 +342,10 @@ class _ReaderViewState extends ConsumerState<ReaderView>
         audioTracks: _readalongManifest?.audioTracks,
       );
     } else {
+      final wasAtEnd = !audioState.isPlaying && audioState.isAtEnd;
+      if (wasAtEnd) {
+        _jumpToStartChapter(effectiveSpine);
+      }
       await notifier.togglePlayPause();
     }
   }
@@ -470,7 +527,7 @@ class _ReaderViewState extends ConsumerState<ReaderView>
 
     final effectiveSpine = _spine.isNotEmpty ? _spine : (book?.spine ?? const []);
     ref.listen<AudioPlayerState>(audioPlayerProvider, (prev, next) {
-      _onAudioStateChanged(next, effectiveSpine);
+      _onAudioStateChanged(next, effectiveSpine, previousState: prev);
     });
     final audioState = ref.watch(audioPlayerProvider);
     final pipState = ref.watch(readalongPipProvider);

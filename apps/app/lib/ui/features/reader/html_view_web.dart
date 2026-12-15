@@ -172,6 +172,8 @@ Widget buildHtmlFrame({
         iframe.style.width = '100%';
         iframe.style.height = '100%';
         iframe.style.overflow = 'hidden';
+        iframe.style.setProperty('touch-action', 'none');
+        iframe.style.setProperty('overscroll-behavior', 'none');
         iframe.setAttribute('scrolling', 'no');
         iframe.setAttribute('frameBorder', '0');
         iframe.addEventListener(

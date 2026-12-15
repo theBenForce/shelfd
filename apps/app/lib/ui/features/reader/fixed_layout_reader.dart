@@ -284,9 +284,10 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
       if (audioState.book?.id == widget.book.id && audioState.status != AudioPlaybackStatus.idle) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) {
+            final latestAudio = ref.read(audioPlayerProvider);
             _onAudioStateChanged(
-              ref.read(audioPlayerProvider),
-              forceSyncSpread: widget.initialChapterIdentifier == null,
+              latestAudio,
+              forceSyncSpread: widget.initialChapterIdentifier == null && !latestAudio.isAtEnd,
             );
           }
         });
@@ -308,7 +309,7 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
         if (audioState.book?.id == widget.book.id && audioState.status != AudioPlaybackStatus.idle) {
           _onAudioStateChanged(
             audioState,
-            forceSyncSpread: widget.initialChapterIdentifier == null,
+            forceSyncSpread: widget.initialChapterIdentifier == null && !audioState.isAtEnd,
           );
         }
       }
@@ -324,7 +325,7 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
         if (audioState.book?.id == widget.book.id && audioState.status != AudioPlaybackStatus.idle) {
           _onAudioStateChanged(
             audioState,
-            forceSyncSpread: widget.initialChapterIdentifier == null,
+            forceSyncSpread: widget.initialChapterIdentifier == null && !audioState.isAtEnd,
           );
         }
       }
@@ -359,7 +360,32 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
     );
   }
 
-  void _onAudioStateChanged(AudioPlayerState audioState, {bool forceSyncSpread = false}) {
+  void _jumpToStartSpread() {
+    final spreads = _currentSpreads;
+    if (spreads.isEmpty) return;
+    var targetIdx = 0;
+    final firstSeg = _readalongManifest?.segmentAt(0.0);
+    if (firstSeg != null) {
+      final targetPage = _findPageForSegment(firstSeg);
+      final idx = spreads.indexWhere(
+        (s) => targetPage != null && targetPage.id.isNotEmpty
+            ? s.containsChapter(targetPage.id)
+            : s.containsChapterIndex(firstSeg.chapterIndex, widget.book.spine),
+      );
+      if (idx >= 0) {
+        targetIdx = idx;
+      }
+    }
+    if (targetIdx != _currentSpreadIndex) {
+      _goToSpread(targetIdx, spreads.length);
+    }
+  }
+
+  void _onAudioStateChanged(
+    AudioPlayerState audioState, {
+    AudioPlayerState? previousState,
+    bool forceSyncSpread = false,
+  }) {
     _syncWakeLock(audioState);
     if (audioState.book?.id != widget.book.id) {
       if (_activeSegment != null) {
@@ -407,6 +433,16 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
           }
         }
       }
+    } else if (_autoTurnPages &&
+        audioState.isPlaying &&
+        seg == null &&
+        audioState.position <= const Duration(milliseconds: 500) &&
+        _currentSpreadIndex > 0 &&
+        (previousState == null ||
+            previousState.book?.id != widget.book.id ||
+            !previousState.isPlaying ||
+            previousState.isAtEnd)) {
+      _jumpToStartSpread();
     }
 
     final resolvedFragment =
@@ -480,7 +516,7 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
         Duration(milliseconds: (matched.globalBegin * 1000).round()),
       );
       if (!audioState.isPlaying) {
-        await notifier.play();
+        await notifier.play(restartIfAtEnd: false);
       }
     }
   }
@@ -519,6 +555,19 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
           initialPos = firstSeg.globalBegin;
         }
       }
+      if (initialPos != null &&
+          _currentSpreads.isNotEmpty &&
+          _currentSpreadIndex == _currentSpreads.length - 1) {
+        final durSec = _readalongManifest?.durationSeconds ?? widget.book.durationSeconds;
+        if (durSec != null &&
+            durSec > 0 &&
+            AudioPlayerState.isPositionAtEnd(
+              Duration(milliseconds: (initialPos * 1000).round()),
+              Duration(milliseconds: (durSec * 1000).round()),
+            )) {
+          initialPos = null;
+        }
+      }
       await notifier.loadBook(
         widget.book,
         initialPosition: initialPos,
@@ -526,6 +575,10 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
         audioTracks: _readalongManifest?.audioTracks,
       );
     } else {
+      final wasAtEnd = !audioState.isPlaying && audioState.isAtEnd;
+      if (wasAtEnd) {
+        _jumpToStartSpread();
+      }
       await notifier.togglePlayPause();
     }
   }
@@ -743,7 +796,7 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
   @override
   Widget build(BuildContext context) {
     ref.listen<AudioPlayerState>(audioPlayerProvider, (prev, next) {
-      _onAudioStateChanged(next);
+      _onAudioStateChanged(next, previousState: prev);
     });
     final audioState = ref.watch(audioPlayerProvider);
     final isThisBookPlaying =

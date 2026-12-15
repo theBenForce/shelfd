@@ -191,43 +191,103 @@ void highlightHtmlFrame({
   }
 }
 
-class _ManagedWebViewEntry {
-  final String viewKey;
-  final WebViewController controller;
-  String loadedUrl;
-  double targetWidth;
-  double targetHeight;
-  OnReadalongClick? onReadalongClick;
-  OnToggleControls? onToggleControls;
-  OnPageTap? onPageTap;
-  OnSwipePage? onSwipePage;
-  OnPageDimensions? onPageDimensions;
-
-  _ManagedWebViewEntry({
-    required this.viewKey,
-    required this.controller,
-    required this.loadedUrl,
-    required this.targetWidth,
-    required this.targetHeight,
-    this.onReadalongClick,
-    this.onToggleControls,
-    this.onPageTap,
-    this.onSwipePage,
-    this.onPageDimensions,
-  });
-
-  void applyViewportFit() {
-    if (targetWidth <= 0 || targetHeight <= 0) return;
-    final tw = targetWidth;
-    final th = targetHeight;
-    // Normalizes legacy fixed-pixel viewport metas from older servers and supplies
-    // the exact Flutter logical box when WebView layout dimensions settle asynchronously.
-    final script = '''
+@visibleForTesting
+String buildViewportFitScript(double targetWidth, double targetHeight) {
+  final tw = targetWidth.toStringAsFixed(2);
+  final th = targetHeight.toStringAsFixed(2);
+  // Normalizes legacy fixed-pixel viewport metas from older servers and supplies
+  // the exact Flutter logical box when WebView layout dimensions settle asynchronously.
+  return '''
 (function(tw, th) {
   if (!document || !document.documentElement) return;
+  function resetScroll(ev) {
+    try {
+      if (window.scrollX !== 0 || window.scrollY !== 0) {
+        window.scrollTo(0, 0);
+      }
+    } catch (_) {}
+    if (document.documentElement) {
+      if (document.documentElement.scrollTop !== 0) document.documentElement.scrollTop = 0;
+      if (document.documentElement.scrollLeft !== 0) document.documentElement.scrollLeft = 0;
+    }
+    if (document.body) {
+      if (document.body.scrollTop !== 0) document.body.scrollTop = 0;
+      if (document.body.scrollLeft !== 0) document.body.scrollLeft = 0;
+    }
+    if (ev && ev.target && ev.target.nodeType === 1) {
+      if (ev.target.scrollTop !== 0) ev.target.scrollTop = 0;
+      if (ev.target.scrollLeft !== 0) ev.target.scrollLeft = 0;
+    }
+  }
+  window.__shelfdResetScroll = resetScroll;
+
+  function enforceScrollLock() {
+    if (!document.getElementById('shelfd-scroll-lock')) {
+      var stEl = document.createElement('style');
+      stEl.id = 'shelfd-scroll-lock';
+      stEl.textContent =
+        'html { position: fixed !important; inset: 0 !important; width: 100% !important; height: 100% !important; overflow: hidden !important; overflow: clip !important; overscroll-behavior: none !important; touch-action: none !important; }' +
+        'body { position: fixed !important; overflow: hidden !important; overflow: clip !important; overscroll-behavior: none !important; touch-action: none !important; }' +
+        '* { touch-action: none !important; overscroll-behavior: none !important; }';
+      var parent = document.head || document.documentElement;
+      if (parent) parent.appendChild(stEl);
+    }
+    var docStyle = document.documentElement.style;
+    docStyle.setProperty('position', 'fixed', 'important');
+    docStyle.setProperty('inset', '0', 'important');
+    docStyle.setProperty('width', '100%', 'important');
+    docStyle.setProperty('height', '100%', 'important');
+    docStyle.setProperty('overflow', 'hidden', 'important');
+    docStyle.setProperty('overflow', 'clip', 'important');
+    docStyle.setProperty('overscroll-behavior', 'none', 'important');
+    docStyle.setProperty('touch-action', 'none', 'important');
+    if (document.body) {
+      var bStyle = document.body.style;
+      bStyle.setProperty('position', 'fixed', 'important');
+      bStyle.setProperty('overflow', 'hidden', 'important');
+      bStyle.setProperty('overflow', 'clip', 'important');
+      bStyle.setProperty('overscroll-behavior', 'none', 'important');
+      bStyle.setProperty('touch-action', 'none', 'important');
+    }
+    if (!window.__shelfdScrollLockInstalled) {
+      window.__shelfdScrollLockInstalled = true;
+      var slSx = 0, slSy = 0, slSt = 0;
+      document.addEventListener('touchstart', function(ev) {
+        if (!ev.touches || ev.touches.length !== 1) return;
+        slSx = ev.touches[0].clientX;
+        slSy = ev.touches[0].clientY;
+        slSt = Date.now();
+      }, { passive: true });
+      document.addEventListener('touchmove', function(ev) {
+        if (ev.touches && ev.touches.length > 1) {
+          if (ev.cancelable) ev.preventDefault();
+          return;
+        }
+        if (!slSt || !ev.touches || ev.touches.length !== 1) return;
+        var dx = ev.touches[0].clientX - slSx;
+        var dy = ev.touches[0].clientY - slSy;
+        if (Math.abs(dx) > 6 || Math.abs(dy) > 6) {
+          if (ev.cancelable) ev.preventDefault();
+        }
+      }, { passive: false });
+      document.addEventListener('touchend', function() {
+        slSt = 0;
+      }, { passive: true });
+      document.addEventListener('touchcancel', function() {
+        slSt = 0;
+      }, { passive: true });
+      document.addEventListener('wheel', function(ev) {
+        if (ev.cancelable) ev.preventDefault();
+      }, { passive: false });
+      window.addEventListener('scroll', resetScroll, true);
+      document.addEventListener('scroll', resetScroll, true);
+    }
+    resetScroll();
+  }
+
   if (!window.__shelfdGestureBridgeInstalled) {
     window.__shelfdGestureBridgeInstalled = true;
-    var sx = 0, sy = 0, st = 0, lastSwipe = 0;
+    var sx = 0, sy = 0, st = 0, touchMoved = false, lastSwipe = 0, lastDrag = 0;
     var postBridge = function(payload) {
       if (window.ShelfdBridge && typeof window.ShelfdBridge.postMessage === 'function') {
         try { window.ShelfdBridge.postMessage(JSON.stringify(payload)); } catch (_) {}
@@ -238,20 +298,42 @@ class _ManagedWebViewEntry {
       sx = ev.touches[0].clientX;
       sy = ev.touches[0].clientY;
       st = Date.now();
+      touchMoved = false;
     }, { passive: true });
+    document.addEventListener('touchmove', function(ev) {
+      if (ev.touches && ev.touches.length > 1) {
+        if (ev.cancelable) ev.preventDefault();
+        return;
+      }
+      if (!st || !ev.touches || ev.touches.length !== 1) return;
+      var dx = ev.touches[0].clientX - sx;
+      var dy = ev.touches[0].clientY - sy;
+      if (Math.abs(dx) > 6 || Math.abs(dy) > 6) {
+        touchMoved = true;
+        if (ev.cancelable) ev.preventDefault();
+      }
+    }, { passive: false });
     document.addEventListener('touchend', function(ev) {
       if (!ev.changedTouches || ev.changedTouches.length !== 1 || !st) return;
       var dx = ev.changedTouches[0].clientX - sx;
       var dy = ev.changedTouches[0].clientY - sy;
       var dt = Date.now() - st;
       st = 0;
+      if (touchMoved || Math.abs(dx) > 12 || Math.abs(dy) > 12) {
+        lastDrag = Date.now();
+      }
+      touchMoved = false;
       if (Math.abs(dx) >= 40 && Math.abs(dx) > Math.abs(dy) * 1.3 && dt < 800) {
         lastSwipe = Date.now();
         postBridge({ type: 'shelfd:swipe', direction: dx < 0 ? 'next' : 'prev' });
       }
     }, { passive: true });
+    document.addEventListener('touchcancel', function() {
+      st = 0;
+      touchMoved = false;
+    }, { passive: true });
     document.addEventListener('click', function(ev) {
-      if (Date.now() - lastSwipe < 350) return;
+      if (Date.now() - lastSwipe < 350 || Date.now() - lastDrag < 350) return;
       var sel = window.getSelection ? String(window.getSelection()).trim() : '';
       if (sel.length > 0) return;
       var el = ev.target && ev.target.nodeType === 1 ? ev.target : (ev.target ? ev.target.parentElement : null);
@@ -265,6 +347,7 @@ class _ManagedWebViewEntry {
   window.__shelfdTargetHeight = th;
   if (typeof window.__shelfdFitPage === 'function') {
     window.__shelfdFitPage(tw, th);
+    enforceScrollLock();
     return;
   }
   var root = document.documentElement;
@@ -283,7 +366,10 @@ class _ManagedWebViewEntry {
     }
     metas[i].setAttribute('content', 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no');
   }
-  if (!document.body) return;
+  if (!document.body) {
+    enforceScrollLock();
+    return;
+  }
   if (savedW <= 0 || savedH <= 0) {
     var bs = document.body.getAttribute('style') || '';
     var bwm = bs.match(/(?:^|[;\\s])width\\s*:\\s*([0-9.]+)\\s*px/i);
@@ -317,18 +403,22 @@ class _ManagedWebViewEntry {
     var scale = Math.min(tw / savedW, th / savedH);
     var ox = Math.max(0, (tw - savedW * scale) / 2);
     var oy = Math.max(0, (th - savedH * scale) / 2);
+    root.style.setProperty('position', 'fixed', 'important');
+    root.style.setProperty('inset', '0', 'important');
     root.style.setProperty('width', '100%', 'important');
     root.style.setProperty('height', '100%', 'important');
     root.style.setProperty('overflow', 'hidden', 'important');
+    root.style.setProperty('overflow', 'clip', 'important');
     var style = document.body.style;
     style.setProperty('width', savedW + 'px', 'important');
     style.setProperty('height', savedH + 'px', 'important');
-    style.setProperty('position', 'absolute', 'important');
+    style.setProperty('position', 'fixed', 'important');
     style.setProperty('left', ox + 'px', 'important');
     style.setProperty('top', oy + 'px', 'important');
     style.setProperty('transform-origin', '0 0', 'important');
     style.setProperty('transform', 'scale(' + scale + ')', 'important');
     style.setProperty('overflow', 'hidden', 'important');
+    style.setProperty('overflow', 'clip', 'important');
     if (window.ShelfdBridge && typeof window.ShelfdBridge.postMessage === 'function') {
       try {
         window.ShelfdBridge.postMessage(JSON.stringify({
@@ -339,8 +429,39 @@ class _ManagedWebViewEntry {
       } catch (_) {}
     }
   }
-})(${tw.toStringAsFixed(2)}, ${th.toStringAsFixed(2)});
+  enforceScrollLock();
+})($tw, $th);
 ''';
+}
+
+class _ManagedWebViewEntry {
+  final String viewKey;
+  final WebViewController controller;
+  String loadedUrl;
+  double targetWidth;
+  double targetHeight;
+  OnReadalongClick? onReadalongClick;
+  OnToggleControls? onToggleControls;
+  OnPageTap? onPageTap;
+  OnSwipePage? onSwipePage;
+  OnPageDimensions? onPageDimensions;
+
+  _ManagedWebViewEntry({
+    required this.viewKey,
+    required this.controller,
+    required this.loadedUrl,
+    required this.targetWidth,
+    required this.targetHeight,
+    this.onReadalongClick,
+    this.onToggleControls,
+    this.onPageTap,
+    this.onSwipePage,
+    this.onPageDimensions,
+  });
+
+  void applyViewportFit() {
+    if (targetWidth <= 0 || targetHeight <= 0) return;
+    final script = buildViewportFitScript(targetWidth, targetHeight);
     controller.runJavaScript(script).catchError((_) {});
   }
 
@@ -460,6 +581,12 @@ class _NativeEpubWebViewFrameState extends State<_NativeEpubWebViewFrame> {
     final controller = WebViewController();
     controller.setJavaScriptMode(JavaScriptMode.unrestricted);
     controller.setBackgroundColor(Colors.white);
+    controller.setOverScrollMode(WebViewOverScrollMode.never).catchError((_) {});
+    controller.setOnScrollPositionChange((ScrollPositionChange change) {
+      if (change.x != 0 || change.y != 0) {
+        controller.scrollTo(0, 0).catchError((_) {});
+      }
+    }).catchError((_) {});
 
     final platformController = controller.platform;
     if (platformController is AndroidWebViewController) {
@@ -531,6 +658,7 @@ class _NativeEpubWebViewFrameState extends State<_NativeEpubWebViewFrame> {
       NavigationDelegate(
         onPageFinished: (_) {
           created.applyViewportFit();
+          created.controller.scrollTo(0, 0).catchError((_) {});
           final hl = _lastHighlight;
           if (hl != null) {
             created.applyHighlight(hl);

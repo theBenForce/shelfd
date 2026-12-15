@@ -370,6 +370,11 @@ class SimulatedAudioPlayerEngine implements AudioPlayerEngine {
     _currentPosition = position < Duration.zero
         ? Duration.zero
         : (position > _currentDuration ? _currentDuration : position);
+    if (_currentStatus == AudioPlaybackStatus.completed &&
+        _currentPosition < _currentDuration) {
+      _currentStatus = AudioPlaybackStatus.paused;
+      _statusController.add(_currentStatus);
+    }
     _positionController.add(_currentPosition);
   }
 
@@ -635,9 +640,15 @@ class AudioPlayerNotifier extends Notifier<AudioPlayerState> {
                 : Duration.zero);
       }
       var targetPosition = state.position;
+      var nextStatus = state.status;
+      var nextCompleted = state.isCompleted;
       if (initialPosition != null) {
         targetPosition = Duration(milliseconds: (initialPosition * 1000).round());
         await _engine.seek(targetPosition);
+        nextCompleted = false;
+        if (nextStatus == AudioPlaybackStatus.completed) {
+          nextStatus = AudioPlaybackStatus.ready;
+        }
       }
       final activeChapter = _resolveChapter(targetPosition, chapters);
       state = state.copyWith(
@@ -646,10 +657,12 @@ class AudioPlayerNotifier extends Notifier<AudioPlayerState> {
         duration: duration,
         position: targetPosition,
         activeChapter: activeChapter,
+        status: nextStatus,
+        isCompleted: nextCompleted,
       );
       _syncMediaSession(forcePosition: true);
       if (autoPlay && !state.isPlaying) {
-        await play();
+        await play(restartIfAtEnd: initialPosition == null);
       }
       return;
     }
@@ -676,7 +689,6 @@ class AudioPlayerNotifier extends Notifier<AudioPlayerState> {
       }
 
       final progress = await _repository.getProgress(book.id);
-      final double targetPosSec = initialPosition ?? progress.positionSeconds;
       final trackEndSec = (audioTracks != null && audioTracks.isNotEmpty)
           ? audioTracks.last.globalEnd
           : 0.0;
@@ -689,6 +701,13 @@ class AudioPlayerNotifier extends Notifier<AudioPlayerState> {
                       milliseconds: ((chapters.last.startOffsetSec + chapters.last.durationSec) * 1000).round(),
                     )
                   : Duration.zero));
+
+      final savedPos = Duration(milliseconds: (progress.positionSeconds * 1000).round());
+      final savedAtEnd = progress.isCompleted ||
+          AudioPlayerState.isPositionAtEnd(savedPos, initialDuration);
+      final restartedFromEnd = initialPosition == null && autoPlay && savedAtEnd;
+      final double targetPosSec = initialPosition ??
+          (restartedFromEnd ? 0.0 : progress.positionSeconds);
 
       final streamUrl = fileId != null
           ? _repository.getFileStreamUrl(book.id, fileId)
@@ -739,21 +758,32 @@ class AudioPlayerNotifier extends Notifier<AudioPlayerState> {
       final resolvedDuration = state.duration > Duration.zero && state.book?.id == book.id
           ? state.duration
           : initialDuration;
+      final isCompletedAtLoad = initialPosition == null &&
+          !restartedFromEnd &&
+          (progress.isCompleted ||
+              AudioPlayerState.isPositionAtEnd(startPos, resolvedDuration));
 
       state = state.copyWith(
         book: book,
-        status: AudioPlaybackStatus.ready,
+        status: isCompletedAtLoad
+            ? AudioPlaybackStatus.completed
+            : AudioPlaybackStatus.ready,
         position: startPos,
         duration: resolvedDuration,
         speed: progress.speed,
         chapters: chapters,
         activeChapter: activeChapter,
+        isCompleted: isCompletedAtLoad,
       );
       _isSettingUpTrack = false;
       _syncMediaSession(forcePosition: true);
 
+      if (restartedFromEnd) {
+        unawaited(_syncProgressToServer());
+      }
+
       if (autoPlay) {
-        await play();
+        await play(restartIfAtEnd: initialPosition == null);
       }
     } catch (e) {
       _isSettingUpTrack = false;
@@ -765,11 +795,28 @@ class AudioPlayerNotifier extends Notifier<AudioPlayerState> {
     }
   }
 
-  Future<void> play() async {
+  Future<void> play({bool restartIfAtEnd = true}) async {
     if (state.book == null) return;
     try {
-      state = state.copyWith(status: AudioPlaybackStatus.playing);
-      _syncMediaSession(forcePosition: true);
+      final shouldRestart = restartIfAtEnd && state.isAtEnd;
+      if (shouldRestart) {
+        await _engine.seek(Duration.zero);
+        final startChapter = _resolveChapter(Duration.zero, state.chapters);
+        state = state.copyWith(
+          position: Duration.zero,
+          activeChapter: startChapter,
+          isCompleted: false,
+          status: AudioPlaybackStatus.playing,
+        );
+        _syncMediaSession(forcePosition: true);
+        unawaited(_syncProgressToServer());
+      } else {
+        state = state.copyWith(
+          status: AudioPlaybackStatus.playing,
+          isCompleted: false,
+        );
+        _syncMediaSession(forcePosition: true);
+      }
       _startPeriodicSync();
       await _engine.play();
     } catch (e) {
@@ -817,7 +864,15 @@ class AudioPlayerNotifier extends Notifier<AudioPlayerState> {
 
     await _engine.seek(clamped);
     final newActive = _resolveChapter(clamped, state.chapters);
-    state = state.copyWith(position: clamped, activeChapter: newActive);
+    final atEnd = state.duration > Duration.zero && clamped >= state.duration;
+    state = state.copyWith(
+      position: clamped,
+      activeChapter: newActive,
+      isCompleted: atEnd ? state.isCompleted : false,
+      status: (!atEnd && state.status == AudioPlaybackStatus.completed)
+          ? AudioPlaybackStatus.paused
+          : state.status,
+    );
     _syncMediaSession(forcePosition: true);
     await _syncProgressToServer();
   }
