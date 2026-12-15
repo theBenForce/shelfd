@@ -1,3 +1,10 @@
+## [1.42.1](https://github.com/theBenForce/shelfd/compare/v1.42.0...v1.42.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **reader:** lock fixed-layout page scrolling and restart playback from beginning at end ([#130](https://github.com/theBenForce/shelfd/issues/130)) ([c643797](https://github.com/theBenForce/shelfd/commit/c6437971f99c0d1b4942e3e77f552db7aea8d41d))
+
 # [1.42.0](https://github.com/theBenForce/shelfd/compare/v1.41.1...v1.42.0) (2026-12-02)
 
 
