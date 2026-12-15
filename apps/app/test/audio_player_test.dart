@@ -18,6 +18,7 @@ class MockApiService extends ApiService {
 
   List<AudioChapter> mockChapters = [];
   AudiobookProgress? mockProgress;
+  final Map<String, AudiobookProgress> mockProgressByBook = {};
   bool saveProgressCalled = false;
   bool deleteProgressCalled = false;
 
@@ -28,6 +29,9 @@ class MockApiService extends ApiService {
 
   @override
   Future<AudiobookProgress> getAudiobookProgress(String bookId) async {
+    if (mockProgressByBook.containsKey(bookId)) {
+      return mockProgressByBook[bookId]!;
+    }
     if (mockProgress != null) return mockProgress!;
     throw Exception('Not found');
   }
@@ -46,6 +50,7 @@ class MockApiService extends ApiService {
       speed: speed,
       isCompleted: isCompleted,
     );
+    mockProgressByBook[bookId] = progress;
     mockProgress = progress;
     return progress;
   }
@@ -53,6 +58,7 @@ class MockApiService extends ApiService {
   @override
   Future<void> deleteAudiobookProgress(String bookId) async {
     deleteProgressCalled = true;
+    mockProgressByBook.remove(bookId);
     mockProgress = null;
   }
 
@@ -404,6 +410,217 @@ void main() {
       expect(state.sleepTimerOption, SleepTimerOption.none);
       expect(state.sleepTimerRemaining, isNull);
       expect(state.volume, 1.0);
+    });
+
+    test('AudioPlayerState.isPositionAtEnd and isAtEnd handle normal and short durations', () {
+      expect(
+        AudioPlayerState.isPositionAtEnd(const Duration(seconds: 3598), const Duration(seconds: 3600)),
+        isTrue,
+      );
+      expect(
+        AudioPlayerState.isPositionAtEnd(const Duration(seconds: 3590), const Duration(seconds: 3600)),
+        isFalse,
+      );
+      expect(
+        AudioPlayerState.isPositionAtEnd(const Duration(milliseconds: 9600), const Duration(seconds: 10)),
+        isTrue,
+      );
+      expect(
+        AudioPlayerState.isPositionAtEnd(const Duration(seconds: 9), const Duration(seconds: 10)),
+        isFalse,
+      );
+      expect(
+        AudioPlayerState.isPositionAtEnd(const Duration(seconds: 10), Duration.zero),
+        isFalse,
+      );
+
+      expect(
+        const AudioPlayerState(status: AudioPlaybackStatus.completed).isAtEnd,
+        isTrue,
+      );
+      expect(
+        const AudioPlayerState(status: AudioPlaybackStatus.paused, isCompleted: true).isAtEnd,
+        isTrue,
+      );
+      expect(
+        const AudioPlayerState(
+          status: AudioPlaybackStatus.paused,
+          position: Duration(seconds: 500),
+          duration: Duration(seconds: 3600),
+        ).isAtEnd,
+        isFalse,
+      );
+    });
+
+    test('play and togglePlayPause after completion rewind to start, clear isCompleted, and sync progress', () async {
+      final notifier = container.read(audioPlayerProvider.notifier);
+      await notifier.loadBook(testBook);
+
+      // Simulate playback reaching the end
+      await notifier.seek(const Duration(milliseconds: 3599850));
+      await notifier.play(restartIfAtEnd: false);
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+
+      var state = container.read(audioPlayerProvider);
+      expect(state.status, AudioPlaybackStatus.completed);
+      expect(state.isCompleted, isTrue);
+      expect(state.position, const Duration(seconds: 3600));
+      expect(state.isAtEnd, isTrue);
+
+      apiService.saveProgressCalled = false;
+
+      // Pressing play/pause again should restart from 0:00
+      await notifier.togglePlayPause();
+      await Future<void>.delayed(Duration.zero);
+      state = container.read(audioPlayerProvider);
+
+      expect(state.isPlaying, isTrue);
+      expect(state.isCompleted, isFalse);
+      expect(state.position, lessThan(const Duration(seconds: 1)));
+      expect(state.activeChapter?.id, 'c1');
+      expect(apiService.saveProgressCalled, isTrue);
+      expect(apiService.mockProgress?.positionSeconds, 0.0);
+      expect(apiService.mockProgress?.isCompleted, isFalse);
+
+      await notifier.pause();
+    });
+
+    test('loadBook with autoPlay: true restarts from 0:00 when saved progress is completed or near end', () async {
+      apiService.mockProgress = AudiobookProgress(
+        bookId: 'b1',
+        positionSeconds: 3600.0,
+        speed: 1.0,
+        isCompleted: true,
+      );
+      final notifier = container.read(audioPlayerProvider.notifier);
+
+      await notifier.loadBook(testBook, autoPlay: true);
+      await Future<void>.delayed(Duration.zero);
+      var state = container.read(audioPlayerProvider);
+
+      expect(state.isPlaying, isTrue);
+      expect(state.isCompleted, isFalse);
+      expect(state.position, lessThan(const Duration(seconds: 1)));
+      expect(state.activeChapter?.id, 'c1');
+      expect(apiService.mockProgress?.positionSeconds, 0.0);
+      expect(apiService.mockProgress?.isCompleted, isFalse);
+
+      await notifier.stop();
+
+      // Now test near-end position without isCompleted flag
+      apiService.mockProgress = AudiobookProgress(
+        bookId: 'b1',
+        positionSeconds: 3599.0,
+        speed: 1.0,
+        isCompleted: false,
+      );
+      await notifier.loadBook(testBook, autoPlay: true);
+      state = container.read(audioPlayerProvider);
+
+      expect(state.isPlaying, isTrue);
+      expect(state.isCompleted, isFalse);
+      expect(state.position, lessThan(const Duration(seconds: 1)));
+
+      await notifier.pause();
+    });
+
+    test('loadBook with autoPlay: false preserves completed state until user presses play', () async {
+      apiService.mockProgress = AudiobookProgress(
+        bookId: 'b1',
+        positionSeconds: 3600.0,
+        speed: 1.0,
+        isCompleted: true,
+      );
+      final notifier = container.read(audioPlayerProvider.notifier);
+
+      await notifier.loadBook(testBook, autoPlay: false);
+      var state = container.read(audioPlayerProvider);
+
+      expect(state.status, AudioPlaybackStatus.completed);
+      expect(state.isCompleted, isTrue);
+      expect(state.position, const Duration(seconds: 3600));
+      expect(apiService.saveProgressCalled, isFalse);
+
+      await notifier.play();
+      await Future<void>.delayed(Duration.zero);
+      state = container.read(audioPlayerProvider);
+      expect(state.isPlaying, isTrue);
+      expect(state.isCompleted, isFalse);
+      expect(state.position, lessThan(const Duration(seconds: 1)));
+      expect(apiService.mockProgress?.positionSeconds, 0.0);
+      expect(apiService.mockProgress?.isCompleted, isFalse);
+
+      await notifier.pause();
+    });
+
+    test('seek back from end clears isCompleted and transitions completed to paused', () async {
+      apiService.mockProgress = AudiobookProgress(
+        bookId: 'b1',
+        positionSeconds: 3600.0,
+        speed: 1.0,
+        isCompleted: true,
+      );
+      final notifier = container.read(audioPlayerProvider.notifier);
+
+      await notifier.loadBook(testBook, autoPlay: false);
+      expect(container.read(audioPlayerProvider).status, AudioPlaybackStatus.completed);
+
+      await notifier.seek(const Duration(seconds: 1500));
+      var state = container.read(audioPlayerProvider);
+      expect(state.status, AudioPlaybackStatus.paused);
+      expect(state.isCompleted, isFalse);
+      expect(state.position, const Duration(seconds: 1500));
+
+      await notifier.play();
+      state = container.read(audioPlayerProvider);
+      expect(state.isPlaying, isTrue);
+      expect(state.position, greaterThanOrEqualTo(const Duration(seconds: 1500)));
+
+      await notifier.pause();
+    });
+
+    test('play with restartIfAtEnd: false keeps explicit position near the end', () async {
+      final notifier = container.read(audioPlayerProvider.notifier);
+      await notifier.loadBook(testBook);
+      await notifier.seek(const Duration(seconds: 3599));
+
+      await notifier.play(restartIfAtEnd: false);
+      final state = container.read(audioPlayerProvider);
+      expect(state.isPlaying, isTrue);
+      expect(state.position, greaterThanOrEqualTo(const Duration(seconds: 3599)));
+
+      await notifier.pause();
+    });
+
+    test('loading a new uncompleted book after a completed book clears isCompleted', () async {
+      apiService.mockProgressByBook['b1'] = AudiobookProgress(
+        bookId: 'b1',
+        positionSeconds: 3600.0,
+        speed: 1.0,
+        isCompleted: true,
+      );
+      final notifier = container.read(audioPlayerProvider.notifier);
+      await notifier.loadBook(testBook, autoPlay: false);
+      expect(container.read(audioPlayerProvider).isCompleted, isTrue);
+
+      apiService.mockProgressByBook['b2'] = AudiobookProgress(
+        bookId: 'b2',
+        positionSeconds: 120.0,
+        speed: 1.0,
+        isCompleted: false,
+      );
+      const book2 = Book(
+        id: 'b2',
+        title: 'Dune Messiah',
+        bookType: 'audiobook',
+        durationSeconds: 3600.0,
+      );
+      await notifier.loadBook(book2, autoPlay: false);
+      final state = container.read(audioPlayerProvider);
+      expect(state.book?.id, 'b2');
+      expect(state.status, AudioPlaybackStatus.ready);
+      expect(state.isCompleted, isFalse);
+      expect(state.position, const Duration(seconds: 120));
     });
   });
 
