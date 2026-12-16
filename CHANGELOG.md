@@ -1,3 +1,10 @@
+# [1.43.0](https://github.com/theBenForce/shelfd/compare/v1.42.1...v1.43.0) (2026-12-16)
+
+
+### Features
+
+* **readalong:** regenerate word highlight metadata from narration audio ([#131](https://github.com/theBenForce/shelfd/issues/131)) ([f0c69c2](https://github.com/theBenForce/shelfd/commit/f0c69c2aed78347f10bab9b1abbd0760259e4ba0))
+
 ## [1.42.1](https://github.com/theBenForce/shelfd/compare/v1.42.0...v1.42.1) (2026-12-15)
 
 
