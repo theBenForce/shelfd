@@ -4,14 +4,34 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"log/slog"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
 
 	"github.com/shelfd/shelfd/internal/api"
+	"github.com/shelfd/shelfd/internal/config"
+	"github.com/shelfd/shelfd/internal/database"
+	"github.com/shelfd/shelfd/internal/events"
+	"github.com/shelfd/shelfd/internal/jobs"
+	"github.com/shelfd/shelfd/internal/readalong"
+	"github.com/shelfd/shelfd/internal/repository"
+	"github.com/shelfd/shelfd/internal/scanner"
+	"github.com/shelfd/shelfd/internal/ulid"
+	"github.com/shelfd/shelfd/internal/worker"
 )
 
 func buildReadalongEPUB(t *testing.T, title, author string) []byte {
@@ -321,6 +341,498 @@ func TestAPI_ReadalongEmbeddedMultiTrackAudioTracks(t *testing.T) {
 	}
 	if raResp.AudioTracks[1].StreamURL != wantTrack1 || raResp.AudioTracks[1].GlobalBegin != 4.0 || raResp.AudioTracks[1].GlobalEnd != 9.0 {
 		t.Errorf("unexpected track[1]: %+v", raResp.AudioTracks[1])
+	}
+}
+
+type blockingStubTranscriber struct {
+	mu        sync.Mutex
+	startedCh chan struct{}
+	releaseCh chan struct{}
+	onceStart sync.Once
+	words     []readalong.TimedWord
+}
+
+func (b *blockingStubTranscriber) Name() string { return "stub" }
+
+func (b *blockingStubTranscriber) Transcribe(ctx context.Context, req readalong.TranscribeRequest) ([]readalong.TimedWord, error) {
+	if b.startedCh != nil {
+		b.onceStart.Do(func() { close(b.startedCh) })
+	}
+	if b.releaseCh != nil {
+		select {
+		case <-b.releaseCh:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]readalong.TimedWord, len(b.words))
+	copy(out, b.words)
+	return out, nil
+}
+
+func writeAPI16kMonoWAV(t *testing.T, durationSec float64) []byte {
+	t.Helper()
+	const sampleRate = 16000
+	const channels = 1
+	const bitsPerSample = 16
+	numSamples := int(math.Round(durationSec * sampleRate))
+	if numSamples < 1 {
+		numSamples = 1
+	}
+	dataSize := uint32(numSamples * channels * (bitsPerSample / 8))
+
+	var buf bytes.Buffer
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(36+dataSize))
+	buf.WriteString("WAVE")
+	buf.WriteString("fmt ")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(channels))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sampleRate))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sampleRate*channels*(bitsPerSample/8)))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(channels*(bitsPerSample/8)))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(bitsPerSample))
+	buf.WriteString("data")
+	_ = binary.Write(&buf, binary.LittleEndian, dataSize)
+	buf.Write(make([]byte, int(dataSize)))
+	return buf.Bytes()
+}
+
+func buildEmbeddedBrokenSMILEPUB(t *testing.T, wavBytes []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+
+	mw, _ := zw.CreateHeader(&zip.FileHeader{Name: "mimetype", Method: zip.Store})
+	_, _ = mw.Write([]byte("application/epub+zip"))
+
+	cw, _ := zw.Create("META-INF/container.xml")
+	_, _ = cw.Write([]byte(`<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`))
+
+	ow, _ := zw.Create("OEBPS/content.opf")
+	_, _ = ow.Write([]byte(`<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:readalong-regen-1</dc:identifier>
+    <dc:title>Broken Read-Along</dc:title>
+    <dc:creator>Test Author</dc:creator>
+    <dc:language>en</dc:language>
+    <meta property="rendition:layout">pre-paginated</meta>
+  </metadata>
+  <manifest>
+    <item id="cov" href="text/cover.xhtml" media-type="application/xhtml+xml" media-overlay="cov_ov"/>
+    <item id="cov_ov" href="smil/cover.smil" media-type="application/smil+xml"/>
+    <item id="p1" href="text/p1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="aud1" href="audio/story.wav" media-type="audio/wav"/>
+  </manifest>
+  <spine>
+    <itemref idref="cov"/>
+    <itemref idref="p1"/>
+  </spine>
+</package>`))
+
+	covW, _ := zw.Create("OEBPS/text/cover.xhtml")
+	_, _ = covW.Write([]byte(`<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Cover</title></head><body><div>Title Cover</div></body></html>`))
+
+	smilW, _ := zw.Create("OEBPS/smil/cover.smil")
+	_, _ = smilW.Write([]byte(`file is protected`))
+
+	p1W, _ := zw.Create("OEBPS/text/p1.xhtml")
+	_, _ = p1W.Write([]byte(`<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Page 1</title></head><body><p>Once upon a time</p></body></html>`))
+
+	audW, _ := zw.Create("OEBPS/audio/story.wav")
+	_, _ = audW.Write(wavBytes)
+
+	_ = zw.Close()
+	return buf.Bytes()
+}
+
+func buildPlainEPUBBytes(t *testing.T, title string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+
+	mw, _ := zw.CreateHeader(&zip.FileHeader{Name: "mimetype", Method: zip.Store})
+	_, _ = mw.Write([]byte("application/epub+zip"))
+
+	cw, _ := zw.Create("META-INF/container.xml")
+	_, _ = cw.Write([]byte(`<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`))
+
+	ow, _ := zw.Create("OEBPS/content.opf")
+	_, _ = ow.Write([]byte(fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:plain-1</dc:identifier>
+    <dc:title>%s</dc:title>
+    <dc:creator>Test Author</dc:creator>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>`, title)))
+
+	chW, _ := zw.Create("OEBPS/text/ch1.xhtml")
+	_, _ = chW.Write([]byte(`<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter 1</title></head><body><p>Once upon a time</p></body></html>`))
+
+	_ = zw.Close()
+	return buf.Bytes()
+}
+
+func setupReadalongRegenRouter(t *testing.T, tr readalong.Transcriber) (http.Handler, repository.StorageEngine, *scanner.Ingester, string, string, string, func()) {
+	t.Helper()
+	dataDir := t.TempDir()
+	libDir := t.TempDir()
+
+	db, err := database.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("failed to open sqlite: %v", err)
+	}
+	if err := database.RunMigrations(context.Background(), db); err != nil {
+		t.Fatalf("failed to run migrations: %v", err)
+	}
+	repo := repository.NewSQLiteStorageEngine(db)
+
+	pw := "admin-secret-123"
+	hash, _ := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.MinCost)
+	user := &repository.User{Username: "admin", PasswordHash: string(hash)}
+	if err := repo.CreateUser(context.Background(), user); err != nil {
+		t.Fatalf("CreateUser failed: %v", err)
+	}
+
+	ingester := scanner.NewIngester(repo, libDir, dataDir)
+	sc := scanner.NewScanner(libDir)
+	hub := events.NewHub()
+	jm := jobs.NewManager(hub)
+	uploadWorker := worker.NewUploadWorker(repo, ingester, nil, worker.UploadWorkerConfig{Hub: hub})
+
+	var svc *readalong.Service
+	if tr != nil {
+		svc = readalong.NewServiceWithTranscriber(tr, config.AIConfig{}, dataDir, slog.Default())
+	}
+
+	handler := api.NewRouter(api.RouterConfig{
+		Repo:             repo,
+		Ingester:         ingester,
+		Scanner:          sc,
+		UploadWorker:     uploadWorker,
+		Hub:              hub,
+		JobManager:       jm,
+		ReadalongService: svc,
+		DataDir:          dataDir,
+		LibraryDir:       libDir,
+		JWTSecret:        "test-jwt-secret-readalong-123456",
+		DefaultUsername:  "admin",
+		Logger:           slog.Default(),
+	})
+
+	loginBody := `{"username":"admin","password":"` + pw + `"}`
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(loginBody))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginRec := httptest.NewRecorder()
+	handler.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login failed: %d %s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(loginRec.Body.Bytes(), &loginResp)
+
+	cleanup := func() {
+		db.Close()
+		repo.Close()
+	}
+	return handler, repo, ingester, dataDir, libDir, loginResp.Token, cleanup
+}
+
+func TestAPI_RegenerateReadalong_EmbeddedAudioAndDeduplication(t *testing.T) {
+	startedCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	tr := &blockingStubTranscriber{
+		startedCh: startedCh,
+		releaseCh: releaseCh,
+		words: []readalong.TimedWord{
+			{Text: "Once", Begin: 0.4, End: 0.8},
+			{Text: "upon", Begin: 0.8, End: 1.2},
+			{Text: "a", Begin: 1.2, End: 1.4},
+			{Text: "time", Begin: 1.4, End: 1.9},
+		},
+	}
+
+	handler, _, ingester, dataDir, libDir, token, cleanup := setupReadalongRegenRouter(t, tr)
+	defer cleanup()
+
+	wavBytes := writeAPI16kMonoWAV(t, 3.0)
+	epubBytes := buildEmbeddedBrokenSMILEPUB(t, wavBytes)
+	epubPath := filepath.Join(libDir, "broken.epub")
+	if err := os.WriteFile(epubPath, epubBytes, 0644); err != nil {
+		t.Fatalf("writing epub: %v", err)
+	}
+
+	ingestedBook, err := ingester.IngestFile(context.Background(), epubPath, "broken.epub")
+	if err != nil {
+		t.Fatalf("IngestFile failed: %v", err)
+	}
+	bookID := ingestedBook.ID
+
+	// GET /api/v1/books/{id} must report has_readalong=true even when DurationSeconds was nil (via embedded audio fallback)
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/books/"+bookID, nil)
+	getReq.Header.Set("Authorization", "Bearer "+token)
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /books/{id} failed: %d %s", getRec.Code, getRec.Body.String())
+	}
+	var detailResp struct {
+		HasReadalong bool `json:"has_readalong"`
+	}
+	_ = json.Unmarshal(getRec.Body.Bytes(), &detailResp)
+	if !detailResp.HasReadalong {
+		t.Errorf("expected GET /books/{id} has_readalong=true for EPUB with embedded audio")
+	}
+
+	// First POST starts async job -> 202 Accepted
+	post1 := httptest.NewRequest(http.MethodPost, "/api/v1/books/"+bookID+"/readalong/regenerate", nil)
+	post1.Header.Set("Authorization", "Bearer "+token)
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, post1)
+	if rec1.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+	var startResp struct {
+		Status string   `json:"status"`
+		Job    jobs.Job `json:"job"`
+	}
+	if err := json.Unmarshal(rec1.Body.Bytes(), &startResp); err != nil {
+		t.Fatalf("unmarshal startResp: %v", err)
+	}
+	if startResp.Status != "started" || startResp.Job.Kind != jobs.KindReadalongSync || startResp.Job.ID == "" {
+		t.Fatalf("unexpected startResp: %+v", startResp)
+	}
+
+	// Wait until background transcriber has entered Transcribe()
+	select {
+	case <-startedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for background readalong job to start")
+	}
+
+	// Duplicate POST while running -> 200 OK with already_running and same job ID
+	post2 := httptest.NewRequest(http.MethodPost, "/api/v1/books/"+bookID+"/readalong/regenerate", nil)
+	post2.Header.Set("Authorization", "Bearer "+token)
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, post2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for duplicate POST, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	var dupResp struct {
+		Status string   `json:"status"`
+		Job    jobs.Job `json:"job"`
+	}
+	_ = json.Unmarshal(rec2.Body.Bytes(), &dupResp)
+	if dupResp.Status != "already_running" || dupResp.Job.ID != startResp.Job.ID {
+		t.Fatalf("expected already_running with same job ID %q, got %+v", startResp.Job.ID, dupResp)
+	}
+
+	// Unblock transcriber and poll GET /api/v1/jobs until completed
+	close(releaseCh)
+	deadline := time.Now().Add(5 * time.Second)
+	var finalJob jobs.Job
+	for time.Now().Before(deadline) {
+		jReq := httptest.NewRequest(http.MethodGet, "/api/v1/jobs", nil)
+		jReq.Header.Set("Authorization", "Bearer "+token)
+		jRec := httptest.NewRecorder()
+		handler.ServeHTTP(jRec, jReq)
+		if jRec.Code == http.StatusOK {
+			var listJobsResp struct {
+				Jobs []jobs.Job `json:"jobs"`
+			}
+			_ = json.Unmarshal(jRec.Body.Bytes(), &listJobsResp)
+			for _, j := range listJobsResp.Jobs {
+				if j.ID == startResp.Job.ID {
+					finalJob = j
+					break
+				}
+			}
+			if finalJob.Status == jobs.StatusCompleted || finalJob.Status == jobs.StatusFailed {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if finalJob.Status != jobs.StatusCompleted {
+		t.Fatalf("expected completed job status, got %+v", finalJob)
+	}
+
+	// Verify backup is in <dataDir>/backups/readalong and libraryDir has NO extra files
+	backupPath := filepath.Join(dataDir, "backups", "readalong", bookID+".orig.epub")
+	if info, statErr := os.Stat(backupPath); statErr != nil || info.Size() == 0 {
+		t.Errorf("expected original backup at %q, err=%v", backupPath, statErr)
+	}
+	libEntries, _ := os.ReadDir(libDir)
+	if len(libEntries) != 1 || libEntries[0].Name() != "broken.epub" {
+		t.Errorf("expected only broken.epub in libraryDir, got %+v", libEntries)
+	}
+
+	// Verify GET /api/v1/books/{id}/readalong now returns repaired word-level segments
+	raReq := httptest.NewRequest(http.MethodGet, "/api/v1/books/"+bookID+"/readalong", nil)
+	raReq.Header.Set("Authorization", "Bearer "+token)
+	raRec := httptest.NewRecorder()
+	handler.ServeHTTP(raRec, raReq)
+	if raRec.Code != http.StatusOK {
+		t.Fatalf("GET /readalong failed: %d %s", raRec.Code, raRec.Body.String())
+	}
+	var raResp api.ReadalongResponse
+	_ = json.Unmarshal(raRec.Body.Bytes(), &raResp)
+	if !raResp.HasMediaOverlays || len(raResp.Segments) != 4 {
+		t.Fatalf("expected HasMediaOverlays=true and 4 segments, got has=%v len=%d", raResp.HasMediaOverlays, len(raResp.Segments))
+	}
+	if raResp.Segments[0].Text != "Once" || raResp.Segments[0].FragmentID != "shelfd_w_1" {
+		t.Errorf("unexpected first segment: %+v", raResp.Segments[0])
+	}
+
+	// Verify GET /api/v1/books/{id}/chapters/2/html contains generated word spans
+	chReq := httptest.NewRequest(http.MethodGet, "/api/v1/books/"+bookID+"/chapters/2/html", nil)
+	chReq.Header.Set("Authorization", "Bearer "+token)
+	chRec := httptest.NewRecorder()
+	handler.ServeHTTP(chRec, chReq)
+	if chRec.Code != http.StatusOK {
+		t.Fatalf("GET /chapters/2/html failed: %d %s", chRec.Code, chRec.Body.String())
+	}
+	htmlBody := chRec.Body.String()
+	if !strings.Contains(htmlBody, `id="shelfd_w_1"`) || !strings.Contains(htmlBody, `data-shelfd-word="true"`) {
+		t.Errorf("expected chapter HTML to include word spans, got:\n%s", htmlBody)
+	}
+}
+
+func TestAPI_RegenerateReadalong_ExternalAudioAndErrorCases(t *testing.T) {
+	tr := &blockingStubTranscriber{
+		words: []readalong.TimedWord{
+			{Text: "Once", Begin: 0.2, End: 0.6},
+			{Text: "upon", Begin: 0.6, End: 1.0},
+			{Text: "a", Begin: 1.0, End: 1.2},
+			{Text: "time", Begin: 1.2, End: 1.7},
+		},
+	}
+
+	handler, repo, ingester, _, libDir, token, cleanup := setupReadalongRegenRouter(t, tr)
+	defer cleanup()
+
+	// 1. 404 unknown book
+	req404 := httptest.NewRequest(http.MethodPost, "/api/v1/books/nonexistent-book/readalong/regenerate", nil)
+	req404.Header.Set("Authorization", "Bearer "+token)
+	rec404 := httptest.NewRecorder()
+	handler.ServeHTTP(rec404, req404)
+	if rec404.Code != http.StatusNotFound {
+		t.Errorf("expected 404 on nonexistent book, got %d", rec404.Code)
+	}
+
+	// Ingest a plain EPUB with NO audio
+	plainPath := filepath.Join(libDir, "plain.epub")
+	_ = os.WriteFile(plainPath, buildPlainEPUBBytes(t, "Plain Book"), 0644)
+	plainBook, err := ingester.IngestFile(context.Background(), plainPath, "plain.epub")
+	if err != nil {
+		t.Fatalf("IngestFile plain epub: %v", err)
+	}
+	bookID := plainBook.ID
+
+	// 2. 400 when book has no audio track
+	req400 := httptest.NewRequest(http.MethodPost, "/api/v1/books/"+bookID+"/readalong/regenerate", nil)
+	req400.Header.Set("Authorization", "Bearer "+token)
+	rec400 := httptest.NewRecorder()
+	handler.ServeHTTP(rec400, req400)
+	if rec400.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 on EPUB without audio, got %d: %s", rec400.Code, rec400.Body.String())
+	}
+
+	// Link external .wav file to book_files and regenerate cleanly
+	extWav := filepath.Join(libDir, "external.wav")
+	_ = os.WriteFile(extWav, writeAPI16kMonoWAV(t, 2.5), 0644)
+	dur := 2.5
+	if err := repo.CreateBookFiles(context.Background(), []*repository.BookFile{{
+		ID:              ulid.New(),
+		BookID:          bookID,
+		FileType:        "audiobook",
+		FilePath:        "external.wav",
+		DurationSeconds: &dur,
+	}}); err != nil {
+		t.Fatalf("CreateBookFiles failed: %v", err)
+	}
+
+	reqExt := httptest.NewRequest(http.MethodPost, "/api/v1/books/"+bookID+"/readalong/regenerate", strings.NewReader(`{"language":"en"}`))
+	reqExt.Header.Set("Authorization", "Bearer "+token)
+	reqExt.Header.Set("Content-Type", "application/json")
+	recExt := httptest.NewRecorder()
+	handler.ServeHTTP(recExt, reqExt)
+	if recExt.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for external audio book, got %d: %s", recExt.Code, recExt.Body.String())
+	}
+	var startExt struct {
+		Job jobs.Job `json:"job"`
+	}
+	_ = json.Unmarshal(recExt.Body.Bytes(), &startExt)
+
+	deadline := time.Now().Add(5 * time.Second)
+	var finalJob jobs.Job
+	for time.Now().Before(deadline) {
+		jReq := httptest.NewRequest(http.MethodGet, "/api/v1/jobs", nil)
+		jReq.Header.Set("Authorization", "Bearer "+token)
+		jRec := httptest.NewRecorder()
+		handler.ServeHTTP(jRec, jReq)
+		if jRec.Code == http.StatusOK {
+			var listJobsResp struct {
+				Jobs []jobs.Job `json:"jobs"`
+			}
+			_ = json.Unmarshal(jRec.Body.Bytes(), &listJobsResp)
+			for _, j := range listJobsResp.Jobs {
+				if j.ID == startExt.Job.ID {
+					finalJob = j
+					break
+				}
+			}
+		}
+		if finalJob.Status == jobs.StatusCompleted || finalJob.Status == jobs.StatusFailed {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if finalJob.Status != jobs.StatusCompleted {
+		t.Fatalf("expected external audio job completed, got %+v", finalJob)
+	}
+
+	// External audio must NOT be duplicated into EPUB archive
+	zr, err := zip.OpenReader(plainPath)
+	if err != nil {
+		t.Fatalf("zip.OpenReader: %v", err)
+	}
+	for _, zf := range zr.File {
+		if strings.HasSuffix(strings.ToLower(zf.Name), ".wav") {
+			t.Errorf("external audio %q must not be embedded into EPUB zip", zf.Name)
+		}
+	}
+	zr.Close()
+
+	// Verify 503 when ReadalongService is nil (unconfigured)
+	h503, _, ing503, _, lib503, tok503, clean503 := setupReadalongRegenRouter(t, nil)
+	defer clean503()
+
+	p503 := filepath.Join(lib503, "emb.epub")
+	_ = os.WriteFile(p503, buildEmbeddedBrokenSMILEPUB(t, writeAPI16kMonoWAV(t, 2.0)), 0644)
+	b503, _ := ing503.IngestFile(context.Background(), p503, "emb.epub")
+
+	req503 := httptest.NewRequest(http.MethodPost, "/api/v1/books/"+b503.ID+"/readalong/regenerate", nil)
+	req503.Header.Set("Authorization", "Bearer "+tok503)
+	rec503 := httptest.NewRecorder()
+	h503.ServeHTTP(rec503, req503)
+	if rec503.Code != http.StatusServiceUnavailable {
+		t.Errorf("expected 503 when ReadalongService is nil, got %d: %s", rec503.Code, rec503.Body.String())
 	}
 }
 

@@ -83,6 +83,21 @@ ai:
   #   base_url: "https://api.openai.com/v1"
   #   api_key: "sk-..."
   #   model: "gpt-4o-mini"
+  #
+  # Audio Transcription for Read-Along Word Highlights (default: "auto"):
+  # "auto" uses ai.transcription.base_url if set, else bundled whisper-cli if installed,
+  # else OpenAI Whisper when an OpenAI API key is configured.
+  # transcription:
+  #   provider: "auto"           # "auto", "whisper_cpp", or "openai"
+  #   base_url: ""               # e.g. "https://api.openai.com/v1" or local Whisper HTTP server
+  #   api_key: ""
+  #   model: ""                  # "base" for whisper_cpp, "whisper-1" for openai
+  #   language: ""               # optional ISO-639-1 language hint, e.g. "en"
+  #   timeout_seconds: 600
+  #   binary_path: ""            # optional override for whisper-cli binary path
+  #   models_dir: ""             # defaults to <data_dir>/models
+  #   threads: 0                 # 0 = automatic CPU threads
+  #   ffmpeg_path: ""            # optional override for ffmpeg binary path
 
 mcp:
   # Model Context Protocol (MCP) server integration for AI agents (Cursor, Claude Desktop)

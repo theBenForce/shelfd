@@ -5,6 +5,7 @@ class BackgroundJobKind {
   static const String libraryScan = 'library_scan';
   static const String aiIndexing = 'ai_indexing';
   static const String uploadIngest = 'upload_ingest';
+  static const String readalongSync = 'readalong_sync';
 }
 
 class BackgroundJob {
@@ -93,6 +94,8 @@ class BackgroundJob {
         return 'AI Indexing';
       case BackgroundJobKind.uploadIngest:
         return 'Upload';
+      case BackgroundJobKind.readalongSync:
+        return 'Read-Along Sync';
       default:
         return 'Task';
     }

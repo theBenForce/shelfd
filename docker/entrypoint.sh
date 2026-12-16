@@ -26,7 +26,7 @@ if [ "$(id -u)" = '0' ]; then
     fi
 
     # Ensure internal data directories exist and are owned by shelfd
-    mkdir -p /data/covers /data/plugins
+    mkdir -p /data/covers /data/plugins /data/models /data/backups
     if [ -d "/usr/share/shelfd/builtin-plugins" ]; then
         for pdir in /usr/share/shelfd/builtin-plugins/*; do
             [ -d "$pdir" ] || continue

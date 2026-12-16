@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -26,6 +27,7 @@ import (
 	"github.com/shelfd/shelfd/internal/events"
 	"github.com/shelfd/shelfd/internal/jobs"
 	"github.com/shelfd/shelfd/internal/pdf"
+	"github.com/shelfd/shelfd/internal/readalong"
 	"github.com/shelfd/shelfd/internal/repository"
 	"github.com/shelfd/shelfd/internal/scanner"
 	"github.com/shelfd/shelfd/internal/ulid"
@@ -33,19 +35,22 @@ import (
 )
 
 type BookHandler struct {
-	repo           repository.StorageEngine
-	ingester       *scanner.Ingester
-	worker         *worker.Worker
-	uploadWorker   *worker.UploadWorker
-	aiClient       ai.Client
-	toolInvoker    ai.ToolInvoker
-	pdfParser      scanner.PDFParser
-	jobManager     *jobs.Manager
-	maxUploadBytes int64
-	dataDir        string
-	libraryDir     string
-	hub            *events.Hub
-	logger         *slog.Logger
+	repo             repository.StorageEngine
+	ingester         *scanner.Ingester
+	worker           *worker.Worker
+	uploadWorker     *worker.UploadWorker
+	aiClient         ai.Client
+	toolInvoker      ai.ToolInvoker
+	pdfParser        scanner.PDFParser
+	jobManager       *jobs.Manager
+	readalongService *readalong.Service
+	readalongMu      sync.Mutex
+	activeReadalong  map[string]string
+	maxUploadBytes   int64
+	dataDir          string
+	libraryDir       string
+	hub              *events.Hub
+	logger           *slog.Logger
 }
 
 // SetToolInvoker sets the in-process tool invoker for agentic book chat.
@@ -68,6 +73,11 @@ func (h *BookHandler) SetPDFParser(p scanner.PDFParser) {
 // SetJobManager wires the unified background job manager for asynchronous PDF reparses.
 func (h *BookHandler) SetJobManager(jm *jobs.Manager) {
 	h.jobManager = jm
+}
+
+// SetReadalongService configures the read-along transcription and highlight regeneration service.
+func (h *BookHandler) SetReadalongService(svc *readalong.Service) {
+	h.readalongService = svc
 }
 
 func (h *BookHandler) effectiveMaxUploadBytes() int64 {
@@ -531,6 +541,22 @@ func (h *BookHandler) GetBook(w http.ResponseWriter, r *http.Request) {
 	files, _ := h.repo.GetBookFilesByBookID(r.Context(), book.ID)
 	audioChapters, _ := h.repo.GetAudioChaptersByBookID(r.Context(), book.ID)
 	hasReadalong, durationSeconds := resolveReadalongStatus(r.Context(), h.repo, book, files)
+	if !hasReadalong && book.BookType != "audiobook" && book.Layout != "pdf" {
+		if epubPath := h.resolveBookEPUBPath(book, files); epubPath != "" {
+			if epubReader, oErr := epub.Open(epubPath); oErr == nil {
+				if epubReader.HasEmbeddedAudio() {
+					hasReadalong = true
+					if durationSeconds == nil {
+						if parsed, pErr := epubReader.ParseBook(); pErr == nil && parsed != nil && parsed.MediaDurationSeconds != nil {
+							d := *parsed.MediaDurationSeconds
+							durationSeconds = &d
+						}
+					}
+				}
+				epubReader.Close()
+			}
+		}
+	}
 	hasPDF, textLayerStatus := resolvePDFFields(book, files)
 
 	userID := ""
@@ -751,6 +777,29 @@ func (h *BookHandler) resolveBookFilePath(b *repository.Book) string {
 		return ""
 	}
 	return resolveStoredPath(h.libraryDir, h.dataDir, b.FilePath)
+}
+
+func (h *BookHandler) resolveBookEPUBPath(b *repository.Book, files []*repository.BookFile) string {
+	if b == nil {
+		return ""
+	}
+	if p := h.resolveBookFilePath(b); p != "" && strings.HasSuffix(strings.ToLower(p), ".epub") {
+		return p
+	}
+	if files == nil && h.repo != nil {
+		files, _ = h.repo.GetBookFilesByBookID(context.Background(), b.ID)
+	}
+	for _, f := range files {
+		if f == nil {
+			continue
+		}
+		if f.FileType == "epub" || strings.HasSuffix(strings.ToLower(f.FilePath), ".epub") {
+			if p := resolveStoredPath(h.libraryDir, h.dataDir, f.FilePath); p != "" {
+				return p
+			}
+		}
+	}
+	return ""
 }
 
 func sanitizeDownloadFilename(name string) string {
@@ -1496,7 +1545,7 @@ func (h *BookHandler) GetChapterHTML(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	epubPath := h.resolveBookFilePath(book)
+	epubPath := h.resolveBookEPUBPath(book, nil)
 	if epubPath == "" {
 		writeJSONError(w, http.StatusNotFound, "Book file not found on disk")
 		return
@@ -2483,7 +2532,7 @@ func (h *BookHandler) buildReadalongResponse(ctx context.Context, book *reposito
 	}
 
 	// 1. Attempt to extract SMIL Media Overlays from the EPUB archive if available
-	if epubPath := h.resolveBookFilePath(book); epubPath != "" && strings.HasSuffix(strings.ToLower(epubPath), ".epub") {
+	if epubPath := h.resolveBookEPUBPath(book, files); epubPath != "" {
 		if reader, err := epub.Open(epubPath); err == nil {
 			if manifest, mErr := reader.ExtractMediaOverlays(); mErr == nil && manifest != nil {
 				if manifest.ActiveClass != "" {

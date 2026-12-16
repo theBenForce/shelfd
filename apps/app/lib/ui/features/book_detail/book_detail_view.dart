@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import '../../../data/models/background_job.dart';
 import '../../../data/models/book.dart';
 import '../../../data/models/book_chat.dart';
 import '../../../data/models/bookmark.dart';
@@ -14,6 +15,7 @@ import '../../core/shared_layout.dart';
 import '../../core/theme.dart';
 import '../../core/tokens.dart';
 import '../../core/typography.dart';
+import '../../state/background_jobs_provider.dart';
 import '../../state/providers.dart';
 import '../plugins/plugin_action_runner.dart';
 import '../recap/previously_on_sheet.dart';
@@ -33,6 +35,7 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
   int _selectedTabIndex = 0;
   String _annotationFilter = 'all'; // 'all', 'highlights', 'bookmarks'
   bool _isDownloading = false;
+  bool _isStartingReadalongSync = false;
   final Set<String> _busyFileIds = <String>{};
   final TextEditingController _chatController = TextEditingController();
   final ScrollController _chatScrollController = ScrollController();
@@ -828,6 +831,53 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
     final colors = ShelfdColors.of(context);
     final detailState = ref.watch(bookDetailProvider(widget.bookId));
     ref.watch(pluginsProvider);
+
+    ref.listen<BackgroundJobsState>(backgroundJobsProvider, (previous, next) {
+      if (!mounted) return;
+      BackgroundJob? prevForBook;
+      if (previous != null) {
+        for (final j in previous.jobs) {
+          if (j.kind == BackgroundJobKind.readalongSync &&
+              j.metadata?['book_id']?.toString() == widget.bookId) {
+            prevForBook = j;
+            break;
+          }
+        }
+      }
+      BackgroundJob? nextForBook;
+      for (final j in next.jobs) {
+        if (j.kind == BackgroundJobKind.readalongSync &&
+            j.metadata?['book_id']?.toString() == widget.bookId) {
+          nextForBook = j;
+          break;
+        }
+      }
+      if (prevForBook != null &&
+          prevForBook.isActive &&
+          nextForBook != null &&
+          nextForBook.isFinished) {
+        if (nextForBook.isCompleted) {
+          ref.read(bookDetailProvider(widget.bookId).notifier).loadBook();
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                nextForBook.message?.trim().isNotEmpty == true
+                    ? nextForBook.message!.trim()
+                    : 'Read-along word highlights updated.',
+              ),
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+        } else if (nextForBook.isFailed) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(nextForBook.displayStatusMessage),
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+        }
+      }
+    });
     final horizontalPad = Responsive.horizontalPadding(context);
     final isDesktop = Responsive.isDesktop(context);
 
@@ -1458,6 +1508,61 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
               onPressed: () => showEditBookMetadataModal(context, book),
             ),
           ),
+          if (book.canReadAlong) ...[
+            const SizedBox(height: AppTokens.space8),
+            Consumer(
+              builder: (context, ref, _) {
+                final activeSyncJob = ref.watch(
+                  backgroundJobsProvider.select(
+                    (s) => s.activeReadalongSyncForBook(book.id),
+                  ),
+                );
+                final isBusy = activeSyncJob != null || _isStartingReadalongSync;
+                final pct = activeSyncJob != null && !activeSyncJob.isIndeterminate
+                    ? (activeSyncJob.progressFraction * 100).round()
+                    : 0;
+                final labelText = isBusy
+                    ? (pct > 0
+                        ? 'Syncing Highlights ($pct%)'
+                        : 'Syncing Highlights...')
+                    : 'Regenerate Word Highlights';
+
+                return SizedBox(
+                  width: double.infinity,
+                  height: AppTokens.minTouchTarget,
+                  child: OutlinedButton.icon(
+                    key: const Key('regenerate_readalong_button'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: colors.secondaryInk,
+                      side: BorderSide(color: colors.subtleBorder),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(AppTokens.radiusMd),
+                      ),
+                    ),
+                    icon: isBusy
+                        ? SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: colors.accentPrimary,
+                            ),
+                          )
+                        : const Icon(Icons.graphic_eq_rounded, size: 20),
+                    label: Text(
+                      labelText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    onPressed: isBusy
+                        ? null
+                        : () => _confirmRegenerateReadalong(context, book),
+                  ),
+                );
+              },
+            ),
+          ],
           const SizedBox(height: AppTokens.space20),
           Divider(height: 1, color: colors.subtleBorder),
           const SizedBox(height: AppTokens.space16),
@@ -2977,5 +3082,72 @@ class _BookDetailViewState extends ConsumerState<BookDetailView> {
         );
       },
     );
+  }
+
+  Future<void> _confirmRegenerateReadalong(BuildContext context, Book book) async {
+    final colors = ShelfdColors.of(context);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const Key('regenerate_readalong_dialog'),
+        backgroundColor: colors.surface,
+        title: Text(
+          'Regenerate Word Highlights',
+          style: AppTypography.titleSerif(
+            fontSize: 18,
+            fontWeight: FontWeight.w600,
+            color: colors.ink,
+          ),
+        ),
+        content: Text(
+          'Shelfd will analyze the narration audio, generate word-level timestamps, update the EPUB in place, and save an original backup on the server.',
+          style: TextStyle(color: colors.secondaryInk, height: 1.4),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const Key('confirm_regenerate_readalong_button'),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Regenerate'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _isStartingReadalongSync = true);
+    try {
+      final repo = ref.read(bookRepositoryProvider);
+      final job = await repo.regenerateReadalongHighlights(book.id);
+      if (!mounted) return;
+      if (job != null) {
+        ref.read(backgroundJobsProvider.notifier).upsertJob(job);
+      } else {
+        await ref.read(backgroundJobsProvider.notifier).loadJobs();
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Regenerating word highlights in the background...'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Failed to start word highlight sync: $e'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isStartingReadalongSync = false);
+      }
+    }
   }
 }

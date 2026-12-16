@@ -28,6 +28,7 @@ import (
 	"github.com/shelfd/shelfd/internal/mcp"
 	"github.com/shelfd/shelfd/internal/pdf"
 	"github.com/shelfd/shelfd/internal/plugins"
+	"github.com/shelfd/shelfd/internal/readalong"
 	"github.com/shelfd/shelfd/internal/repository"
 	"github.com/shelfd/shelfd/internal/scanner"
 	"github.com/shelfd/shelfd/internal/taxonomy"
@@ -332,29 +333,33 @@ func main() {
 		logger.Info("Chromecast CastV2 manager enabled", "static_devices", len(staticDevs))
 	}
 
+	// Read-along highlight regeneration service
+	readalongService := readalong.NewService(cfg.AI, cfg.Storage.DataDir, logger)
+
 	// REST API Router
 	apiRouter := api.NewRouter(api.RouterConfig{
-		Repo:            repo,
-		Ingester:        ingester,
-		Scanner:         scannerInst,
-		Worker:          chapterWorker,
-		UploadWorker:    uploadWorker,
-		AIClient:        aiClient,
-		ToolInvoker:     toolExecutor,
-		PluginHost:      pluginHost,
-		CastManager:     castManager,
-		Hub:             eventHub,
-		JobManager:      jobManager,
-		DataDir:         cfg.Storage.DataDir,
-		LibraryDir:      cfg.Storage.LibraryDir,
-		MaxUploadBytes:  cfg.Storage.ResolvedMaxUploadBytes(),
-		PDFParser:       pdfRunner,
-		JWTSecret:       cfg.Server.JWTSecret,
-		Host:            cfg.Server.Host,
-		Port:            cfg.Server.Port,
-		Version:         Version,
-		DefaultUsername: cfg.Auth.AdminUsername,
-		Logger:          logger,
+		Repo:             repo,
+		Ingester:         ingester,
+		Scanner:          scannerInst,
+		Worker:           chapterWorker,
+		UploadWorker:     uploadWorker,
+		AIClient:         aiClient,
+		ToolInvoker:      toolExecutor,
+		PluginHost:       pluginHost,
+		CastManager:      castManager,
+		Hub:              eventHub,
+		JobManager:       jobManager,
+		ReadalongService: readalongService,
+		DataDir:          cfg.Storage.DataDir,
+		LibraryDir:       cfg.Storage.LibraryDir,
+		MaxUploadBytes:   cfg.Storage.ResolvedMaxUploadBytes(),
+		PDFParser:        pdfRunner,
+		JWTSecret:        cfg.Server.JWTSecret,
+		Host:             cfg.Server.Host,
+		Port:             cfg.Server.Port,
+		Version:          Version,
+		DefaultUsername:  cfg.Auth.AdminUsername,
+		Logger:           logger,
 	})
 	mux.Handle("/api/v1/", apiRouter)
 	logger.Info("REST API enabled at /api/v1/")
