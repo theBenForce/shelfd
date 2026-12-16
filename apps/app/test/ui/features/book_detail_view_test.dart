@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shelf/data/models/author.dart';
+import 'package:shelf/data/models/background_job.dart';
 import 'package:shelf/data/models/book.dart';
 import 'package:shelf/data/models/book_chat.dart';
 import 'package:shelf/data/models/bookmark.dart';
@@ -17,6 +18,7 @@ import 'package:shelf/data/services/storage_service.dart';
 import 'package:shelf/ui/core/shared_layout.dart';
 import 'package:shelf/ui/core/theme.dart';
 import 'package:shelf/ui/features/book_detail/book_detail_view.dart';
+import 'package:shelf/ui/state/background_jobs_provider.dart';
 import 'package:shelf/ui/state/providers.dart';
 
 void main() {
@@ -786,11 +788,150 @@ void main() {
       await tester.pumpAndSettle();
     }
   });
+
+  testWidgets('hides Regenerate Word Highlights button for non-readalong books', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final prefs = await SharedPreferences.getInstance();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          sharedPreferencesProvider.overrideWithValue(prefs),
+          bookDetailProvider('book-42').overrideWith(() => _MockBookDetailNotifier(testBook)),
+          backgroundJobsProvider.overrideWith(() => _MockBackgroundJobsNotifier()),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.buildTheme(ReadingThemeMode.bone),
+          home: const BookDetailView(bookId: 'book-42'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('edit_metadata_sidebar_button')), findsOneWidget);
+    expect(find.byKey(const Key('regenerate_readalong_button')), findsNothing);
+  });
+
+  testWidgets('shows Regenerate Word Highlights button for read-along books, opens dialog, triggers sync, and reloads on completion', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final prefs = await SharedPreferences.getInstance();
+    final mockRepo = _MockBookRepository(prefs);
+    final mockDetail = _MockBookDetailNotifier(
+      testBook.copyWith(hasReadalong: true, durationSeconds: 120.0),
+      mockRepo: mockRepo,
+    );
+    final mockJobs = _MockBackgroundJobsNotifier();
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          sharedPreferencesProvider.overrideWithValue(prefs),
+          bookRepositoryProvider.overrideWithValue(mockRepo),
+          bookDetailProvider('book-42').overrideWith(() => mockDetail),
+          backgroundJobsProvider.overrideWith(() => mockJobs),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.buildTheme(ReadingThemeMode.bone),
+          home: const BookDetailView(bookId: 'book-42'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final btnFinder = find.byKey(const Key('regenerate_readalong_button'));
+    expect(btnFinder, findsOneWidget);
+    expect(find.text('Regenerate Word Highlights'), findsOneWidget);
+
+    await tester.ensureVisible(btnFinder);
+    await tester.tap(btnFinder);
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('regenerate_readalong_dialog')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('confirm_regenerate_readalong_button')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(mockRepo.regenerateReadalongCalledWith, 'book-42');
+    final btnWidget = tester.widget<OutlinedButton>(btnFinder);
+    expect(btnWidget.onPressed, isNull);
+    expect(find.text('Syncing Highlights...'), findsOneWidget);
+
+    // Simulate SSE completion event -> should call loadBook() on BookDetailNotifier
+    mockJobs.upsertJob(
+      const BackgroundJob(
+        id: 'job-sync-42',
+        kind: BackgroundJobKind.readalongSync,
+        title: 'Regenerating highlights: The Left Hand of Darkness',
+        status: 'completed',
+        current: 100,
+        total: 100,
+        itemProgressPct: 100.0,
+        message: 'Updated 200 word highlights',
+        metadata: {'book_id': 'book-42'},
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(mockDetail.loadBookCalls, 1);
+    expect(find.text('Regenerate Word Highlights'), findsOneWidget);
+  });
+
+  testWidgets('renders disabled progress state when readalongSync job is running for book', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final prefs = await SharedPreferences.getInstance();
+    final runningJob = const BackgroundJob(
+      id: 'job-sync-running',
+      kind: BackgroundJobKind.readalongSync,
+      title: 'Regenerating highlights: The Left Hand of Darkness',
+      status: 'running',
+      current: 42,
+      total: 100,
+      itemProgressPct: 42.0,
+      metadata: {'book_id': 'book-42'},
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          sharedPreferencesProvider.overrideWithValue(prefs),
+          bookDetailProvider('book-42').overrideWith(
+            () => _MockBookDetailNotifier(
+              testBook.copyWith(hasReadalong: true, durationSeconds: 120.0),
+            ),
+          ),
+          backgroundJobsProvider.overrideWith(
+            () => _MockBackgroundJobsNotifier(BackgroundJobsState(jobs: [runningJob])),
+          ),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.buildTheme(ReadingThemeMode.bone),
+          home: const BookDetailView(bookId: 'book-42'),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    final btnFinder = find.byKey(const Key('regenerate_readalong_button'));
+    expect(btnFinder, findsOneWidget);
+    final btnWidget = tester.widget<OutlinedButton>(btnFinder);
+    expect(btnWidget.onPressed, isNull);
+    expect(find.text('Syncing Highlights (42%)'), findsOneWidget);
+  });
 }
 
 class _MockBookRepository extends BookRepository {
   String? downloadEpubCalledWith;
   String? downloadMarkdownCalledWith;
+  String? regenerateReadalongCalledWith;
   (String, String)? downloadBookFileCalledWith;
   (String, String)? deleteBookFileCalledWith;
 
@@ -799,6 +940,23 @@ class _MockBookRepository extends BookRepository {
           apiService: ApiService(baseUrl: 'http://localhost:8080'),
           storageService: StorageService(prefs),
         );
+
+  @override
+  Future<BackgroundJob?> regenerateReadalongHighlights(
+    String bookId, {
+    String? language,
+  }) async {
+    regenerateReadalongCalledWith = bookId;
+    return BackgroundJob(
+      id: 'job-sync-42',
+      kind: BackgroundJobKind.readalongSync,
+      title: 'Regenerating highlights: The Left Hand of Darkness',
+      status: 'running',
+      current: 0,
+      total: 100,
+      metadata: {'book_id': bookId},
+    );
+  }
 
   @override
   Future<List<int>> downloadBookEpub(String bookId) async {
@@ -875,11 +1033,17 @@ class _MockPluginsNotifier extends PluginsNotifier {
 class _MockBookDetailNotifier extends BookDetailNotifier {
   final Book mockBook;
   final _MockBookRepository? mockRepo;
+  int loadBookCalls = 0;
   _MockBookDetailNotifier(this.mockBook, {this.mockRepo}) : super('book-42');
 
   @override
   BookDetailState build() {
     return BookDetailState(book: mockBook, isLoading: false);
+  }
+
+  @override
+  Future<void> loadBook() async {
+    loadBookCalls++;
   }
 
   @override
@@ -947,5 +1111,16 @@ The book *Superintelligence* addresses critical challenges:
     );
     state = state.copyWith(messages: [userMsg, assistantMsg]);
   }
+}
+
+class _MockBackgroundJobsNotifier extends BackgroundJobsNotifier {
+  final BackgroundJobsState initialState;
+  _MockBackgroundJobsNotifier([this.initialState = const BackgroundJobsState()]);
+
+  @override
+  BackgroundJobsState build() => initialState;
+
+  @override
+  Future<void> loadJobs() async {}
 }
 

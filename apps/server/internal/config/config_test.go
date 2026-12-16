@@ -756,4 +756,148 @@ func TestStorageMaxUploadBytes(t *testing.T) {
 	}
 }
 
+func TestTranscriptionConfig(t *testing.T) {
+	// 1. Defaults
+	def := config.DefaultConfig()
+	if def.AI.Transcription.Provider != "auto" {
+		t.Errorf("expected default transcription provider 'auto', got %q", def.AI.Transcription.Provider)
+	}
+	if def.AI.Transcription.TimeoutSeconds != 600 {
+		t.Errorf("expected default transcription timeout 600s, got %d", def.AI.Transcription.TimeoutSeconds)
+	}
+	if def.AI.Transcription.BaseURL != "" || def.AI.Transcription.APIKey != "" {
+		t.Errorf("expected empty default transcription base_url/api_key, got %+v", def.AI.Transcription)
+	}
+
+	// 2. Auto mode does NOT inherit ollama/openai base_url or api_key from top-level AI
+	autoYAML := `
+ai:
+  provider: "openai"
+  base_url: "http://127.0.0.1:8000/v1"
+  api_key: "sk-chat-only"
+`
+	autoCfg, err := config.Parse([]byte(autoYAML))
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if autoCfg.AI.Transcription.Provider != "auto" {
+		t.Errorf("expected transcription provider auto, got %q", autoCfg.AI.Transcription.Provider)
+	}
+	if autoCfg.AI.Transcription.BaseURL != "" || autoCfg.AI.Transcription.APIKey != "" {
+		t.Errorf("expected auto transcription to not inherit base_url/api_key, got base_url=%q api_key=%q",
+			autoCfg.AI.Transcription.BaseURL, autoCfg.AI.Transcription.APIKey)
+	}
+
+	// 3. Explicit openai provider inherits top-level openai base_url/api_key if unspecified
+	openaiInheritYAML := `
+ai:
+  provider: "openai"
+  base_url: "http://127.0.0.1:8000/v1"
+  api_key: "sk-openai-inherit"
+  transcription:
+    provider: "openai"
+`
+	openaiInheritCfg, err := config.Parse([]byte(openaiInheritYAML))
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if openaiInheritCfg.AI.Transcription.BaseURL != "http://127.0.0.1:8000/v1" {
+		t.Errorf("expected inherited base_url http://127.0.0.1:8000/v1, got %q", openaiInheritCfg.AI.Transcription.BaseURL)
+	}
+	if openaiInheritCfg.AI.Transcription.APIKey != "sk-openai-inherit" {
+		t.Errorf("expected inherited api_key, got %q", openaiInheritCfg.AI.Transcription.APIKey)
+	}
+
+	// 4. Explicit openai provider with ollama top-level uses default OpenAI base_url without leaking ollama url
+	openaiFromOllamaYAML := `
+ai:
+  provider: "ollama"
+  base_url: "http://127.0.0.1:11434"
+  transcription:
+    provider: "openai"
+    api_key: "sk-secret-key-9876"
+    model: "whisper-1"
+    language: "en"
+    timeout_seconds: 900
+`
+	openaiCfg, err := config.Parse([]byte(openaiFromOllamaYAML))
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if openaiCfg.AI.Transcription.BaseURL != "https://api.openai.com" {
+		t.Errorf("expected default OpenAI URL, got %q", openaiCfg.AI.Transcription.BaseURL)
+	}
+	if openaiCfg.AI.Transcription.TimeoutSeconds != 900 {
+		t.Errorf("expected timeout 900, got %d", openaiCfg.AI.Transcription.TimeoutSeconds)
+	}
+	masked := openaiCfg.AI.Transcription.String()
+	if strings.Contains(masked, "sk-secret-key-9876") || !strings.Contains(masked, "****") {
+		t.Errorf("expected masked api_key in String(), got %q", masked)
+	}
+
+	// 5. Provider alias normalization ("whisper.cpp", "local" -> "whisper_cpp")
+	for _, alias := range []string{"whisper.cpp", "local", "whisper_cpp"} {
+		aliasCfg, err := config.Parse([]byte("ai:\n  transcription:\n    provider: \"" + alias + "\"\n"))
+		if err != nil {
+			t.Fatalf("unexpected error for alias %q: %v", alias, err)
+		}
+		if aliasCfg.AI.Transcription.Provider != "whisper_cpp" {
+			t.Errorf("alias %q normalized to %q, want whisper_cpp", alias, aliasCfg.AI.Transcription.Provider)
+		}
+	}
+
+	// 6. Invalid provider & SSRF rejection
+	if _, err := config.Parse([]byte("ai:\n  transcription:\n    provider: \"bogus\"\n")); err == nil {
+		t.Error("expected validation error for invalid transcription provider")
+	}
+	if _, err := config.Parse([]byte("ai:\n  transcription:\n    base_url: \"http://169.254.169.254/v1\"\n")); err == nil {
+		t.Error("expected SSRF validation error for transcription base_url")
+	}
+
+	// 7. Environment overrides
+	t.Setenv("SHELFD_AI_TRANSCRIPTION_PROVIDER", "whisper.cpp")
+	t.Setenv("SHELFD_AI_TRANSCRIPTION_BASE_URL", "http://localhost:8090/v1")
+	t.Setenv("SHELFD_AI_TRANSCRIPTION_API_KEY", "sk-env-trans")
+	t.Setenv("SHELFD_AI_TRANSCRIPTION_MODEL", "small.en")
+	t.Setenv("SHELFD_AI_TRANSCRIPTION_LANGUAGE", "en")
+	t.Setenv("SHELFD_AI_TRANSCRIPTION_TIMEOUT", "15m")
+	t.Setenv("SHELFD_AI_TRANSCRIPTION_BINARY_PATH", "/opt/bin/whisper-cli")
+	t.Setenv("SHELFD_AI_TRANSCRIPTION_MODELS_DIR", "/data/custom-models")
+	t.Setenv("SHELFD_AI_TRANSCRIPTION_THREADS", "4")
+	t.Setenv("SHELFD_AI_TRANSCRIPTION_FFMPEG_PATH", "/usr/bin/ffmpeg")
+
+	envCfg := config.DefaultConfig()
+	config.ApplyEnvOverrides(envCfg)
+	if envCfg.AI.Transcription.Provider != "whisper_cpp" {
+		t.Errorf("expected whisper_cpp, got %q", envCfg.AI.Transcription.Provider)
+	}
+	if envCfg.AI.Transcription.BaseURL != "http://localhost:8090/v1" {
+		t.Errorf("expected base_url override, got %q", envCfg.AI.Transcription.BaseURL)
+	}
+	if envCfg.AI.Transcription.APIKey != "sk-env-trans" {
+		t.Errorf("expected api_key override, got %q", envCfg.AI.Transcription.APIKey)
+	}
+	if envCfg.AI.Transcription.Model != "small.en" {
+		t.Errorf("expected model small.en, got %q", envCfg.AI.Transcription.Model)
+	}
+	if envCfg.AI.Transcription.Language != "en" {
+		t.Errorf("expected language en, got %q", envCfg.AI.Transcription.Language)
+	}
+	if envCfg.AI.Transcription.TimeoutSeconds != 900 {
+		t.Errorf("expected timeout 900s, got %d", envCfg.AI.Transcription.TimeoutSeconds)
+	}
+	if envCfg.AI.Transcription.BinaryPath != "/opt/bin/whisper-cli" {
+		t.Errorf("expected binary_path override, got %q", envCfg.AI.Transcription.BinaryPath)
+	}
+	if envCfg.AI.Transcription.ModelsDir != "/data/custom-models" {
+		t.Errorf("expected models_dir override, got %q", envCfg.AI.Transcription.ModelsDir)
+	}
+	if envCfg.AI.Transcription.Threads != 4 {
+		t.Errorf("expected threads 4, got %d", envCfg.AI.Transcription.Threads)
+	}
+	if envCfg.AI.Transcription.FFmpegPath != "/usr/bin/ffmpeg" {
+		t.Errorf("expected ffmpeg_path override, got %q", envCfg.AI.Transcription.FFmpegPath)
+	}
+}
+
 

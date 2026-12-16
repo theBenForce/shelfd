@@ -565,6 +565,29 @@ class ApiService {
     return ReadalongManifest.fromJson(data);
   }
 
+  Future<BackgroundJob?> regenerateReadalongHighlights(
+    String bookId, {
+    String? language,
+  }) async {
+    final trimmedLang = language?.trim();
+    final response = await client.post(
+      _uri('/api/v1/books/$bookId/readalong/regenerate'),
+      headers: _headers(),
+      body: trimmedLang != null && trimmedLang.isNotEmpty
+          ? jsonEncode({'language': trimmedLang})
+          : null,
+    );
+    _checkResponse(response);
+    if (response.body.trim().isEmpty) return null;
+    final decoded = jsonDecode(response.body);
+    if (decoded is Map<String, dynamic> && decoded['job'] is Map) {
+      return BackgroundJob.fromJson(
+        Map<String, dynamic>.from(decoded['job'] as Map),
+      );
+    }
+    return null;
+  }
+
   String getAudioStreamUrl(String bookId) {
     if (_isWeb && token != null && token!.isNotEmpty) {
       return _uri('/api/v1/audiobooks/$bookId/stream', {'token': token!}).toString();

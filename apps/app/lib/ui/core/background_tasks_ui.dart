@@ -18,6 +18,8 @@ IconData _iconForJobKind(String kind) {
       return Icons.auto_awesome_rounded;
     case BackgroundJobKind.uploadIngest:
       return Icons.cloud_upload_rounded;
+    case BackgroundJobKind.readalongSync:
+      return Icons.graphic_eq_rounded;
     default:
       return Icons.task_alt_rounded;
   }

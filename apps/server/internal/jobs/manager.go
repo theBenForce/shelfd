@@ -12,10 +12,11 @@ import (
 
 // JobKind identifies the category of a standardized background task.
 const (
-	KindPlugin       = "plugin"
-	KindLibraryScan  = "library_scan"
-	KindAIIndexing   = "ai_indexing"
-	KindUploadIngest = "upload_ingest"
+	KindPlugin        = "plugin"
+	KindLibraryScan   = "library_scan"
+	KindAIIndexing    = "ai_indexing"
+	KindUploadIngest  = "upload_ingest"
+	KindReadalongSync = "readalong_sync"
 )
 
 // JobStatus identifies the lifecycle state of a background job.

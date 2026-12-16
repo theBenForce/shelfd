@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pdfrx/pdfrx.dart';
 import 'package:shelf/data/models/audiobook.dart';
 import 'package:shelf/data/models/author.dart';
+import 'package:shelf/data/models/background_job.dart';
 import 'package:shelf/data/models/book.dart';
 import 'package:shelf/data/models/book_chat.dart';
 import 'package:shelf/data/models/bookmark.dart';
@@ -723,6 +724,25 @@ void main() {
       });
       expect(progress.format, 'pdf');
       expect(progress.pageNumber, 3);
+    });
+
+    test('BackgroundJob parses readalongSync kind and formats kindLabel', () {
+      final job = BackgroundJob.fromJson({
+        'id': 'job-ra-1',
+        'kind': BackgroundJobKind.readalongSync,
+        'title': 'Regenerating highlights: Story',
+        'status': 'running',
+        'current': 45,
+        'total': 100,
+        'item_progress_pct': 45.0,
+        'metadata': {'book_id': 'book-ra-1'},
+      });
+
+      expect(job.kind, 'readalong_sync');
+      expect(job.kindLabel, 'Read-Along Sync');
+      expect(job.isActive, isTrue);
+      expect(job.progressFraction, closeTo(0.45, 1e-6));
+      expect(job.metadata?['book_id'], 'book-ra-1');
     });
   });
 }

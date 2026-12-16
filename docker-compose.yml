@@ -53,6 +53,11 @@ services:
       - SHELFD_AI_EMBEDDING_MODEL=text-embedding-nomic-embed-text-v1.5@q8_0
       - SHELFD_AI_EMBEDDING_DIMENSIONS=256
       - SHELFD_AI_SUMMARY_MODEL=google/gemma-4-e4b
+      # Optional Read-Along Transcription Overrides (default: auto -> bundled whisper-cli or OpenAI-compatible server)
+      # - SHELFD_AI_TRANSCRIPTION_PROVIDER=${SHELFD_AI_TRANSCRIPTION_PROVIDER:-auto}
+      # - SHELFD_AI_TRANSCRIPTION_BASE_URL=${SHELFD_AI_TRANSCRIPTION_BASE_URL:-}
+      # - SHELFD_AI_TRANSCRIPTION_API_KEY=${SHELFD_AI_TRANSCRIPTION_API_KEY:-}
+      # - SHELFD_AI_TRANSCRIPTION_MODEL=${SHELFD_AI_TRANSCRIPTION_MODEL:-}
       - SHELFD_JWT_SECRET=${SHELFD_JWT_SECRET:-shelfd-homelab-jwt-secret-key-32bytes}
       # Optional Chromecast Casting (set LAN base URL and static devices on bridge networks, or use network_mode: host for zero-config mDNS)
       - SHELFD_CAST_ENABLED=${SHELFD_CAST_ENABLED:-true}

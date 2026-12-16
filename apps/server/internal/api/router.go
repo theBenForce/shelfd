@@ -9,6 +9,7 @@ import (
 	"github.com/shelfd/shelfd/internal/events"
 	"github.com/shelfd/shelfd/internal/jobs"
 	"github.com/shelfd/shelfd/internal/plugins"
+	"github.com/shelfd/shelfd/internal/readalong"
 	"github.com/shelfd/shelfd/internal/repository"
 	"github.com/shelfd/shelfd/internal/scanner"
 	"github.com/shelfd/shelfd/internal/worker"
@@ -16,27 +17,28 @@ import (
 
 // RouterConfig contains dependencies for assembling the Shelfd REST API.
 type RouterConfig struct {
-	Repo            repository.StorageEngine
-	Ingester        *scanner.Ingester
-	Scanner         *scanner.Scanner
-	Worker          *worker.Worker
-	UploadWorker    *worker.UploadWorker
-	AIClient        ai.Client
-	ToolInvoker     ai.ToolInvoker
-	PluginHost      *plugins.Host
-	CastManager     cast.Manager
-	Hub             *events.Hub
-	JobManager      *jobs.Manager
-	DataDir         string
-	LibraryDir      string
-	MaxUploadBytes  int64
-	PDFParser       scanner.PDFParser
-	JWTSecret       string
-	Host            string
-	Port            int
-	Version         string
-	DefaultUsername string
-	Logger          *slog.Logger
+	Repo             repository.StorageEngine
+	Ingester         *scanner.Ingester
+	Scanner          *scanner.Scanner
+	Worker           *worker.Worker
+	UploadWorker     *worker.UploadWorker
+	AIClient         ai.Client
+	ToolInvoker      ai.ToolInvoker
+	PluginHost       *plugins.Host
+	CastManager      cast.Manager
+	Hub              *events.Hub
+	JobManager       *jobs.Manager
+	ReadalongService *readalong.Service
+	DataDir          string
+	LibraryDir       string
+	MaxUploadBytes   int64
+	PDFParser        scanner.PDFParser
+	JWTSecret        string
+	Host             string
+	Port             int
+	Version          string
+	DefaultUsername  string
+	Logger           *slog.Logger
 }
 
 // NewRouter constructs and returns the fully configured /api/v1 HTTP handler.
@@ -62,6 +64,9 @@ func NewRouter(cfg RouterConfig) http.Handler {
 		bookHandler.SetPDFParser(cfg.PDFParser)
 	}
 	bookHandler.SetJobManager(jobManager)
+	if cfg.ReadalongService != nil {
+		bookHandler.SetReadalongService(cfg.ReadalongService)
+	}
 	if cfg.ToolInvoker != nil {
 		bookHandler.SetToolInvoker(cfg.ToolInvoker)
 	}
@@ -146,6 +151,7 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	mux.Handle("GET /api/v1/books/{id}/cover", auth(http.HandlerFunc(bookHandler.GetBookCover)))
 	mux.Handle("HEAD /api/v1/books/{id}/cover", auth(http.HandlerFunc(bookHandler.GetBookCover)))
 	mux.Handle("GET /api/v1/books/{id}/readalong", auth(http.HandlerFunc(bookHandler.GetBookReadalong)))
+	mux.Handle("POST /api/v1/books/{id}/readalong/regenerate", auth(http.HandlerFunc(bookHandler.RegenerateBookReadalong)))
 	mux.Handle("GET /api/v1/books/{id}/readalong.vtt", auth(http.HandlerFunc(bookHandler.GetBookReadalongVTT)))
 	mux.Handle("HEAD /api/v1/books/{id}/readalong.vtt", auth(http.HandlerFunc(bookHandler.GetBookReadalongVTT)))
 	mux.Handle("GET /api/v1/books/{id}/assets/{path...}", auth(http.HandlerFunc(bookHandler.GetBookAsset)))

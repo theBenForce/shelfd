@@ -219,6 +219,11 @@ class BookRepository {
   Future<List<Topic>> getTopics() => apiService.getTopics();
   Future<List<Series>> getSeries() => apiService.getSeries();
   Future<BackgroundJob?> triggerScan() => apiService.triggerLibraryScan();
+  Future<BackgroundJob?> regenerateReadalongHighlights(
+    String bookId, {
+    String? language,
+  }) =>
+      apiService.regenerateReadalongHighlights(bookId, language: language);
 
   Future<Bookmark> createBookmark(
     String bookId, {

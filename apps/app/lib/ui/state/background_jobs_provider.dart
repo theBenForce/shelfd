@@ -34,6 +34,16 @@ class BackgroundJobsState {
   BackgroundJob? get primaryActiveJob =>
       activeJobs.isNotEmpty ? activeJobs.first : null;
 
+  BackgroundJob? activeReadalongSyncForBook(String bookId) {
+    for (final job in activeJobs) {
+      if (job.kind == BackgroundJobKind.readalongSync &&
+          job.metadata?['book_id']?.toString() == bookId) {
+        return job;
+      }
+    }
+    return null;
+  }
+
   BackgroundJob? get latestError =>
       unacknowledgedErrors.isNotEmpty ? unacknowledgedErrors.first : null;
 

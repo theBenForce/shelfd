@@ -105,6 +105,47 @@ func DefaultBaseURLForProvider(provider string) string {
 	}
 }
 
+// TranscriptionConfig defines settings for speech-to-text audio analysis used to
+// generate read-along word highlight timestamps.
+type TranscriptionConfig struct {
+	Provider       string `yaml:"provider"` // "auto" (default), "openai", or "whisper_cpp"
+	BaseURL        string `yaml:"base_url"`
+	APIKey         string `yaml:"api_key"`
+	Model          string `yaml:"model"`
+	Language       string `yaml:"language"`
+	TimeoutSeconds int    `yaml:"timeout_seconds,omitempty"`
+	BinaryPath     string `yaml:"binary_path,omitempty"`
+	ModelsDir      string `yaml:"models_dir,omitempty"`
+	Threads        int    `yaml:"threads,omitempty"`
+	FFmpegPath     string `yaml:"ffmpeg_path,omitempty"`
+}
+
+func (t TranscriptionConfig) String() string {
+	maskedKey := ""
+	if t.APIKey != "" {
+		if len(t.APIKey) > 7 {
+			maskedKey = t.APIKey[:3] + "****" + t.APIKey[len(t.APIKey)-4:]
+		} else {
+			maskedKey = "****"
+		}
+	}
+	return fmt.Sprintf("TranscriptionConfig{Provider:%s, BaseURL:%s, APIKey:%s, Model:%s, Language:%s, TimeoutSeconds:%d, BinaryPath:%s, ModelsDir:%s, Threads:%d, FFmpegPath:%s}",
+		t.Provider, t.BaseURL, maskedKey, t.Model, t.Language, t.TimeoutSeconds, t.BinaryPath, t.ModelsDir, t.Threads, t.FFmpegPath)
+}
+
+// NormalizeTranscriptionProvider normalizes aliases ("", "whisper.cpp", "local") to canonical provider values.
+func NormalizeTranscriptionProvider(raw string) string {
+	p := strings.ToLower(strings.TrimSpace(raw))
+	switch p {
+	case "":
+		return "auto"
+	case "whisper.cpp", "local":
+		return "whisper_cpp"
+	default:
+		return p
+	}
+}
+
 type AIConfig struct {
 	// Legacy top-level settings (maintained for backward compatibility)
 	Provider            string `yaml:"provider"` // "ollama", "openai", or "google" ("gemini")
@@ -118,8 +159,9 @@ type AIConfig struct {
 	SummaryModel        string `yaml:"summary_model"` // Deprecated alias for ChatModel
 
 	// Decoupled endpoint definitions
-	Embedder ModelEndpointConfig `yaml:"embedder"`
-	Chat     ModelEndpointConfig `yaml:"chat"`
+	Embedder      ModelEndpointConfig `yaml:"embedder"`
+	Chat          ModelEndpointConfig `yaml:"chat"`
+	Transcription TranscriptionConfig `yaml:"transcription"`
 }
 
 type MCPConfig struct {
@@ -250,6 +292,10 @@ func DefaultConfig() *Config {
 				Model:          "llama3.2:3b",
 				TimeoutSeconds: 60,
 			},
+			Transcription: TranscriptionConfig{
+				Provider:       "auto",
+				TimeoutSeconds: 600,
+			},
 		},
 		MCP: MCPConfig{
 			Enabled: true,
@@ -319,6 +365,18 @@ func Parse(data []byte) (*Config, error) {
 				Model          *string `yaml:"model"`
 				TimeoutSeconds *int    `yaml:"timeout_seconds"`
 			} `yaml:"chat"`
+			Transcription struct {
+				Provider       *string `yaml:"provider"`
+				BaseURL        *string `yaml:"base_url"`
+				APIKey         *string `yaml:"api_key"`
+				Model          *string `yaml:"model"`
+				Language       *string `yaml:"language"`
+				TimeoutSeconds *int    `yaml:"timeout_seconds"`
+				BinaryPath     *string `yaml:"binary_path"`
+				ModelsDir      *string `yaml:"models_dir"`
+				Threads        *int    `yaml:"threads"`
+				FFmpegPath     *string `yaml:"ffmpeg_path"`
+			} `yaml:"transcription"`
 		} `yaml:"ai"`
 	}
 	_ = yaml.Unmarshal([]byte(expanded), &raw)
@@ -408,6 +466,47 @@ func Parse(data []byte) (*Config, error) {
 		cfg.AI.Chat.TimeoutSeconds = *raw.AI.Chat.TimeoutSeconds
 	} else if raw.AI.TimeoutSeconds != nil {
 		cfg.AI.Chat.TimeoutSeconds = *raw.AI.TimeoutSeconds
+	}
+
+	// Resolve Transcription configuration (explicit fields only unless provider is explicitly "openai")
+	if raw.AI.Transcription.Provider != nil {
+		cfg.AI.Transcription.Provider = NormalizeTranscriptionProvider(*raw.AI.Transcription.Provider)
+	}
+	transProvider := NormalizeTranscriptionProvider(cfg.AI.Transcription.Provider)
+	if raw.AI.Transcription.BaseURL != nil {
+		cfg.AI.Transcription.BaseURL = *raw.AI.Transcription.BaseURL
+	} else if transProvider == "openai" {
+		if strings.EqualFold(strings.TrimSpace(cfg.AI.Provider), "openai") && strings.TrimSpace(cfg.AI.BaseURL) != "" {
+			cfg.AI.Transcription.BaseURL = cfg.AI.BaseURL
+		} else {
+			cfg.AI.Transcription.BaseURL = DefaultBaseURLForProvider("openai")
+		}
+	}
+	if raw.AI.Transcription.APIKey != nil {
+		cfg.AI.Transcription.APIKey = *raw.AI.Transcription.APIKey
+	} else if transProvider == "openai" && strings.EqualFold(strings.TrimSpace(cfg.AI.Provider), "openai") && cfg.AI.APIKey != "" {
+		cfg.AI.Transcription.APIKey = cfg.AI.APIKey
+	}
+	if raw.AI.Transcription.Model != nil {
+		cfg.AI.Transcription.Model = *raw.AI.Transcription.Model
+	}
+	if raw.AI.Transcription.Language != nil {
+		cfg.AI.Transcription.Language = *raw.AI.Transcription.Language
+	}
+	if raw.AI.Transcription.TimeoutSeconds != nil {
+		cfg.AI.Transcription.TimeoutSeconds = *raw.AI.Transcription.TimeoutSeconds
+	}
+	if raw.AI.Transcription.BinaryPath != nil {
+		cfg.AI.Transcription.BinaryPath = *raw.AI.Transcription.BinaryPath
+	}
+	if raw.AI.Transcription.ModelsDir != nil {
+		cfg.AI.Transcription.ModelsDir = *raw.AI.Transcription.ModelsDir
+	}
+	if raw.AI.Transcription.Threads != nil {
+		cfg.AI.Transcription.Threads = *raw.AI.Transcription.Threads
+	}
+	if raw.AI.Transcription.FFmpegPath != nil {
+		cfg.AI.Transcription.FFmpegPath = *raw.AI.Transcription.FFmpegPath
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -538,6 +637,14 @@ func (c *Config) Validate() error {
 		c.AI.Chat.Provider = c.AI.Provider
 	}
 
+	transProvider := NormalizeTranscriptionProvider(c.AI.Transcription.Provider)
+	switch transProvider {
+	case "auto", "openai", "whisper_cpp":
+		c.AI.Transcription.Provider = transProvider
+	default:
+		return fmt.Errorf("ai.transcription.provider must be 'auto', 'openai', or 'whisper_cpp', got '%s'", c.AI.Transcription.Provider)
+	}
+
 	if c.AI.ChatModel == "" && c.AI.SummaryModel != "" {
 		c.AI.ChatModel = c.AI.SummaryModel
 	} else if c.AI.SummaryModel == "" && c.AI.ChatModel != "" {
@@ -564,7 +671,7 @@ func (c *Config) Validate() error {
 		c.AI.Embedder.BatchSize = 50
 	}
 
-	// Timeout synchronization (defaults to 60 seconds)
+	// Timeout synchronization (defaults to 60 seconds; transcription defaults to 600 seconds)
 	if c.AI.TimeoutSeconds <= 0 {
 		c.AI.TimeoutSeconds = 60
 	}
@@ -573,6 +680,9 @@ func (c *Config) Validate() error {
 	}
 	if c.AI.Chat.TimeoutSeconds <= 0 {
 		c.AI.Chat.TimeoutSeconds = c.AI.TimeoutSeconds
+	}
+	if c.AI.Transcription.TimeoutSeconds <= 0 {
+		c.AI.Transcription.TimeoutSeconds = 600
 	}
 
 	// SSRF guards across all configured endpoints
@@ -584,6 +694,9 @@ func (c *Config) Validate() error {
 	}
 	if err := ValidateSSRF(c.AI.Chat.BaseURL); err != nil {
 		return fmt.Errorf("ai.chat.base_url contains %w", err)
+	}
+	if err := ValidateSSRF(c.AI.Transcription.BaseURL); err != nil {
+		return fmt.Errorf("ai.transcription.base_url contains %w", err)
 	}
 
 	if c.Logging.Level == "" {
@@ -806,6 +919,46 @@ func ApplyEnvOverrides(cfg *Config) {
 		if secs, ok := parseTimeoutSeconds(v); ok {
 			cfg.AI.Chat.TimeoutSeconds = secs
 		}
+	}
+
+	// Specific Transcription environment overrides
+	if v := os.Getenv("SHELFD_AI_TRANSCRIPTION_PROVIDER"); v != "" {
+		cfg.AI.Transcription.Provider = NormalizeTranscriptionProvider(v)
+	}
+	if v := os.Getenv("SHELFD_AI_TRANSCRIPTION_BASE_URL"); v != "" {
+		cfg.AI.Transcription.BaseURL = v
+	}
+	if v := os.Getenv("SHELFD_AI_TRANSCRIPTION_API_KEY"); v != "" {
+		cfg.AI.Transcription.APIKey = v
+	}
+	if v := os.Getenv("SHELFD_AI_TRANSCRIPTION_MODEL"); v != "" {
+		cfg.AI.Transcription.Model = v
+	}
+	if v := os.Getenv("SHELFD_AI_TRANSCRIPTION_LANGUAGE"); v != "" {
+		cfg.AI.Transcription.Language = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("SHELFD_AI_TRANSCRIPTION_TIMEOUT_SECONDS"); v != "" {
+		if secs, ok := parseTimeoutSeconds(v); ok {
+			cfg.AI.Transcription.TimeoutSeconds = secs
+		}
+	} else if v := os.Getenv("SHELFD_AI_TRANSCRIPTION_TIMEOUT"); v != "" {
+		if secs, ok := parseTimeoutSeconds(v); ok {
+			cfg.AI.Transcription.TimeoutSeconds = secs
+		}
+	}
+	if v := os.Getenv("SHELFD_AI_TRANSCRIPTION_BINARY_PATH"); v != "" {
+		cfg.AI.Transcription.BinaryPath = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("SHELFD_AI_TRANSCRIPTION_MODELS_DIR"); v != "" {
+		cfg.AI.Transcription.ModelsDir = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("SHELFD_AI_TRANSCRIPTION_THREADS"); v != "" {
+		if th, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && th > 0 {
+			cfg.AI.Transcription.Threads = th
+		}
+	}
+	if v := os.Getenv("SHELFD_AI_TRANSCRIPTION_FFMPEG_PATH"); v != "" {
+		cfg.AI.Transcription.FFmpegPath = strings.TrimSpace(v)
 	}
 
 	// Resync dimensions and batch size
