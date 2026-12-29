@@ -41,6 +41,7 @@ class CastDevice {
   final bool hasVideo;
   final bool hasAudio;
   final bool isStatic;
+  final bool isLocal;
 
   const CastDevice({
     required this.id,
@@ -51,6 +52,7 @@ class CastDevice {
     this.hasVideo = false,
     this.hasAudio = true,
     this.isStatic = false,
+    this.isLocal = false,
   });
 
   factory CastDevice.fromJson(Map<String, dynamic> json) {
@@ -63,6 +65,31 @@ class CastDevice {
       hasVideo: json['has_video'] as bool? ?? false,
       hasAudio: json['has_audio'] as bool? ?? true,
       isStatic: json['is_static'] as bool? ?? false,
+      isLocal: json['is_local'] as bool? ?? false,
+    );
+  }
+
+  CastDevice copyWith({
+    String? id,
+    String? name,
+    String? model,
+    String? host,
+    int? port,
+    bool? hasVideo,
+    bool? hasAudio,
+    bool? isStatic,
+    bool? isLocal,
+  }) {
+    return CastDevice(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      model: model ?? this.model,
+      host: host ?? this.host,
+      port: port ?? this.port,
+      hasVideo: hasVideo ?? this.hasVideo,
+      hasAudio: hasAudio ?? this.hasAudio,
+      isStatic: isStatic ?? this.isStatic,
+      isLocal: isLocal ?? this.isLocal,
     );
   }
 
@@ -75,6 +102,7 @@ class CastDevice {
         'has_video': hasVideo,
         'has_audio': hasAudio,
         'is_static': isStatic,
+        'is_local': isLocal,
       };
 
   @override

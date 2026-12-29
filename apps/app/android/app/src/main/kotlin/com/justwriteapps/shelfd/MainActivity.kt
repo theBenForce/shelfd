@@ -18,6 +18,8 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : AudioServiceActivity() {
     private var qrChannel: MethodChannel? = null
     private var wakeLockChannel: MethodChannel? = null
+    private var castDiscoveryChannel: MethodChannel? = null
+    private var castDiscoveryHandler: CastDiscoveryHandler? = null
     private var pendingPairUri: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -44,6 +46,15 @@ class MainActivity : AudioServiceActivity() {
         )
         wakeLockChannel = wlChannel
         wlChannel.setMethodCallHandler(::handleWakeLockCall)
+
+        val cdHandler = CastDiscoveryHandler(this)
+        val cdChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            CastDiscoveryHandler.CHANNEL_NAME
+        )
+        castDiscoveryHandler = cdHandler
+        castDiscoveryChannel = cdChannel
+        cdChannel.setMethodCallHandler(cdHandler::handleMethodCall)
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
@@ -51,6 +62,10 @@ class MainActivity : AudioServiceActivity() {
         qrChannel = null
         wakeLockChannel?.setMethodCallHandler(null)
         wakeLockChannel = null
+        castDiscoveryChannel?.setMethodCallHandler(null)
+        castDiscoveryChannel = null
+        castDiscoveryHandler?.dispose()
+        castDiscoveryHandler = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 

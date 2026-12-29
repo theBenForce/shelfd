@@ -11,9 +11,7 @@ import 'package:shelf/data/models/cast_models.dart';
 import 'package:shelf/data/services/api_service.dart';
 import 'package:shelf/data/services/storage_service.dart';
 import 'package:shelf/ui/features/audiobook/widgets/cast_device_sheet.dart';
-import 'package:shelf/ui/state/audio_player_provider.dart';
 import 'package:shelf/ui/state/cast_audio_player_engine.dart';
-import 'package:shelf/ui/state/cast_provider.dart';
 import 'package:shelf/ui/state/providers.dart';
 
 class _FakeCastNotifier extends CastNotifier {
@@ -205,4 +203,148 @@ void main() {
       await castEngine.dispose();
     }
   });
+
+  testWidgets('CastDeviceSheet switches book when opening on a different book and stays open on connection error', (tester) async {
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs);
+    final api = ApiService(
+      baseUrl: 'http://localhost:8080',
+      token: 'tok',
+      client: MockClient((req) async {
+        if (req.url.path.endsWith('/progress')) {
+          return http.Response(jsonEncode({'book_id': 'b2', 'position_seconds': 0, 'speed': 1.0}), 200);
+        }
+        return http.Response(jsonEncode({'devices': []}), 200);
+      }),
+    );
+
+    const tv = CastDevice(
+      id: 'tv-1',
+      name: 'Living Room TV',
+      model: 'Google TV',
+      host: '192.168.1.40',
+      hasVideo: true,
+      isLocal: true,
+    );
+
+    final fakeNotifier = _ErrorOnConnectCastNotifier(
+      const CastState(devices: [tv]),
+      errorToSet: 'Connection refused',
+    );
+    final castEngine = CastAudioPlayerEngine(api);
+    final container = ProviderContainer(
+      overrides: [
+        storageServiceProvider.overrideWithValue(storage),
+        apiServiceProvider.overrideWithValue(api),
+        audioPlayerEngineProvider.overrideWithValue(SimulatedAudioPlayerEngine()),
+        castAudioEngineProvider.overrideWithValue(castEngine),
+        castProvider.overrideWith(() => fakeNotifier),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    try {
+      await container
+          .read(audioPlayerProvider.notifier)
+          .loadBook(const Book(id: 'b1', title: 'Old Book'), autoPlay: false);
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (ctx) => ElevatedButton(
+                  onPressed: () => showCastDeviceSheet(
+                    ctx,
+                    book: const Book(id: 'b2', title: 'New Book', hasReadalong: true),
+                    hasReadalong: true,
+                  ),
+                  child: const Text('Open'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('cast_device_tile_tv-1')));
+      await tester.pumpAndSettle();
+
+      expect(container.read(audioPlayerProvider).book?.id, 'b2');
+      expect(fakeNotifier.lastConnected?.id, 'tv-1');
+      // Sheet stays open showing the connection error.
+      expect(find.text('Connection refused'), findsOneWidget);
+      expect(find.byKey(const Key('cast_device_tile_tv-1')), findsOneWidget);
+    } finally {
+      await castEngine.dispose();
+    }
+  });
+
+  testWidgets('CastDeviceSheet shows scanning row without overflow at 320x640', (tester) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs);
+    final api = ApiService(
+      baseUrl: 'http://localhost:8080',
+      token: 'tok',
+      client: MockClient((_) async => http.Response(jsonEncode({'devices': []}), 200)),
+    );
+
+    final fakeNotifier = _FakeCastNotifier(
+      const CastState(devices: [], isDiscovering: true),
+    );
+    final castEngine = CastAudioPlayerEngine(api);
+    try {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            storageServiceProvider.overrideWithValue(storage),
+            apiServiceProvider.overrideWithValue(api),
+            audioPlayerEngineProvider.overrideWithValue(SimulatedAudioPlayerEngine()),
+            castAudioEngineProvider.overrideWithValue(castEngine),
+            castProvider.overrideWith(() => fakeNotifier),
+          ],
+          child: const MaterialApp(
+            home: Scaffold(
+              body: CastDeviceSheet(
+                book: Book(id: 'b1', title: 'Peter Rabbit', hasReadalong: true),
+                hasReadalong: true,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.byKey(const Key('cast_sheet_scanning_row')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    } finally {
+      await castEngine.dispose();
+    }
+  });
+}
+
+class _ErrorOnConnectCastNotifier extends _FakeCastNotifier {
+  final String errorToSet;
+
+  _ErrorOnConnectCastNotifier(super.initial, {required this.errorToSet});
+
+  @override
+  Future<void> connectToDevice(CastDevice device, {bool? captionsEnabled}) async {
+    lastConnected = device;
+    state = state.copyWith(errorMessage: errorToSet);
+  }
 }

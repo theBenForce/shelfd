@@ -5,8 +5,6 @@ import '../../../../data/models/book.dart';
 import '../../../../data/models/cast_models.dart';
 import '../../../core/tokens.dart';
 import '../../../core/typography.dart';
-import '../../../state/audio_player_state.dart';
-import '../../../state/cast_provider.dart';
 import '../../../state/providers.dart';
 
 Future<void> showCastDeviceSheet(
@@ -54,7 +52,7 @@ class _CastDeviceSheetState extends ConsumerState<CastDeviceSheet> {
 
   Future<void> _selectDevice(CastDevice device) async {
     final playerState = ref.read(audioPlayerProvider);
-    if (playerState.book == null && widget.book != null) {
+    if (widget.book != null && playerState.book?.id != widget.book!.id) {
       await ref.read(audioPlayerProvider.notifier).loadBook(
             widget.book!,
             autoPlay: false,
@@ -66,7 +64,7 @@ class _CastDeviceSheetState extends ConsumerState<CastDeviceSheet> {
       }
     }
     await ref.read(castProvider.notifier).connectToDevice(device);
-    if (mounted) {
+    if (mounted && ref.read(castProvider).errorMessage == null) {
       Navigator.of(context).pop();
     }
   }
@@ -187,6 +185,36 @@ class _CastDeviceSheetState extends ConsumerState<CastDeviceSheet> {
               ),
 
               const SizedBox(height: AppTokens.space12),
+
+              if (castState.devices.isEmpty && castState.isDiscovering)
+                Padding(
+                  key: const Key('cast_sheet_scanning_row'),
+                  padding: const EdgeInsets.symmetric(vertical: AppTokens.space16),
+                  child: Row(
+                    children: [
+                      const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: AppTokens.amberAccent,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          'Scanning local network for Cast devices…',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTypography.bodySans(
+                            fontSize: 13,
+                            color: AppTokens.antiqueCream.withValues(alpha: 0.75),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
 
               if (castState.devices.isEmpty && !castState.isDiscovering)
                 Padding(

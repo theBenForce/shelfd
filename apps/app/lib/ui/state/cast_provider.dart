@@ -4,8 +4,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/models/cast_models.dart';
 import '../../data/services/api_service.dart';
-import 'audio_player_provider.dart';
 import 'cast_audio_player_engine.dart';
+import 'local_cast_transport.dart';
 import 'providers.dart';
 
 class CastState {
@@ -54,12 +54,25 @@ final castAudioEngineProvider = Provider<CastAudioPlayerEngine>((ref) {
   return engine;
 });
 
+final localCastTransportProvider = Provider<LocalCastTransport>((ref) {
+  final transport = createLocalCastTransport(
+    () => ref.read(apiServiceProvider),
+    () => ref.read(audioRepositoryProvider),
+  );
+  ref.onDispose(() {
+    unawaited(transport.dispose());
+  });
+  return transport;
+});
+
 class CastNotifier extends Notifier<CastState> {
   Timer? _reconcileTimer;
+  StreamSubscription<CastSessionSnapshot>? _localSessionSub;
   bool _isDisposed = false;
 
   ApiService get _api => ref.read(apiServiceProvider);
   CastAudioPlayerEngine get _castEngine => ref.read(castAudioEngineProvider);
+  LocalCastTransport get _localTransport => ref.read(localCastTransportProvider);
 
   @override
   CastState build() {
@@ -67,9 +80,14 @@ class CastNotifier extends Notifier<CastState> {
     // Keep SSE connected even when mounted on fullscreen /listen or /read routes outside AppShell.
     ref.watch(queueProvider);
 
+    _localSessionSub?.cancel();
+    _localSessionSub =
+        _localTransport.sessionStream.listen(_handleLocalSessionEvent);
+
     ref.onDispose(() {
       _isDisposed = true;
       _reconcileTimer?.cancel();
+      _localSessionSub?.cancel();
     });
 
     unawaited(_bootstrap());
@@ -90,27 +108,114 @@ class CastNotifier extends Notifier<CastState> {
   Future<void> refreshDevices({bool refresh = true}) async {
     if (_isDisposed) return;
     state = state.copyWith(isDiscovering: true, clearError: true);
-    try {
-      final devices = await _api.getCastDevices(refresh: refresh);
-      if (_isDisposed) return;
-      state = state.copyWith(devices: devices, isDiscovering: false);
-    } catch (e) {
-      if (_isDisposed) return;
-      state = state.copyWith(
-        isDiscovering: false,
-        errorMessage: 'Failed to scan Cast devices: $e',
-      );
+
+    Object? localError;
+    Object? serverError;
+    var localDevices = const <CastDevice>[];
+    var serverDevices = const <CastDevice>[];
+
+    final localFuture = _localTransport.isSupported
+        ? _localTransport.discoverDevices().catchError((Object e) {
+            localError = e;
+            return const <CastDevice>[];
+          })
+        : Future<List<CastDevice>>.value(const <CastDevice>[]);
+
+    final serverFuture =
+        _api.getCastDevices(refresh: refresh).catchError((Object e) {
+      serverError = e;
+      return const <CastDevice>[];
+    });
+
+    final results = await Future.wait<List<CastDevice>>([
+      localFuture,
+      serverFuture,
+    ]);
+    if (_isDisposed) return;
+
+    localDevices = results[0];
+    serverDevices = results[1];
+    final merged = _mergeDevices(
+      localDevices: localDevices,
+      serverDevices: serverDevices,
+      preferLocal: _localTransport.isSupported,
+    );
+
+    String? errorMsg;
+    if (merged.isEmpty) {
+      if (!_localTransport.isSupported && serverError != null) {
+        errorMsg = 'Failed to scan Cast devices: $serverError';
+      } else if (_localTransport.isSupported &&
+          localError != null &&
+          serverError != null) {
+        errorMsg = 'Failed to scan Cast devices: $localError';
+      }
     }
+
+    state = state.copyWith(
+      devices: merged,
+      isDiscovering: false,
+      errorMessage: errorMsg,
+      clearError: errorMsg == null,
+    );
+  }
+
+  List<CastDevice> _mergeDevices({
+    required List<CastDevice> localDevices,
+    required List<CastDevice> serverDevices,
+    required bool preferLocal,
+  }) {
+    final byId = <String, CastDevice>{};
+    final idByHostPort = <String, String>{};
+
+    void put(CastDevice dev) {
+      final hostKey =
+          dev.host.isNotEmpty ? '${dev.host.toLowerCase()}:${dev.port}' : '';
+      final existingIdForHost =
+          hostKey.isNotEmpty ? idByHostPort[hostKey] : null;
+      if (existingIdForHost != null && existingIdForHost != dev.id) {
+        byId.remove(existingIdForHost);
+      }
+      byId[dev.id] = dev;
+      if (hostKey.isNotEmpty) {
+        idByHostPort[hostKey] = dev.id;
+      }
+    }
+
+    if (preferLocal) {
+      for (final d in serverDevices) {
+        put(d);
+      }
+      for (final d in localDevices) {
+        put(d.copyWith(isLocal: true));
+      }
+    } else {
+      for (final d in localDevices) {
+        put(d.copyWith(isLocal: true));
+      }
+      for (final d in serverDevices) {
+        put(d);
+      }
+    }
+
+    final out = byId.values.toList()
+      ..sort((a, b) {
+        final cmp = a.name.compareTo(b.name);
+        return cmp != 0 ? cmp : a.id.compareTo(b.id);
+      });
+    return out;
   }
 
   Future<void> refreshSession() async {
     if (_isDisposed) return;
+    if (_localTransport.hasActiveSession) return;
     try {
       final snap = await _api.getCastSession();
-      if (_isDisposed) return;
+      if (_isDisposed || _localTransport.hasActiveSession) return;
       if (snap != null && snap.isActive) {
         handleSessionEvent(snap);
       } else if (state.isConnected) {
+        _castEngine.setControlBackend(null);
         state = state.copyWith(clearSession: true);
         await ref.read(audioPlayerProvider.notifier).handoffToLocal();
       }
@@ -121,12 +226,19 @@ class CastNotifier extends Notifier<CastState> {
 
   void handleDevicesEvent(List<CastDevice> devices) {
     if (_isDisposed) return;
-    state = state.copyWith(devices: devices, isDiscovering: false);
+    final currentLocal = state.devices.where((d) => d.isLocal).toList();
+    final merged = _mergeDevices(
+      localDevices: currentLocal,
+      serverDevices: devices,
+      preferLocal: _localTransport.isSupported,
+    );
+    state = state.copyWith(devices: merged, isDiscovering: false);
   }
 
-  void handleSessionEvent(CastSessionSnapshot snapshot) {
+  void _handleLocalSessionEvent(CastSessionSnapshot snapshot) {
     if (_isDisposed) return;
     if (!snapshot.isActive) {
+      _castEngine.setControlBackend(null);
       final wasConnected = state.isConnected;
       state = state.copyWith(
         clearSession: true,
@@ -138,6 +250,30 @@ class CastNotifier extends Notifier<CastState> {
       return;
     }
 
+    _castEngine.setControlBackend(_localTransport);
+    state = state.copyWith(session: snapshot, clearError: true);
+    _castEngine.applyServerSnapshot(snapshot);
+    unawaited(ref.read(audioPlayerProvider.notifier).adoptCastSession(snapshot));
+  }
+
+  void handleSessionEvent(CastSessionSnapshot snapshot) {
+    if (_isDisposed) return;
+    if (_localTransport.hasActiveSession) return;
+
+    if (!snapshot.isActive) {
+      _castEngine.setControlBackend(null);
+      final wasConnected = state.isConnected;
+      state = state.copyWith(
+        clearSession: true,
+        errorMessage: snapshot.errorMessage,
+      );
+      if (wasConnected) {
+        unawaited(ref.read(audioPlayerProvider.notifier).handoffToLocal());
+      }
+      return;
+    }
+
+    _castEngine.setControlBackend(null);
     state = state.copyWith(session: snapshot, clearError: true);
     _castEngine.applyServerSnapshot(snapshot);
     unawaited(ref.read(audioPlayerProvider.notifier).adoptCastSession(snapshot));
@@ -152,21 +288,40 @@ class CastNotifier extends Notifier<CastState> {
     final book = playerState.book;
     if (book == null) return;
 
+    final useLocal = device.isLocal && _localTransport.isSupported;
+    final hasReadalong = book.hasReadalong ||
+        playerState.playbackMode == AudioPlaybackMode.readalong;
+    final wantCaptions = captionsEnabled ?? (device.hasVideo && hasReadalong);
+    final startPos = playerState.isAtEnd
+        ? 0.0
+        : playerState.position.inMilliseconds / 1000.0;
+
     state = state.copyWith(isBusy: true, clearError: true);
     try {
-      final wantCaptions = captionsEnabled ??
-          (device.hasVideo &&
-              (book.hasReadalong ||
-                  playerState.playbackMode == AudioPlaybackMode.readalong));
-      final snap = await _api.startCastSession(
-        deviceId: device.id,
-        bookId: book.id,
-        positionSeconds: playerState.isAtEnd
-            ? 0.0
-            : playerState.position.inMilliseconds / 1000.0,
-        speed: playerState.speed,
-        captionsEnabled: wantCaptions,
-      );
+      CastSessionSnapshot snap;
+      if (useLocal) {
+        _castEngine.setControlBackend(_localTransport);
+        snap = await _localTransport.startSession(
+          device: device,
+          book: book,
+          positionSeconds: startPos,
+          speed: playerState.speed,
+          captionsEnabled: wantCaptions,
+          hasReadalong: hasReadalong,
+        );
+      } else {
+        if (_localTransport.hasActiveSession) {
+          await _localTransport.stop();
+        }
+        _castEngine.setControlBackend(null);
+        snap = await _api.startCastSession(
+          deviceId: device.id,
+          bookId: book.id,
+          positionSeconds: startPos,
+          speed: playerState.speed,
+          captionsEnabled: wantCaptions,
+        );
+      }
       if (_isDisposed) return;
       state = state.copyWith(session: snap, isBusy: false);
       _castEngine.applyServerSnapshot(snap, forceSnap: true);
@@ -174,6 +329,9 @@ class CastNotifier extends Notifier<CastState> {
           .read(audioPlayerProvider.notifier)
           .handoffToCast(device, snapshot: snap);
     } catch (e) {
+      if (!_localTransport.hasActiveSession) {
+        _castEngine.setControlBackend(null);
+      }
       if (_isDisposed) return;
       state = state.copyWith(
         isBusy: false,
@@ -186,10 +344,15 @@ class CastNotifier extends Notifier<CastState> {
     if (_isDisposed) return;
     state = state.copyWith(isBusy: true, clearError: true);
     try {
-      await _api.stopCastSession();
+      if (_localTransport.hasActiveSession) {
+        await _localTransport.stop();
+      } else {
+        await _api.stopCastSession();
+      }
     } catch (_) {
       // Always restore local engine even if receiver already dropped.
     }
+    _castEngine.setControlBackend(null);
     if (_isDisposed) return;
     state = state.copyWith(clearSession: true, isBusy: false);
     await ref.read(audioPlayerProvider.notifier).handoffToLocal();
@@ -198,10 +361,10 @@ class CastNotifier extends Notifier<CastState> {
   Future<void> setCastVolume(double volume) async {
     if (_isDisposed || !state.isConnected) return;
     try {
-      final snap = await _api.controlCastSession(
-        action: 'volume',
-        volume: volume.clamp(0.0, 1.0),
-      );
+      final clamped = volume.clamp(0.0, 1.0);
+      final snap = _localTransport.hasActiveSession
+          ? await _localTransport.control(action: 'volume', volume: clamped)
+          : await _api.controlCastSession(action: 'volume', volume: clamped);
       if (_isDisposed || snap == null) return;
       state = state.copyWith(session: snap);
     } catch (_) {}
@@ -210,10 +373,15 @@ class CastNotifier extends Notifier<CastState> {
   Future<void> setCaptionsEnabled(bool enabled) async {
     if (_isDisposed || !state.isConnected) return;
     try {
-      final snap = await _api.controlCastSession(
-        action: 'captions',
-        captionsEnabled: enabled,
-      );
+      final snap = _localTransport.hasActiveSession
+          ? await _localTransport.control(
+              action: 'captions',
+              captionsEnabled: enabled,
+            )
+          : await _api.controlCastSession(
+              action: 'captions',
+              captionsEnabled: enabled,
+            );
       if (_isDisposed || snap == null) return;
       state = state.copyWith(session: snap);
       _castEngine.applyServerSnapshot(snap);

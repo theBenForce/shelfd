@@ -5,10 +5,24 @@ import '../../data/services/api_service.dart';
 import 'audio_player_provider.dart';
 import 'audio_player_state.dart';
 
-/// AudioPlayerEngine backed by a server-side Shelfd CastV2 session.
+/// Backend invoked by [CastAudioPlayerEngine] for transport commands.
+abstract class CastControlBackend {
+  Future<CastSessionSnapshot?> control({
+    required String action,
+    double? positionSeconds,
+    double? speed,
+    double? volume,
+    bool? muted,
+    bool? captionsEnabled,
+  });
+
+  Future<void> stop();
+}
+
+/// AudioPlayerEngine backed by a server-side or client-local CastV2 session.
 ///
 /// Interpolates playback position at 100 ms intervals using a monotonic
-/// [Stopwatch] between server SSE [CastSessionSnapshot] anchors so read-along
+/// [Stopwatch] between [CastSessionSnapshot] anchors so read-along
 /// word highlights and page turns remain smooth.
 class CastAudioPlayerEngine implements AudioPlayerEngine {
   final ApiService _api;
@@ -19,6 +33,7 @@ class CastAudioPlayerEngine implements AudioPlayerEngine {
   final _statusController = StreamController<AudioPlaybackStatus>.broadcast();
   final Stopwatch _clock = Stopwatch();
 
+  CastControlBackend? _backend;
   Timer? _tickTimer;
   Duration _anchorPosition = Duration.zero;
   Duration _lastEmittedPosition = Duration.zero;
@@ -32,6 +47,12 @@ class CastAudioPlayerEngine implements AudioPlayerEngine {
     this.tickInterval = const Duration(milliseconds: 100),
   }) {
     _tickTimer = Timer.periodic(tickInterval, (_) => _onTick());
+  }
+
+  /// Overrides transport routing (used for client-local CastV2 sessions).
+  /// Pass null to route commands back to the Shelfd server Cast API.
+  void setControlBackend(CastControlBackend? backend) {
+    _backend = backend;
   }
 
   void _onTick() {
@@ -141,9 +162,38 @@ class CastAudioPlayerEngine implements AudioPlayerEngine {
     );
   }
 
+  Future<CastSessionSnapshot?> _control({
+    required String action,
+    double? positionSeconds,
+    double? speed,
+    double? volume,
+    bool? muted,
+    bool? captionsEnabled,
+  }) {
+    final backend = _backend;
+    if (backend != null) {
+      return backend.control(
+        action: action,
+        positionSeconds: positionSeconds,
+        speed: speed,
+        volume: volume,
+        muted: muted,
+        captionsEnabled: captionsEnabled,
+      );
+    }
+    return _api.controlCastSession(
+      action: action,
+      positionSeconds: positionSeconds,
+      speed: speed,
+      volume: volume,
+      muted: muted,
+      captionsEnabled: captionsEnabled,
+    );
+  }
+
   @override
   Future<void> play() async {
-    final snap = await _api.controlCastSession(action: 'play');
+    final snap = await _control(action: 'play');
     if (snap != null) {
       applyServerSnapshot(snap, forceSnap: true);
     }
@@ -151,7 +201,7 @@ class CastAudioPlayerEngine implements AudioPlayerEngine {
 
   @override
   Future<void> pause() async {
-    final snap = await _api.controlCastSession(action: 'pause');
+    final snap = await _control(action: 'pause');
     if (snap != null) {
       applyServerSnapshot(snap, forceSnap: true);
     }
@@ -159,7 +209,12 @@ class CastAudioPlayerEngine implements AudioPlayerEngine {
 
   @override
   Future<void> stop() async {
-    await _api.stopCastSession();
+    final backend = _backend;
+    if (backend != null) {
+      await backend.stop();
+    } else {
+      await _api.stopCastSession();
+    }
     _status = AudioPlaybackStatus.idle;
     _clock.stop();
     if (!_disposed) {
@@ -177,7 +232,7 @@ class CastAudioPlayerEngine implements AudioPlayerEngine {
     if (!_disposed) {
       _positionController.add(position);
     }
-    final snap = await _api.controlCastSession(
+    final snap = await _control(
       action: 'seek',
       positionSeconds: position.inMilliseconds / 1000.0,
     );
@@ -193,7 +248,7 @@ class CastAudioPlayerEngine implements AudioPlayerEngine {
     _clock
       ..reset()
       ..start();
-    final snap = await _api.controlCastSession(action: 'speed', speed: _speed);
+    final snap = await _control(action: 'speed', speed: _speed);
     if (snap != null) {
       applyServerSnapshot(snap, forceSnap: true);
     }
@@ -201,7 +256,7 @@ class CastAudioPlayerEngine implements AudioPlayerEngine {
 
   @override
   Future<void> setVolume(double volume) async {
-    await _api.controlCastSession(
+    await _control(
       action: 'volume',
       volume: volume.clamp(0.0, 1.0),
     );

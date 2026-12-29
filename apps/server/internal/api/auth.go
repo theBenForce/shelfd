@@ -674,8 +674,8 @@ func (h *AuthHandler) MintBookMediaToken(w http.ResponseWriter, r *http.Request)
 			sec := req.TTLSeconds
 			if sec < 60 {
 				sec = 60
-			} else if sec > 7200 {
-				sec = 7200
+			} else if sec > 43200 {
+				sec = 43200
 			}
 			ttl = time.Duration(sec) * time.Second
 		}

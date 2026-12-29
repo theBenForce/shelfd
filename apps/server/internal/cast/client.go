@@ -136,7 +136,7 @@ func (c *Client) Launch(ctx context.Context, appID string) (ReceiverStatus, erro
 	if err != nil {
 		return ReceiverStatus{}, err
 	}
-	rs := parseReceiverStatus(resp)
+	rs := parseReceiverStatusForApp(resp, appID)
 	if rs.TransportID == "" {
 		return ReceiverStatus{}, errors.New("cast receiver launched without transportId")
 	}
@@ -339,7 +339,7 @@ func (c *Client) request(ctx context.Context, dest, ns string, payload map[strin
 		return nil, err
 	}
 
-	timer := time.NewTimer(8 * time.Second)
+	timer := time.NewTimer(20 * time.Second)
 	defer timer.Stop()
 
 	select {
@@ -480,6 +480,10 @@ func (c *Client) setMediaSessionID(id int) {
 }
 
 func parseReceiverStatus(body map[string]any) ReceiverStatus {
+	return parseReceiverStatusForApp(body, "")
+}
+
+func parseReceiverStatusForApp(body map[string]any, targetAppID string) ReceiverStatus {
 	var rs ReceiverStatus
 	status, _ := body["status"].(map[string]any)
 	if status == nil {
@@ -494,10 +498,24 @@ func parseReceiverStatus(body map[string]any) ReceiverStatus {
 		}
 	}
 	if apps, _ := status["applications"].([]any); len(apps) > 0 {
-		if app, _ := apps[0].(map[string]any); app != nil {
-			rs.SessionID, _ = app["sessionId"].(string)
-			rs.TransportID, _ = app["transportId"].(string)
-			rs.AppID, _ = app["appId"].(string)
+		var selected map[string]any
+		if targetAppID != "" {
+			for _, raw := range apps {
+				if app, _ := raw.(map[string]any); app != nil {
+					if id, _ := app["appId"].(string); id == targetAppID {
+						selected = app
+						break
+					}
+				}
+			}
+		}
+		if selected == nil {
+			selected, _ = apps[0].(map[string]any)
+		}
+		if selected != nil {
+			rs.SessionID, _ = selected["sessionId"].(string)
+			rs.TransportID, _ = selected["transportId"].(string)
+			rs.AppID, _ = selected["appId"].(string)
 		}
 	}
 	return rs

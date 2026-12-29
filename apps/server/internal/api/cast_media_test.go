@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -227,6 +228,50 @@ func TestCastMediaJWTScopeAndEndpoints(t *testing.T) {
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("%s %s expected 403 Forbidden, got %d", tc.method, tc.path, rec.Code)
 		}
+	}
+}
+
+func TestMintBookMediaTokenAllowsTwelveHours(t *testing.T) {
+	f := setupAPITest(t)
+	defer f.db.Close()
+	defer f.repo.Close()
+
+	authTok := f.loginAndGetToken(t)
+	book := &repository.Book{
+		Title:    "Cast TTL Book",
+		FilePath: "Author/Cast TTL Book/Cast TTL Book.epub",
+		BookType: "ebook",
+	}
+	if err := f.repo.CreateBook(context.Background(), book); err != nil {
+		t.Fatalf("create book: %v", err)
+	}
+
+	req := httptest.NewRequest(
+		http.MethodPost,
+		fmt.Sprintf("/api/v1/books/%s/media-token", book.ID),
+		strings.NewReader(`{"ttl_seconds":43200}`),
+	)
+	req.Header.Set("Authorization", "Bearer "+authTok)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		Token     string    `json:"token"`
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Token == "" {
+		t.Fatalf("expected non-empty media token")
+	}
+	remaining := time.Until(resp.ExpiresAt)
+	if remaining < 11*time.Hour+55*time.Minute || remaining > 12*time.Hour+5*time.Minute {
+		t.Fatalf("expected ~12h expiry, got %v", remaining)
 	}
 }
 
