@@ -21,6 +21,7 @@ import (
 	"github.com/shelfd/shelfd/internal/ai"
 	"github.com/shelfd/shelfd/internal/api"
 	"github.com/shelfd/shelfd/internal/cast"
+	"github.com/shelfd/shelfd/internal/castreceiver"
 	"github.com/shelfd/shelfd/internal/config"
 	"github.com/shelfd/shelfd/internal/database"
 	"github.com/shelfd/shelfd/internal/events"
@@ -300,7 +301,8 @@ func main() {
 	oauthHandler.RegisterRoutes(mux)
 	logger.Info("OAuth 2.0 & RFC 7591 Dynamic Registration enabled")
 
-	// Chromecast CastV2 Manager
+	// Chromecast CastV2 Manager & Receiver Config Store
+	castConfigStore := cast.NewConfigStore(cfg.Storage.DataDir, cfg.Cast.ReceiverAppID)
 	var castManager cast.Manager
 	if cfg.Cast.Enabled {
 		staticDevs := make([]cast.Device, 0, len(cfg.Cast.StaticDevices))
@@ -317,12 +319,14 @@ func main() {
 			})
 		}
 		castManager = cast.NewManager(cast.ManagerConfig{
-			Repo:       repo,
-			Hub:        eventHub,
-			LibraryDir: cfg.Storage.LibraryDir,
-			DataDir:    cfg.Storage.DataDir,
-			ServerPort: cfg.Server.Port,
-			LANBaseURL: cfg.Cast.LANBaseURL,
+			Repo:          repo,
+			Hub:           eventHub,
+			LibraryDir:    cfg.Storage.LibraryDir,
+			DataDir:       cfg.Storage.DataDir,
+			ServerPort:    cfg.Server.Port,
+			LANBaseURL:    cfg.Cast.LANBaseURL,
+			ReceiverAppID: cfg.Cast.ReceiverAppID,
+			ConfigStore:   castConfigStore,
 			StaticDevices: staticDevs,
 			TokenMinter: func(userID, username, bookID string, ttl time.Duration) (string, error) {
 				tok, _, err := api.GenerateCastMediaJWT(userID, username, bookID, cfg.Server.JWTSecret, ttl)
@@ -330,7 +334,7 @@ func main() {
 			},
 			Logger: logger,
 		})
-		logger.Info("Chromecast CastV2 manager enabled", "static_devices", len(staticDevs))
+		logger.Info("Chromecast CastV2 manager enabled", "static_devices", len(staticDevs), "receiver_app_id", castConfigStore.Snapshot().EffectiveAppID)
 	}
 
 	// Read-along highlight regeneration service
@@ -347,6 +351,7 @@ func main() {
 		ToolInvoker:      toolExecutor,
 		PluginHost:       pluginHost,
 		CastManager:      castManager,
+		CastConfigStore:  castConfigStore,
 		Hub:              eventHub,
 		JobManager:       jobManager,
 		ReadalongService: readalongService,
@@ -363,6 +368,10 @@ func main() {
 	})
 	mux.Handle("/api/v1/", apiRouter)
 	logger.Info("REST API enabled at /api/v1/")
+
+	// Custom Google Cast Web Receiver (CAF v3) for TV read-along book pages
+	castreceiver.RegisterRoutes(mux)
+	logger.Info("Custom Google Cast Web Receiver enabled at /cast/receiver")
 
 	// Static Flutter web application
 	webDir := resolveWebDir(cfg.Server.WebDir)

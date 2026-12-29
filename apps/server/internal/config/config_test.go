@@ -900,4 +900,19 @@ ai:
 	}
 }
 
+func TestCastReceiverAppIDConfig(t *testing.T) {
+	parsed, err := config.Parse([]byte("cast:\n  receiver_app_id: \"A1B2C3D4\"\n"))
+	if err != nil {
+		t.Fatalf("unexpected error parsing cast receiver_app_id: %v", err)
+	}
+	if parsed.Cast.ReceiverAppID != "A1B2C3D4" {
+		t.Errorf("expected ReceiverAppID A1B2C3D4, got %q", parsed.Cast.ReceiverAppID)
+	}
 
+	t.Setenv("SHELFD_CAST_RECEIVER_APP_ID", "ENV98765")
+	cfg := config.DefaultConfig()
+	config.ApplyEnvOverrides(cfg)
+	if cfg.Cast.ReceiverAppID != "ENV98765" {
+		t.Errorf("expected env override ENV98765, got %q", cfg.Cast.ReceiverAppID)
+	}
+}

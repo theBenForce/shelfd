@@ -1,0 +1,490 @@
+:root {
+  color-scheme: dark;
+  --bg-canvas: #121110;
+  --bg-surface: #1d1b18;
+  --bg-surface-elevated: rgba(29, 27, 24, 0.92);
+  --border-subtle: rgba(244, 239, 230, 0.14);
+  --ink-primary: #f4efe6;
+  --ink-secondary: #b9b0a2;
+  --ink-muted: #8a8277;
+  --accent-amber: #e5a93c;
+  --accent-terracotta: #d97757;
+  --highlight-bg: rgba(229, 169, 60, 0.34);
+  --highlight-ring: rgba(229, 169, 60, 0.55);
+  --hud-height: 58px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body {
+  inline-size: 100%;
+  block-size: 100%;
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  overflow: clip;
+  -webkit-font-smoothing: antialiased;
+}
+
+#shelfd-cast-player {
+  position: fixed;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 0;
+}
+
+#preview-audio {
+  display: none;
+}
+
+.receiver-app {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) var(--hud-height);
+  inline-size: 100dvw;
+  block-size: 100dvh;
+  background: radial-gradient(circle at 50% 25%, #201c17 0%, var(--bg-canvas) 68%);
+  overflow: clip;
+}
+
+.receiver-app[data-mode="idle"] {
+  grid-template-rows: minmax(0, 1fr) 0px;
+}
+
+.receiver-app[data-mode="idle"] .hud-bar {
+  display: none;
+}
+
+.view {
+  display: none;
+  grid-row: 1;
+  min-block-size: 0;
+  min-inline-size: 0;
+}
+
+.receiver-app[data-mode="idle"] .view-idle,
+.receiver-app[data-mode="fixed"] .view-fixed,
+.receiver-app[data-mode="reflow"] .view-reflow,
+.receiver-app[data-mode="audiobook"] .view-audiobook {
+  display: flex;
+}
+
+/* Standby / Idle */
+.view-idle {
+  align-items: safe center;
+  justify-content: center;
+  padding: 3rem;
+}
+
+.idle-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1.1rem;
+  text-align: center;
+  max-inline-size: 38rem;
+}
+
+.brand-mark {
+  display: grid;
+  place-items: center;
+  inline-size: 5rem;
+  block-size: 5rem;
+  border-radius: 1.25rem;
+  background: linear-gradient(145deg, var(--accent-amber), var(--accent-terracotta));
+  color: #161412;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 2.75rem;
+  font-weight: 700;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+}
+
+.idle-title {
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: clamp(2rem, 1.4rem + 1.8vw, 3.25rem);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.idle-status {
+  font-size: clamp(1rem, 0.9rem + 0.5vw, 1.35rem);
+  color: var(--ink-secondary);
+  line-height: 1.5;
+}
+
+/* Fixed-Layout Spread Stage */
+.view-fixed {
+  align-items: stretch;
+  justify-content: stretch;
+  background: #0d0c0b;
+}
+
+.fixed-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 100%;
+  block-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 0;
+  padding: 12px 18px;
+  overflow: clip;
+}
+
+.spread-frame-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  background: #ffffff;
+  border-radius: 4px;
+  box-shadow: 0 22px 64px rgba(0, 0, 0, 0.72);
+  overflow: clip;
+}
+
+.spread-frame-wrap[data-spread-layout="single"] .page-frame-left {
+  display: none;
+}
+
+.page-frame {
+  display: block;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  background: #ffffff;
+  flex-shrink: 0;
+}
+
+/* Reflowable 10-Foot TV Reader */
+.view-reflow {
+  justify-content: center;
+  align-items: stretch;
+  padding: 2.25rem clamp(2rem, 6vw, 6rem) 1.5rem;
+  min-block-size: 0;
+}
+
+.reflow-shell {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 1.25rem;
+  inline-size: 100%;
+  max-inline-size: 58rem;
+  min-block-size: 0;
+}
+
+.reflow-header {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding-block-end: 0.85rem;
+  border-block-end: 1px solid var(--border-subtle);
+}
+
+.reflow-book-label {
+  font-size: 0.9rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--accent-amber);
+}
+
+.reflow-chapter-title {
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: clamp(1.35rem, 1rem + 1vw, 2rem);
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.reflow-prose {
+  overflow-y: auto;
+  overflow-x: clip;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  padding-block: 1rem 35vh;
+  padding-inline-end: 0.5rem;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: clamp(1.55rem, 1.1rem + 1.35vw, 2.35rem);
+  line-height: 1.62;
+  color: rgba(244, 239, 230, 0.72);
+}
+
+.reflow-prose::-webkit-scrollbar {
+  display: none;
+}
+
+.tv-para {
+  margin-block-end: 1.25em;
+  padding: 0.35em 0.55em;
+  border-radius: 12px;
+  border-inline-start: 4px solid transparent;
+  transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
+}
+
+.tv-para.tv-heading {
+  font-size: 1.2em;
+  font-weight: 700;
+  color: var(--ink-primary);
+  margin-block-end: 0.7em;
+}
+
+.tv-para.active-para {
+  background: rgba(244, 239, 230, 0.055);
+  border-inline-start-color: var(--accent-amber);
+  color: var(--ink-primary);
+}
+
+.tv-para.is-segment-only {
+  cursor: default;
+}
+
+.tv-para.is-segment-only.active-para {
+  background: rgba(229, 169, 60, 0.22);
+  border-inline-start-color: var(--accent-amber);
+}
+
+.tv-word {
+  border-radius: 6px;
+  padding-inline: 0.08em;
+  transition: background-color 90ms ease, color 90ms ease, box-shadow 90ms ease;
+}
+
+.tv-word.active {
+  background: var(--highlight-bg);
+  color: #fffdf8;
+  box-shadow: 0 0 0 2px var(--highlight-ring);
+}
+
+.reflow-empty {
+  color: var(--ink-secondary);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 1.2rem;
+  padding-block-start: 2rem;
+}
+
+/* Audiobook Now Playing View */
+.view-audiobook {
+  align-items: safe center;
+  justify-content: center;
+  padding: 3rem 4rem;
+}
+
+.audiobook-card {
+  display: grid;
+  grid-template-columns: minmax(14rem, 22rem) minmax(0, 1fr);
+  gap: 3rem;
+  align-items: center;
+  inline-size: min(92%, 68rem);
+}
+
+.audiobook-cover {
+  display: block;
+  inline-size: 100%;
+  aspect-ratio: 2 / 3;
+  object-fit: cover;
+  border-radius: 14px;
+  background: #2a2621;
+  box-shadow: 0 28px 64px rgba(0, 0, 0, 0.65);
+}
+
+.audiobook-cover[hidden] {
+  display: none;
+}
+
+.audiobook-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  min-inline-size: 0;
+}
+
+.audiobook-eyebrow {
+  font-size: 0.9rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--accent-amber);
+}
+
+.audiobook-title {
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: clamp(2rem, 1.4rem + 2vw, 3.5rem);
+  line-height: 1.12;
+  color: var(--ink-primary);
+}
+
+.audiobook-author {
+  font-size: clamp(1.25rem, 1rem + 0.8vw, 1.75rem);
+  color: var(--ink-secondary);
+}
+
+.audiobook-chapter {
+  margin-block-start: 0.75rem;
+  font-size: clamp(1rem, 0.85rem + 0.45vw, 1.3rem);
+  color: var(--ink-muted);
+}
+
+/* Optional Caption Overlay */
+.caption-overlay {
+  position: fixed;
+  inset-block-end: calc(var(--hud-height) + 18px);
+  inset-inline: 0;
+  display: flex;
+  justify-content: center;
+  padding-inline: 4vw;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.caption-overlay[hidden] {
+  display: none;
+}
+
+.caption-text {
+  max-inline-size: 62rem;
+  padding: 0.55rem 1.25rem;
+  border-radius: 999px;
+  background: rgba(18, 17, 16, 0.88);
+  border: 1px solid rgba(229, 169, 60, 0.35);
+  color: var(--ink-primary);
+  font-size: clamp(1.1rem, 0.9rem + 0.65vw, 1.6rem);
+  text-align: center;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+}
+
+/* Error Banner */
+.error-banner {
+  position: fixed;
+  inset-block-start: 16px;
+  inset-inline: 50%;
+  transform: translateX(-50%);
+  inline-size: fit-content;
+  max-inline-size: 80vw;
+  padding: 0.6rem 1.2rem;
+  border-radius: 999px;
+  background: rgba(120, 32, 32, 0.92);
+  border: 1px solid rgba(255, 160, 160, 0.4);
+  color: #fff2f2;
+  font-size: 0.95rem;
+  z-index: 6;
+}
+
+.error-banner[hidden] {
+  display: none;
+}
+
+/* Compact Bottom HUD */
+.hud-bar {
+  position: relative;
+  grid-row: 2;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  background: var(--bg-surface-elevated);
+  border-block-start: 1px solid var(--border-subtle);
+  z-index: 5;
+}
+
+.hud-progress-track {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  block-size: 4px;
+  background: rgba(244, 239, 230, 0.12);
+}
+
+.hud-progress-fill {
+  block-size: 100%;
+  inline-size: 0%;
+  background: linear-gradient(90deg, var(--accent-terracotta), var(--accent-amber));
+  transition: inline-size 120ms linear;
+}
+
+.hud-content {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding-inline: 24px;
+  min-inline-size: 0;
+}
+
+.hud-cover {
+  display: block;
+  inline-size: 28px;
+  block-size: 40px;
+  aspect-ratio: 2 / 3;
+  object-fit: cover;
+  border-radius: 4px;
+  background: #2b2722;
+  flex-shrink: 0;
+}
+
+.hud-cover[hidden] {
+  display: none;
+}
+
+.hud-titles {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-inline-size: 0;
+  flex: 1;
+}
+
+.hud-title {
+  font-size: 0.98rem;
+  font-weight: 600;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-subtitle {
+  font-size: 0.82rem;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-status-group {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.hud-pill {
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  background: rgba(244, 239, 230, 0.12);
+  color: var(--ink-secondary);
+}
+
+.hud-pill.is-playing {
+  background: rgba(229, 169, 60, 0.22);
+  color: var(--accent-amber);
+}
+
+.hud-speed {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.82rem;
+  color: var(--ink-secondary);
+}
+
+.hud-time {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.86rem;
+  color: var(--ink-primary);
+}

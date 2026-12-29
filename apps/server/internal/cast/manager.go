@@ -35,6 +35,8 @@ type ManagerConfig struct {
 	DataDir       string
 	ServerPort    int
 	LANBaseURL    string
+	ReceiverAppID string
+	ConfigStore   *ConfigStore
 	StaticDevices []Device
 	PollInterval  time.Duration
 	ProgressEvery time.Duration
@@ -42,9 +44,10 @@ type ManagerConfig struct {
 }
 
 type Service struct {
-	cfg        ManagerConfig
-	discoverer *Discoverer
-	logger     *slog.Logger
+	cfg         ManagerConfig
+	configStore *ConfigStore
+	discoverer  *Discoverer
+	logger      *slog.Logger
 
 	mu               sync.RWMutex
 	devices          []Device
@@ -65,8 +68,13 @@ func NewManager(cfg ManagerConfig) *Service {
 	if cfg.ProgressEvery <= 0 {
 		cfg.ProgressEvery = 10 * time.Second
 	}
+	store := cfg.ConfigStore
+	if store == nil {
+		store = NewConfigStore(cfg.DataDir, cfg.ReceiverAppID)
+	}
 	return &Service{
-		cfg: cfg,
+		cfg:         cfg,
+		configStore: store,
 		discoverer: &Discoverer{
 			StaticDevices: cfg.StaticDevices,
 		},
@@ -110,6 +118,23 @@ func (s *Service) CurrentSession() *SessionSnapshot {
 	return &cp
 }
 
+func (s *Service) ReceiverConfig() ReceiverConfigSnapshot {
+	if s.configStore == nil {
+		return ReceiverConfigSnapshot{
+			EffectiveAppID: DefaultMediaReceiverAppID,
+			DefaultAppID:   DefaultMediaReceiverAppID,
+		}
+	}
+	return s.configStore.Snapshot()
+}
+
+func (s *Service) SetReceiverAppID(appID string) (ReceiverConfigSnapshot, error) {
+	if s.configStore == nil {
+		s.configStore = NewConfigStore(s.cfg.DataDir, s.cfg.ReceiverAppID)
+	}
+	return s.configStore.SetReceiverAppID(appID)
+}
+
 func (s *Service) StartSession(ctx context.Context, req StartSessionRequest) (*SessionSnapshot, error) {
 	if req.DeviceID == "" || req.BookID == "" {
 		return nil, errors.New("device_id and book_id are required")
@@ -131,7 +156,7 @@ func (s *Service) StartSession(ctx context.Context, req StartSessionRequest) (*S
 	// Stop any existing Cast session before starting a new one.
 	_ = s.StopSession(ctx)
 
-	baseURL := s.resolveLANBaseURL(device.Host)
+	baseURL := s.resolveLANBaseURL(device.Host, req.RequestOrigin)
 	token := ""
 	if s.cfg.TokenMinter != nil {
 		token, err = s.cfg.TokenMinter(req.UserID, req.Username, book.ID, 12*time.Hour)
@@ -146,10 +171,17 @@ func (s *Service) StartSession(ctx context.Context, req StartSessionRequest) (*S
 	}
 	captionsEnabled := req.CaptionsEnabled && device.HasVideo
 
+	rc := s.ReceiverConfig()
+	targetAppID := DefaultMediaReceiverAppID
+	if device.HasVideo && rc.CustomReceiverConfigured {
+		targetAppID = rc.EffectiveAppID
+	}
+
 	sessionID := uuid.NewString()
 	snap := &SessionSnapshot{
 		SessionID:       sessionID,
 		UserID:          req.UserID,
+		AppID:           targetAppID,
 		Device:          device,
 		BookID:          book.ID,
 		FileID:          req.FileID,
@@ -180,10 +212,10 @@ func (s *Service) StartSession(ctx context.Context, req StartSessionRequest) (*S
 	}
 
 	snap.Phase = PhaseLaunching
-	rs, err := client.Launch(ctx, DefaultMediaReceiverAppID)
+	rs, err := client.Launch(ctx, targetAppID)
 	if err != nil {
 		_ = client.Close()
-		return nil, fmt.Errorf("launch default receiver: %w", err)
+		return nil, fmt.Errorf("launch cast receiver %s: %w", targetAppID, err)
 	}
 	if rs.Volume > 0 {
 		snap.Volume = rs.Volume
@@ -203,6 +235,24 @@ func (s *Service) StartSession(ctx context.Context, req StartSessionRequest) (*S
 	}
 	if book.CoverPath != nil && *book.CoverPath != "" {
 		meta.Images = []MediaImage{{URL: appendToken(baseURL+"/api/v1/books/"+book.ID+"/cover", token)}}
+	}
+
+	buildCustomData := func(trackGlobalBegin, trackGlobalEnd float64, audioSrc string) map[string]any {
+		shelfdData := map[string]any{
+			"bookId":           book.ID,
+			"apiBase":          baseURL,
+			"token":            token,
+			"layout":           book.Layout,
+			"bookType":         book.BookType,
+			"title":            book.Title,
+			"artist":           artist,
+			"trackGlobalBegin": trackGlobalBegin,
+			"trackGlobalEnd":   trackGlobalEnd,
+		}
+		if audioSrc != "" {
+			shelfdData["audioSrc"] = audioSrc
+		}
+		return map[string]any{"shelfd": shelfdData}
 	}
 
 	tracks, totalDur := s.resolveMultiTrackSMIL(book)
@@ -229,6 +279,7 @@ func (s *Service) StartSession(ctx context.Context, req StartSessionRequest) (*S
 				StreamType:  "BUFFERED",
 				Duration:    tr.GlobalEnd - tr.GlobalBegin,
 				Metadata:    meta,
+				CustomData:  buildCustomData(tr.GlobalBegin, tr.GlobalEnd, tr.AudioSrc),
 			}
 			var activeIDs []int
 			if device.HasVideo {
@@ -266,6 +317,7 @@ func (s *Service) StartSession(ctx context.Context, req StartSessionRequest) (*S
 			StreamType:  "BUFFERED",
 			Duration:    snap.DurationSeconds,
 			Metadata:    meta,
+			CustomData:  buildCustomData(0, snap.DurationSeconds, ""),
 		}
 		var activeIDs []int
 		if device.HasVideo {
@@ -311,7 +363,7 @@ func (s *Service) StartSession(ctx context.Context, req StartSessionRequest) (*S
 
 	s.logger.Info("cast: session started",
 		"device", device.Name,
-		"app_id", DefaultMediaReceiverAppID,
+		"app_id", targetAppID,
 		"book_id", book.ID,
 		"session_id", sessionID,
 	)
@@ -634,9 +686,18 @@ func (s *Service) findDevice(ctx context.Context, deviceID string) (Device, erro
 	return Device{}, ErrDeviceNotFound
 }
 
-func (s *Service) resolveLANBaseURL(deviceHost string) string {
+func (s *Service) resolveLANBaseURL(deviceHost, requestOrigin string) string {
 	if strings.TrimSpace(s.cfg.LANBaseURL) != "" {
 		return strings.TrimRight(strings.TrimSpace(s.cfg.LANBaseURL), "/")
+	}
+	trimmedOrigin := strings.TrimSpace(requestOrigin)
+	if strings.HasPrefix(strings.ToLower(trimmedOrigin), "https://") {
+		if u, err := url.Parse(trimmedOrigin); err == nil {
+			host := strings.ToLower(u.Hostname())
+			if host != "" && host != "localhost" && host != "127.0.0.1" && host != "::1" {
+				return strings.TrimRight(trimmedOrigin, "/")
+			}
+		}
 	}
 	port := s.cfg.ServerPort
 	if port <= 0 {

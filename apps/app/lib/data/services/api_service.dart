@@ -1938,6 +1938,27 @@ class ApiService {
     _checkResponse(response);
   }
 
+  Future<CastReceiverConfig> getCastConfig() async {
+    final response =
+        await client.get(_uri('/api/v1/cast/config'), headers: _headers());
+    _checkResponse(response);
+    final map = jsonDecode(response.body) as Map<String, dynamic>;
+    return CastReceiverConfig.fromJson(map);
+  }
+
+  Future<CastReceiverConfig> updateCastConfig({
+    required String receiverAppId,
+  }) async {
+    final response = await client.put(
+      _uri('/api/v1/cast/config'),
+      headers: _headers(),
+      body: jsonEncode({'receiver_app_id': receiverAppId}),
+    );
+    _checkResponse(response);
+    final map = jsonDecode(response.body) as Map<String, dynamic>;
+    return CastReceiverConfig.fromJson(map);
+  }
+
   Future<List<CastDevice>> getCastDevices({bool refresh = false}) async {
     final path = refresh ? '/api/v1/cast/devices?refresh=true' : '/api/v1/cast/devices';
     final response = await client.get(_uri(path), headers: _headers());

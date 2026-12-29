@@ -501,7 +501,7 @@ func (h *BookHandler) ListBooks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *BookHandler) GetBook(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeJSONError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
@@ -693,7 +693,7 @@ func (h *BookHandler) GetBookCover(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *BookHandler) GetChapter(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeJSONError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
@@ -1462,6 +1462,11 @@ func (h *BookHandler) GetBookAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	mediaToken := strings.TrimSpace(r.URL.Query().Get("token"))
+	if mediaToken != "" && strings.HasPrefix(strings.ToLower(mimeType), "text/css") {
+		assetData = []byte(epub.RewriteCSSAssetURLs(string(assetData), bookID, assetPath, mediaToken))
+	}
+
 	modTime := time.Time{}
 	if fi, sErr := os.Stat(epubPath); sErr == nil {
 		modTime = fi.ModTime()
@@ -1469,7 +1474,11 @@ func (h *BookHandler) GetBookAsset(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", mimeType)
 	w.Header().Set("Accept-Ranges", "bytes")
-	w.Header().Set("Cache-Control", "private, max-age=86400")
+	if mediaToken != "" {
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+	} else {
+		w.Header().Set("Cache-Control", "private, max-age=86400")
+	}
 	http.ServeContent(w, r, filepath.Base(assetPath), modTime, bytes.NewReader(assetData))
 }
 
@@ -1587,7 +1596,8 @@ func (h *BookHandler) GetChapterHTML(w http.ResponseWriter, r *http.Request) {
 	if pw == nil || ph == nil || *pw <= 0 || *ph <= 0 {
 		pw, ph = reader.ExtractDocumentDimensions(string(rawHTML), docHref)
 	}
-	rewrittenHTML := epub.RewritePageHTML(string(rawHTML), bookID, docHref, pw, ph)
+	mediaToken := strings.TrimSpace(r.URL.Query().Get("token"))
+	rewrittenHTML := epub.RewritePageHTMLWithToken(string(rawHTML), bookID, docHref, pw, ph, mediaToken)
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache, must-revalidate")
@@ -2479,7 +2489,7 @@ type ReadalongResponse struct {
 // GetBookReadalong returns the EPUB 3 Media Overlays (SMIL) timeline or synthesized chapter/paragraph
 // read-along segments for synchronized audio playback, word highlighting, and page turning.
 func (h *BookHandler) GetBookReadalong(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeJSONError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}

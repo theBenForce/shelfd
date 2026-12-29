@@ -112,9 +112,65 @@ class CastDevice {
   int get hashCode => id.hashCode;
 }
 
+class CastReceiverConfig {
+  final String receiverAppId;
+  final String envReceiverAppId;
+  final String effectiveAppId;
+  final String defaultAppId;
+  final bool customReceiverConfigured;
+  final String receiverUrl;
+
+  const CastReceiverConfig({
+    this.receiverAppId = '',
+    this.envReceiverAppId = '',
+    this.effectiveAppId = 'CC1AD845',
+    this.defaultAppId = 'CC1AD845',
+    this.customReceiverConfigured = false,
+    this.receiverUrl = '',
+  });
+
+  factory CastReceiverConfig.fromJson(Map<String, dynamic> json) {
+    final defaultId = json['default_app_id']?.toString() ?? 'CC1AD845';
+    final configured = json['receiver_app_id']?.toString() ?? '';
+    final effective = json['effective_app_id']?.toString() ??
+        (configured.isNotEmpty ? configured : defaultId);
+    final customFlag = json['custom_receiver_configured'] as bool? ??
+        (configured.isNotEmpty &&
+            configured.toUpperCase() != defaultId.toUpperCase());
+    return CastReceiverConfig(
+      receiverAppId: configured,
+      envReceiverAppId: json['env_receiver_app_id']?.toString() ?? '',
+      effectiveAppId: effective,
+      defaultAppId: defaultId,
+      customReceiverConfigured: customFlag,
+      receiverUrl: json['receiver_url']?.toString() ?? '',
+    );
+  }
+
+  CastReceiverConfig copyWith({
+    String? receiverAppId,
+    String? envReceiverAppId,
+    String? effectiveAppId,
+    String? defaultAppId,
+    bool? customReceiverConfigured,
+    String? receiverUrl,
+  }) {
+    return CastReceiverConfig(
+      receiverAppId: receiverAppId ?? this.receiverAppId,
+      envReceiverAppId: envReceiverAppId ?? this.envReceiverAppId,
+      effectiveAppId: effectiveAppId ?? this.effectiveAppId,
+      defaultAppId: defaultAppId ?? this.defaultAppId,
+      customReceiverConfigured:
+          customReceiverConfigured ?? this.customReceiverConfigured,
+      receiverUrl: receiverUrl ?? this.receiverUrl,
+    );
+  }
+}
+
 class CastSessionSnapshot {
   final String sessionId;
   final String userId;
+  final String appId;
   final CastDevice device;
   final String bookId;
   final String? fileId;
@@ -131,6 +187,7 @@ class CastSessionSnapshot {
   const CastSessionSnapshot({
     required this.sessionId,
     required this.userId,
+    this.appId = '',
     required this.device,
     required this.bookId,
     this.fileId,
@@ -149,6 +206,7 @@ class CastSessionSnapshot {
     return CastSessionSnapshot(
       sessionId: json['session_id']?.toString() ?? '',
       userId: json['user_id']?.toString() ?? '',
+      appId: json['app_id']?.toString() ?? '',
       device: CastDevice.fromJson(
         (json['device'] as Map<String, dynamic>?) ?? const {},
       ),

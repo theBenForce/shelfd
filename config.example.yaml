@@ -139,6 +139,9 @@ cast:
   # Optional LAN-reachable base URL for Chromecast media fetches when running behind Docker NAT or reverse proxy.
   # Example: "http://192.168.1.50:8080" (SHELFD_CAST_LAN_BASE_URL).
   lan_base_url: ""
+  # Optional Custom Google Cast Web Receiver App ID for rendering read-along book pages on TV (SHELFD_CAST_RECEIVER_APP_ID).
+  # Register https://<your-shelfd-host>/cast/receiver/ (or a static HTTPS host like https://thebenforce.github.io/shelfd/) in Google Cast Developer Console.
+  receiver_app_id: ""
   # Optional static Cast devices for Docker bridge networks where mDNS multicast cannot cross NAT.
   # Env override: SHELFD_CAST_STATIC_DEVICES="tv1|Living Room TV|192.168.1.40:8009|true|Chromecast"
   static_devices: []

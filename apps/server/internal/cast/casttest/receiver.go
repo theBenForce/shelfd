@@ -27,6 +27,7 @@ type Receiver struct {
 
 	mu                sync.Mutex
 	appID             string
+	rejectAppID       string
 	transportID       string
 	sessionID         string
 	mediaSessionID    int
@@ -39,6 +40,7 @@ type Receiver struct {
 	activeTrackIDs    []int
 	currentItemID     int
 	loadedContentIDs  []string
+	loadedCustomData  []map[string]any
 	fetchedURLs       map[string]int
 	receivedCommands  []string
 	lastUpdate        time.Time
@@ -80,6 +82,26 @@ func StartReceiver(verifyHTTPFetches bool) (*Receiver, error) {
 
 func (r *Receiver) Close() error {
 	return r.listener.Close()
+}
+
+func (r *Receiver) SetRejectAppID(badAppID string) {
+	r.mu.Lock()
+	r.rejectAppID = badAppID
+	r.mu.Unlock()
+}
+
+func (r *Receiver) LaunchedAppAndCustomData() (string, []map[string]any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	copied := make([]map[string]any, 0, len(r.loadedCustomData))
+	for _, entry := range r.loadedCustomData {
+		cp := make(map[string]any, len(entry))
+		for k, v := range entry {
+			cp[k] = v
+		}
+		copied = append(copied, cp)
+	}
+	return r.appID, copied
 }
 
 func (r *Receiver) Snapshot() (commands []string, contentIDs []string, fetched map[string]int, activeTracks []int) {
@@ -147,7 +169,17 @@ func (r *Receiver) handleReceiverCmd(conn net.Conn, msg *cast.CastMessage, req m
 	r.mu.Lock()
 	switch reqType {
 	case "LAUNCH":
-		r.appID, _ = req["appId"].(string)
+		requestedApp, _ := req["appId"].(string)
+		if r.rejectAppID != "" && requestedApp == r.rejectAppID {
+			r.mu.Unlock()
+			r.send(conn, cast.PlatformReceiverID, msg.SourceID, cast.NamespaceReceiver, map[string]any{
+				"type":      "LAUNCH_ERROR",
+				"reason":    "NOT_FOUND",
+				"requestId": reqID,
+			})
+			return
+		}
+		r.appID = requestedApp
 	case "SET_VOLUME":
 		if vol, _ := req["volume"].(map[string]any); vol != nil {
 			if lvl, ok := vol["level"].(float64); ok {
@@ -189,6 +221,11 @@ func (r *Receiver) handleMediaCmd(conn net.Conn, msg *cast.CastMessage, req map[
 		r.currentItemID = 1
 		r.activeTrackIDs = parseIntSlice(req["activeTrackIds"])
 		if media, _ := req["media"].(map[string]any); media != nil {
+			if cd, _ := media["customData"].(map[string]any); cd != nil {
+				r.loadedCustomData = append(r.loadedCustomData, cd)
+			} else if cd, _ := req["customData"].(map[string]any); cd != nil {
+				r.loadedCustomData = append(r.loadedCustomData, cd)
+			}
 			if cid, _ := media["contentId"].(string); cid != "" {
 				r.loadedContentIDs = append(r.loadedContentIDs, cid)
 				urlsToProbe = append(urlsToProbe, cid)
@@ -226,6 +263,9 @@ func (r *Receiver) handleMediaCmd(conn net.Conn, msg *cast.CastMessage, req map[
 			for _, raw := range items {
 				if item, _ := raw.(map[string]any); item != nil {
 					if media, _ := item["media"].(map[string]any); media != nil {
+						if cd, _ := media["customData"].(map[string]any); cd != nil {
+							r.loadedCustomData = append(r.loadedCustomData, cd)
+						}
 						if cid, _ := media["contentId"].(string); cid != "" {
 							r.loadedContentIDs = append(r.loadedContentIDs, cid)
 						}

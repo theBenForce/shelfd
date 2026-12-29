@@ -26,6 +26,7 @@ type RouterConfig struct {
 	ToolInvoker      ai.ToolInvoker
 	PluginHost       *plugins.Host
 	CastManager      cast.Manager
+	CastConfigStore  *cast.ConfigStore
 	Hub              *events.Hub
 	JobManager       *jobs.Manager
 	ReadalongService *readalong.Service
@@ -80,6 +81,7 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	metadataHandler := NewMetadataHandler(cfg.Repo, cfg.DataDir, cfg.LibraryDir, cfg.Hub, logger)
 	pluginHandler := NewPluginHandler(cfg.PluginHost, logger)
 	castHandler := NewCastHandler(cfg.CastManager, logger)
+	castHandler.SetConfigOptions(cfg.CastConfigStore, cfg.Host, cfg.Port)
 	studyHandler := NewStudyHandler(cfg.Repo, cfg.AIClient, logger)
 	recapHandler := NewRecapHandler(cfg.Repo, cfg.AIClient, logger)
 	synopticHandler := NewSynopticHandler(cfg.Repo, cfg.AIClient, logger)
@@ -141,6 +143,7 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	mux.Handle("POST /api/v1/books/upload/jobs/{id}/commit", auth(http.HandlerFunc(bookHandler.CommitUploadJob)))
 	mux.Handle("DELETE /api/v1/books/upload/jobs/{id}", auth(http.HandlerFunc(bookHandler.DeleteUploadJob)))
 	mux.Handle("GET /api/v1/books/{id}", auth(http.HandlerFunc(bookHandler.GetBook)))
+	mux.Handle("HEAD /api/v1/books/{id}", auth(http.HandlerFunc(bookHandler.GetBook)))
 	mux.Handle("POST /api/v1/books/{id}/media-token", auth(http.HandlerFunc(authHandler.MintBookMediaToken)))
 	mux.Handle("PUT /api/v1/books/{id}/metadata", auth(http.HandlerFunc(bookHandler.UpdateBookMetadata)))
 	mux.Handle("POST /api/v1/books/{id}/cover", auth(http.HandlerFunc(bookHandler.UploadBookCover)))
@@ -151,6 +154,7 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	mux.Handle("GET /api/v1/books/{id}/cover", auth(http.HandlerFunc(bookHandler.GetBookCover)))
 	mux.Handle("HEAD /api/v1/books/{id}/cover", auth(http.HandlerFunc(bookHandler.GetBookCover)))
 	mux.Handle("GET /api/v1/books/{id}/readalong", auth(http.HandlerFunc(bookHandler.GetBookReadalong)))
+	mux.Handle("HEAD /api/v1/books/{id}/readalong", auth(http.HandlerFunc(bookHandler.GetBookReadalong)))
 	mux.Handle("POST /api/v1/books/{id}/readalong/regenerate", auth(http.HandlerFunc(bookHandler.RegenerateBookReadalong)))
 	mux.Handle("GET /api/v1/books/{id}/readalong.vtt", auth(http.HandlerFunc(bookHandler.GetBookReadalongVTT)))
 	mux.Handle("HEAD /api/v1/books/{id}/readalong.vtt", auth(http.HandlerFunc(bookHandler.GetBookReadalongVTT)))
@@ -162,6 +166,7 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	mux.Handle("POST /api/v1/books/{id}/chat", auth(http.HandlerFunc(bookHandler.ChatBook)))
 	mux.Handle("POST /api/v1/books/{id}/recap", auth(http.HandlerFunc(recapHandler.GenerateRecap)))
 	mux.Handle("GET /api/v1/books/{id}/chapters/{index}", auth(http.HandlerFunc(bookHandler.GetChapter)))
+	mux.Handle("HEAD /api/v1/books/{id}/chapters/{index}", auth(http.HandlerFunc(bookHandler.GetChapter)))
 	mux.Handle("GET /api/v1/chapters/{id}", auth(http.HandlerFunc(bookHandler.GetChapterDirect)))
 
 	// Audiobook streaming & management
@@ -217,6 +222,8 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	mux.Handle("POST /api/v1/library/scan", auth(http.HandlerFunc(libHandler.Scan)))
 
 	// Chromecast discovery and playback control routes
+	mux.Handle("GET /api/v1/cast/config", auth(http.HandlerFunc(castHandler.GetConfig)))
+	mux.Handle("PUT /api/v1/cast/config", auth(http.HandlerFunc(castHandler.UpdateConfig)))
 	mux.Handle("GET /api/v1/cast/devices", auth(http.HandlerFunc(castHandler.ListDevices)))
 	mux.Handle("GET /api/v1/cast/session", auth(http.HandlerFunc(castHandler.GetSession)))
 	mux.Handle("POST /api/v1/cast/session", auth(http.HandlerFunc(castHandler.StartSession)))

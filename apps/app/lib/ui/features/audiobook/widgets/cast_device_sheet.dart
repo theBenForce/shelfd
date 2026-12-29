@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../../../data/models/book.dart';
 import '../../../../data/models/cast_models.dart';
@@ -136,6 +137,88 @@ class _CastDeviceSheetState extends ConsumerState<CastDeviceSheet> {
                     color: Colors.redAccent.shade100,
                   ),
                 ),
+              ],
+              if (effectiveHasReadalong &&
+                  (castState.devices.any((d) => d.hasVideo) ||
+                      activeDevice?.hasVideo == true)) ...[
+                if (castState.receiverConfig?.customReceiverConfigured == true)
+                  Container(
+                    key: const Key('cast_sheet_tv_pages_active_banner'),
+                    margin: const EdgeInsets.only(top: 10),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: AppTokens.amberAccent.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(AppTokens.radiusMd),
+                      border: Border.all(
+                        color: AppTokens.amberAccent.withValues(alpha: 0.3),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.auto_stories_rounded,
+                          size: 16,
+                          color: AppTokens.amberAccent,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'TV Read-Along Pages (${castState.receiverConfig!.effectiveAppId})',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppTypography.bodySans(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: AppTokens.amberAccent,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                else if (castState.receiverConfig != null)
+                  Container(
+                    key: const Key('cast_sheet_tv_pages_setup_hint'),
+                    margin: const EdgeInsets.only(top: 10),
+                    padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.05),
+                      borderRadius: BorderRadius.circular(AppTokens.radiusMd),
+                      border: Border.all(color: Colors.white12),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.tv_rounded,
+                          size: 16,
+                          color: AppTokens.antiqueCream.withValues(alpha: 0.8),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Add a Custom Receiver App ID in Settings for book pages on TV.',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppTypography.bodySans(
+                              fontSize: 12,
+                              color: AppTokens.antiqueCream.withValues(alpha: 0.8),
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          key: const Key('cast_sheet_configure_receiver_button'),
+                          onPressed: () {
+                            Navigator.of(context).pop();
+                            GoRouter.maybeOf(context)?.push('/settings');
+                          },
+                          child: const Text('Settings'),
+                        ),
+                      ],
+                    ),
+                  ),
               ],
               const SizedBox(height: AppTokens.space12),
 

@@ -21,6 +21,7 @@ void main() {
       final snap = CastSessionSnapshot.fromJson({
         'session_id': 'sess-1',
         'user_id': 'user-1',
+        'app_id': 'A1B2C3D4',
         'device': {
           'id': 'tv-1',
           'name': 'Living Room TV',
@@ -41,12 +42,34 @@ void main() {
       });
 
       expect(snap.isActive, isTrue);
+      expect(snap.appId, 'A1B2C3D4');
       expect(snap.device.name, 'Living Room TV');
       expect(snap.device.hasVideo, isTrue);
       expect(snap.toAudioPlaybackStatus(), AudioPlaybackStatus.playing);
       expect(snap.positionSeconds, 14.5);
       expect(snap.speed, 1.5);
       expect(snap.captionsEnabled, isTrue);
+    });
+
+    test('parses CastReceiverConfig defaults and custom App ID', () {
+      final defCfg = CastReceiverConfig.fromJson(const {});
+      expect(defCfg.effectiveAppId, 'CC1AD845');
+      expect(defCfg.defaultAppId, 'CC1AD845');
+      expect(defCfg.customReceiverConfigured, isFalse);
+
+      final customCfg = CastReceiverConfig.fromJson(const {
+        'receiver_app_id': 'A1B2C3D4',
+        'env_receiver_app_id': 'ENV12345',
+        'effective_app_id': 'A1B2C3D4',
+        'default_app_id': 'CC1AD845',
+        'custom_receiver_configured': true,
+        'receiver_url': 'https://shelfd.example.com/cast/receiver',
+      });
+      expect(customCfg.receiverAppId, 'A1B2C3D4');
+      expect(customCfg.envReceiverAppId, 'ENV12345');
+      expect(customCfg.effectiveAppId, 'A1B2C3D4');
+      expect(customCfg.customReceiverConfigured, isTrue);
+      expect(customCfg.receiverUrl, 'https://shelfd.example.com/cast/receiver');
     });
   });
 

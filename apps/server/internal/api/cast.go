@@ -11,8 +11,11 @@ import (
 )
 
 type CastHandler struct {
-	manager cast.Manager
-	logger  *slog.Logger
+	manager     cast.Manager
+	configStore *cast.ConfigStore
+	host        string
+	port        int
+	logger      *slog.Logger
 }
 
 func NewCastHandler(manager cast.Manager, logger *slog.Logger) *CastHandler {
@@ -23,6 +26,74 @@ func NewCastHandler(manager cast.Manager, logger *slog.Logger) *CastHandler {
 		manager: manager,
 		logger:  logger,
 	}
+}
+
+func (h *CastHandler) SetConfigOptions(store *cast.ConfigStore, host string, port int) {
+	h.configStore = store
+	h.host = host
+	h.port = port
+}
+
+func (h *CastHandler) currentReceiverConfig() cast.ReceiverConfigSnapshot {
+	if h.manager != nil {
+		return h.manager.ReceiverConfig()
+	}
+	if h.configStore != nil {
+		return h.configStore.Snapshot()
+	}
+	return cast.ReceiverConfigSnapshot{
+		EffectiveAppID: cast.DefaultMediaReceiverAppID,
+		DefaultAppID:   cast.DefaultMediaReceiverAppID,
+	}
+}
+
+func (h *CastHandler) writeCastConfig(w http.ResponseWriter, r *http.Request, cfg cast.ReceiverConfigSnapshot) {
+	receiverURL := resolveExternalOrigin(r, h.host, h.port) + "/cast/receiver/"
+	writeJSON(w, http.StatusOK, map[string]any{
+		"receiver_app_id":            cfg.ReceiverAppID,
+		"env_receiver_app_id":        cfg.EnvReceiverAppID,
+		"effective_app_id":           cfg.EffectiveAppID,
+		"default_app_id":             cfg.DefaultAppID,
+		"custom_receiver_configured": cfg.CustomReceiverConfigured,
+		"receiver_url":               receiverURL,
+	})
+}
+
+func (h *CastHandler) GetConfig(w http.ResponseWriter, r *http.Request) {
+	h.writeCastConfig(w, r, h.currentReceiverConfig())
+}
+
+func (h *CastHandler) UpdateConfig(w http.ResponseWriter, r *http.Request) {
+	if h.manager == nil && h.configStore == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "Chromecast casting is disabled")
+		return
+	}
+	var req struct {
+		ReceiverAppID string `json:"receiver_app_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid JSON request body")
+		return
+	}
+
+	var (
+		cfg cast.ReceiverConfigSnapshot
+		err error
+	)
+	if h.manager != nil {
+		cfg, err = h.manager.SetReceiverAppID(req.ReceiverAppID)
+	} else {
+		cfg, err = h.configStore.SetReceiverAppID(req.ReceiverAppID)
+	}
+	if errors.Is(err, cast.ErrInvalidReceiverAppID) {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to update cast config: %v", err))
+		return
+	}
+	h.writeCastConfig(w, r, cfg)
 }
 
 func (h *CastHandler) ListDevices(w http.ResponseWriter, r *http.Request) {
@@ -68,6 +139,7 @@ func (h *CastHandler) StartSession(w http.ResponseWriter, r *http.Request) {
 	}
 	req.UserID = user.ID
 	req.Username = user.Username
+	req.RequestOrigin = resolveExternalOrigin(r, h.host, h.port)
 
 	snap, err := h.manager.StartSession(r.Context(), req)
 	if errors.Is(err, cast.ErrDeviceNotFound) {

@@ -151,3 +151,57 @@ func TestClientLifecycleAgainstLoopbackReceiver(t *testing.T) {
 		t.Fatalf("SetVolume failed: %+v %v", rs, err)
 	}
 }
+
+func TestConfigStorePersistenceAndValidation(t *testing.T) {
+	dir := t.TempDir()
+
+	// Default unconfigured store.
+	defStore := cast.NewConfigStore(dir, "")
+	defSnap := defStore.Snapshot()
+	if defSnap.EffectiveAppID != cast.DefaultMediaReceiverAppID || defSnap.CustomReceiverConfigured {
+		t.Fatalf("expected default CC1AD845 snapshot, got %+v", defSnap)
+	}
+
+	// Env-seeded store.
+	envStore := cast.NewConfigStore(dir, "ENV12345")
+	envSnap := envStore.Snapshot()
+	if envSnap.EffectiveAppID != "ENV12345" || !envSnap.CustomReceiverConfigured || envSnap.EnvReceiverAppID != "ENV12345" {
+		t.Fatalf("expected env-seeded snapshot, got %+v", envSnap)
+	}
+
+	// Validation rejections.
+	for _, bad := range []string{"ab", "bad id!", strings.Repeat("A", 33)} {
+		if _, err := envStore.SetReceiverAppID(bad); err == nil {
+			t.Fatalf("expected ErrInvalidReceiverAppID for %q", bad)
+		} else if err != cast.ErrInvalidReceiverAppID {
+			t.Fatalf("expected ErrInvalidReceiverAppID for %q, got %v", bad, err)
+		}
+	}
+
+	// Persist custom app ID and reload in a fresh store.
+	saved, err := envStore.SetReceiverAppID("CAFE1234")
+	if err != nil {
+		t.Fatalf("SetReceiverAppID valid: %v", err)
+	}
+	if saved.EffectiveAppID != "CAFE1234" || !saved.CustomReceiverConfigured {
+		t.Fatalf("unexpected saved snapshot: %+v", saved)
+	}
+	reloaded := cast.NewConfigStore(dir, "ENV12345").Snapshot()
+	if reloaded.EffectiveAppID != "CAFE1234" || reloaded.ReceiverAppID != "CAFE1234" || !reloaded.CustomReceiverConfigured {
+		t.Fatalf("unexpected reloaded snapshot: %+v", reloaded)
+	}
+
+	// Explicit empty override reverts env-seeded store to CC1AD845 across reload.
+	cleared, err := envStore.SetReceiverAppID("")
+	if err != nil {
+		t.Fatalf("SetReceiverAppID empty override: %v", err)
+	}
+	if cleared.EffectiveAppID != cast.DefaultMediaReceiverAppID || cleared.CustomReceiverConfigured {
+		t.Fatalf("expected cleared snapshot reverted to default, got %+v", cleared)
+	}
+	reloadedCleared := cast.NewConfigStore(dir, "ENV12345").Snapshot()
+	if reloadedCleared.EffectiveAppID != cast.DefaultMediaReceiverAppID || reloadedCleared.CustomReceiverConfigured || reloadedCleared.EnvReceiverAppID != "ENV12345" {
+		t.Fatalf("expected reloaded empty override to keep CC1AD845, got %+v", reloadedCleared)
+	}
+}
+

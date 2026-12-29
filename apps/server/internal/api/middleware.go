@@ -177,10 +177,12 @@ func CastScopeAllowsRequest(scopes []string, method, reqPath string) bool {
 			continue
 		}
 		switch reqPath {
-		case "/api/v1/audiobooks/" + bookID + "/stream",
+		case "/api/v1/books/" + bookID,
+			"/api/v1/audiobooks/" + bookID + "/stream",
 			"/api/v1/books/" + bookID + "/audio",
 			"/api/v1/books/" + bookID + "/cover",
 			"/api/v1/books/" + bookID + "/download",
+			"/api/v1/books/" + bookID + "/readalong",
 			"/api/v1/books/" + bookID + "/readalong.vtt":
 			return true
 		}
@@ -190,8 +192,12 @@ func CastScopeAllowsRequest(scopes []string, method, reqPath string) bool {
 		if strings.HasPrefix(reqPath, "/api/v1/books/"+bookID+"/files/") && (strings.HasSuffix(reqPath, "/stream") || strings.HasSuffix(reqPath, "/download")) {
 			return true
 		}
-		if strings.HasPrefix(reqPath, "/api/v1/books/"+bookID+"/chapters/") && strings.HasSuffix(reqPath, "/html") {
-			return true
+		chapPrefix := "/api/v1/books/" + bookID + "/chapters/"
+		if strings.HasPrefix(reqPath, chapPrefix) {
+			rest := strings.TrimPrefix(reqPath, chapPrefix)
+			if rest != "" && (!strings.Contains(rest, "/") || (strings.HasSuffix(rest, "/html") && strings.Count(rest, "/") == 1)) {
+				return true
+			}
 		}
 	}
 	return false

@@ -243,6 +243,7 @@ type StaticCastDevice struct {
 type CastConfig struct {
 	Enabled       bool               `yaml:"enabled"`
 	LANBaseURL    string             `yaml:"lan_base_url,omitempty"`
+	ReceiverAppID string             `yaml:"receiver_app_id,omitempty"`
 	StaticDevices []StaticCastDevice `yaml:"static_devices,omitempty"`
 }
 
@@ -1034,6 +1035,9 @@ func ApplyEnvOverrides(cfg *Config) {
 	}
 	if v := os.Getenv("SHELFD_CAST_LAN_BASE_URL"); v != "" {
 		cfg.Cast.LANBaseURL = strings.TrimRight(strings.TrimSpace(v), "/")
+	}
+	if v, ok := os.LookupEnv("SHELFD_CAST_RECEIVER_APP_ID"); ok {
+		cfg.Cast.ReceiverAppID = strings.TrimSpace(v)
 	}
 	if v, ok := os.LookupEnv("SHELFD_CAST_STATIC_DEVICES"); ok {
 		cfg.Cast.StaticDevices = parseStaticCastDevicesEnv(v)

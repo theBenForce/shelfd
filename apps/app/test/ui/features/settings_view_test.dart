@@ -425,4 +425,94 @@ void main() {
     expect(deletedTokenId, 'tok-tablet');
     expect(find.text('Shelfd Android (Galaxy Tab)'), findsNothing);
   });
+
+  testWidgets('SettingsView displays Cast receiver URL, saves Custom App ID, and clears back to default', (tester) async {
+    setLargeViewport(tester);
+
+    String? savedAppId;
+    final mockClient = MockClient((request) async {
+      if (request.url.path == '/api/v1/auth/tokens') {
+        return http.Response(jsonEncode({'tokens': []}), 200);
+      }
+      if (request.url.path == '/api/v1/cast/devices') {
+        return http.Response(jsonEncode({'devices': []}), 200);
+      }
+      if (request.url.path == '/api/v1/cast/session') {
+        return http.Response(jsonEncode({'session': null}), 200);
+      }
+      if (request.url.path == '/api/v1/cast/config' && request.method == 'GET') {
+        return http.Response(
+          jsonEncode({
+            'receiver_app_id': '',
+            'env_receiver_app_id': '',
+            'effective_app_id': 'CC1AD845',
+            'default_app_id': 'CC1AD845',
+            'custom_receiver_configured': false,
+            'receiver_url': 'http://localhost:8080/cast/receiver/',
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/api/v1/cast/config' && request.method == 'PUT') {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        savedAppId = body['receiver_app_id']?.toString() ?? '';
+        final isCustom = savedAppId!.isNotEmpty;
+        return http.Response(
+          jsonEncode({
+            'receiver_app_id': savedAppId,
+            'env_receiver_app_id': '',
+            'effective_app_id': isCustom ? savedAppId : 'CC1AD845',
+            'default_app_id': 'CC1AD845',
+            'custom_receiver_configured': isCustom,
+            'receiver_url': 'http://localhost:8080/cast/receiver/',
+          }),
+          200,
+        );
+      }
+      return http.Response('Not Found', 404);
+    });
+
+    final api = ApiService(
+      baseUrl: 'http://localhost:8080',
+      token: 'test-token-123',
+      client: mockClient,
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          sharedPreferencesProvider.overrideWithValue(prefs),
+          queueProvider.overrideWith(() => FakeQueueNotifier()),
+          apiServiceProvider.overrideWithValue(api),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.buildTheme(ReadingThemeMode.bone),
+          home: const SettingsView(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('cast_settings_card')), findsOneWidget);
+    expect(find.text('http://localhost:8080/cast/receiver/'), findsOneWidget);
+    expect(find.text('Default Audio'), findsOneWidget);
+
+    await tester.ensureVisible(find.byKey(const Key('cast_receiver_app_id_input')));
+    await tester.enterText(find.byKey(const Key('cast_receiver_app_id_input')), 'A1B2C3D4');
+    await tester.ensureVisible(find.byKey(const Key('cast_receiver_app_id_save_button')));
+    await tester.tap(find.byKey(const Key('cast_receiver_app_id_save_button')));
+    await tester.pumpAndSettle();
+
+    expect(savedAppId, 'A1B2C3D4');
+    expect(find.text('Custom Receiver'), findsOneWidget);
+    expect(find.textContaining('Saved Custom Receiver App ID (A1B2C3D4)'), findsOneWidget);
+
+    await tester.ensureVisible(find.byKey(const Key('cast_receiver_app_id_clear_button')));
+    await tester.tap(find.byKey(const Key('cast_receiver_app_id_clear_button')));
+    await tester.pumpAndSettle();
+
+    expect(savedAppId, '');
+    expect(find.text('Default Audio'), findsOneWidget);
+    expect(find.textContaining('Reverted to default receiver (CC1AD845)'), findsOneWidget);
+  });
 }
