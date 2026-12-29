@@ -1,3 +1,10 @@
+## [1.43.1](https://github.com/theBenForce/shelfd/compare/v1.43.0...v1.43.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cast:** add client-local LAN discovery and direct CastV2 sender for native apps ([#132](https://github.com/theBenForce/shelfd/issues/132)) ([e13c485](https://github.com/theBenForce/shelfd/commit/e13c485af039337ad6d4f4c565876848de0204cc))
+
 # [1.43.0](https://github.com/theBenForce/shelfd/compare/v1.42.1...v1.43.0) (2026-12-16)
 
 
