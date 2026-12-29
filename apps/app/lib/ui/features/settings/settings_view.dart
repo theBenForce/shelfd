@@ -1402,8 +1402,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         final receiverUrl = (cfg != null && cfg.receiverUrl.isNotEmpty)
             ? cfg.receiverUrl
             : (trimmedServer.isNotEmpty
-                ? '$trimmedServer/cast/receiver'
-                : '/cast/receiver');
+                ? '$trimmedServer/cast/receiver/'
+                : '/cast/receiver/');
         final hasOverrideToClear =
             (cfg?.receiverAppId.isNotEmpty ?? false) || isCustom;
 
@@ -1474,6 +1474,11 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                     ),
                   ],
                 ),
+              ),
+              const SizedBox(height: AppTokens.space4),
+              Text(
+                'You can also register a static HTTPS receiver (such as GitHub Pages); Shelfd passes your server domain dynamically when casting.',
+                style: AppTypography.captionSans(color: c.mutedInk),
               ),
               const SizedBox(height: AppTokens.space16),
               Text(

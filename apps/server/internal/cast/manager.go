@@ -156,7 +156,7 @@ func (s *Service) StartSession(ctx context.Context, req StartSessionRequest) (*S
 	// Stop any existing Cast session before starting a new one.
 	_ = s.StopSession(ctx)
 
-	baseURL := s.resolveLANBaseURL(device.Host)
+	baseURL := s.resolveLANBaseURL(device.Host, req.RequestOrigin)
 	token := ""
 	if s.cfg.TokenMinter != nil {
 		token, err = s.cfg.TokenMinter(req.UserID, req.Username, book.ID, 12*time.Hour)
@@ -686,9 +686,18 @@ func (s *Service) findDevice(ctx context.Context, deviceID string) (Device, erro
 	return Device{}, ErrDeviceNotFound
 }
 
-func (s *Service) resolveLANBaseURL(deviceHost string) string {
+func (s *Service) resolveLANBaseURL(deviceHost, requestOrigin string) string {
 	if strings.TrimSpace(s.cfg.LANBaseURL) != "" {
 		return strings.TrimRight(strings.TrimSpace(s.cfg.LANBaseURL), "/")
+	}
+	trimmedOrigin := strings.TrimSpace(requestOrigin)
+	if strings.HasPrefix(strings.ToLower(trimmedOrigin), "https://") {
+		if u, err := url.Parse(trimmedOrigin); err == nil {
+			host := strings.ToLower(u.Hostname())
+			if host != "" && host != "localhost" && host != "127.0.0.1" && host != "::1" {
+				return strings.TrimRight(trimmedOrigin, "/")
+			}
+		}
 	}
 	port := s.cfg.ServerPort
 	if port <= 0 {

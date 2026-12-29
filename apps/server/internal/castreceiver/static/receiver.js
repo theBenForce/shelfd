@@ -927,8 +927,13 @@
       } catch (_) {}
     }
 
+    var queryApiBase = '';
+    try {
+      queryApiBase = (new URLSearchParams(window.location.search).get('api_base') || '').trim();
+    } catch (_) {}
+
     return {
-      apiBase: trimTrailingSlash(apiBase || window.location.origin),
+      apiBase: trimTrailingSlash(apiBase || queryApiBase || window.location.origin),
       bookId: bookId,
       token: token,
       audioSrc: audioSrc,

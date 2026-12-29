@@ -48,7 +48,7 @@ func (h *CastHandler) currentReceiverConfig() cast.ReceiverConfigSnapshot {
 }
 
 func (h *CastHandler) writeCastConfig(w http.ResponseWriter, r *http.Request, cfg cast.ReceiverConfigSnapshot) {
-	receiverURL := resolveExternalOrigin(r, h.host, h.port) + "/cast/receiver"
+	receiverURL := resolveExternalOrigin(r, h.host, h.port) + "/cast/receiver/"
 	writeJSON(w, http.StatusOK, map[string]any{
 		"receiver_app_id":            cfg.ReceiverAppID,
 		"env_receiver_app_id":        cfg.EnvReceiverAppID,
@@ -139,6 +139,7 @@ func (h *CastHandler) StartSession(w http.ResponseWriter, r *http.Request) {
 	}
 	req.UserID = user.ID
 	req.Username = user.Username
+	req.RequestOrigin = resolveExternalOrigin(r, h.host, h.port)
 
 	snap, err := h.manager.StartSession(r.Context(), req)
 	if errors.Is(err, cast.ErrDeviceNotFound) {

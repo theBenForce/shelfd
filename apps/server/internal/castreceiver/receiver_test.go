@@ -14,11 +14,31 @@ func TestCastReceiverRoutesAndHeaders(t *testing.T) {
 	mux := http.NewServeMux()
 	castreceiver.RegisterRoutes(mux)
 
+	// Bare /cast/receiver redirects to /cast/receiver/ so relative asset URLs resolve.
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"/cast/receiver", "/cast/receiver/"},
+		{"/cast/receiver?book_id=b1&token=t1", "/cast/receiver/?book_id=b1&token=t1"},
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			req := httptest.NewRequest(method, tc.path, nil)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusFound {
+				t.Fatalf("%s %s expected 302 redirect, got %d", method, tc.path, rec.Code)
+			}
+			if got := rec.Header().Get("Location"); got != tc.want {
+				t.Fatalf("%s %s Location = %q, want %q", method, tc.path, got, tc.want)
+			}
+		}
+	}
+
 	cases := []struct {
 		path        string
 		contentType string
 	}{
-		{"/cast/receiver", "text/html; charset=utf-8"},
 		{"/cast/receiver/", "text/html; charset=utf-8"},
 		{"/cast/receiver/receiver.css", "text/css; charset=utf-8"},
 		{"/cast/receiver/receiver.js", "application/javascript; charset=utf-8"},
@@ -49,10 +69,13 @@ func TestCastReceiverRoutesAndHeaders(t *testing.T) {
 			if method == http.MethodHead && len(body) != 0 {
 				t.Fatalf("%s %s expected empty body, got %d bytes", method, tc.path, len(body))
 			}
-			if tc.path == "/cast/receiver" && method == http.MethodGet {
+			if tc.path == "/cast/receiver/" && method == http.MethodGet {
 				html := string(body)
-				if !strings.Contains(html, "/cast/receiver/receiver.css") || !strings.Contains(html, "/cast/receiver/receiver.js") {
-					t.Fatalf("expected root-relative receiver asset URLs in index.html")
+				if !strings.Contains(html, `"./receiver.css"`) || !strings.Contains(html, `"./receiver.js"`) {
+					t.Fatalf("expected relative receiver asset URLs in index.html")
+				}
+				if strings.Contains(html, "/cast/receiver/receiver.") {
+					t.Fatalf("unexpected root-relative /cast/receiver/receiver.* URL in index.html")
 				}
 			}
 		}

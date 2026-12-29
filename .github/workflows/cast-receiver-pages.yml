@@ -1,0 +1,57 @@
+name: Deploy Cast Receiver to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'apps/server/internal/castreceiver/static/**'
+      - '.github/workflows/cast-receiver-pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-cast-receiver
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy Cast Receiver
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Assemble receiver static bundle
+        run: |
+          set -euo pipefail
+          rm -rf _site
+          mkdir -p _site/cast/receiver
+          cp apps/server/internal/castreceiver/static/index.html \
+             apps/server/internal/castreceiver/static/receiver.css \
+             apps/server/internal/castreceiver/static/receiver.js \
+             _site/
+          cp apps/server/internal/castreceiver/static/index.html \
+             apps/server/internal/castreceiver/static/receiver.css \
+             apps/server/internal/castreceiver/static/receiver.js \
+             _site/cast/receiver/
+          touch _site/.nojekyll
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

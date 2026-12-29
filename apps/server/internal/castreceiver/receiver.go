@@ -49,7 +49,13 @@ func Handler() http.Handler {
 
 		p := strings.TrimPrefix(r.URL.Path, "/cast/receiver")
 		switch p {
-		case "", "/", "/index.html":
+		case "":
+			target := "/cast/receiver/"
+			if r.URL.RawQuery != "" {
+				target += "?" + r.URL.RawQuery
+			}
+			http.Redirect(w, r, target, http.StatusFound)
+		case "/", "/index.html":
 			serveAsset(w, r, "index.html", "text/html; charset=utf-8")
 		case "/receiver.css":
 			serveAsset(w, r, "receiver.css", "text/css; charset=utf-8")

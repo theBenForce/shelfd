@@ -307,8 +307,8 @@ func TestCastConfigAndCustomReceiverLaunch(t *testing.T) {
 	if cfgResp.EffectiveAppID != cast.DefaultMediaReceiverAppID || cfgResp.CustomReceiverConfigured {
 		t.Fatalf("unexpected default cast config: %+v", cfgResp)
 	}
-	if !strings.HasSuffix(cfgResp.ReceiverURL, "/cast/receiver") {
-		t.Fatalf("expected receiver_url ending in /cast/receiver, got %q", cfgResp.ReceiverURL)
+	if !strings.HasSuffix(cfgResp.ReceiverURL, "/cast/receiver/") {
+		t.Fatalf("expected receiver_url ending in /cast/receiver/, got %q", cfgResp.ReceiverURL)
 	}
 
 	// 2. Invalid PUT returns 400.
@@ -422,4 +422,92 @@ func TestCastConfigAndCustomReceiverLaunch(t *testing.T) {
 		t.Fatalf("expected TV app reverted to %s after clear, got %q", cast.DefaultMediaReceiverAppID, tvAppAfterClear)
 	}
 }
+
+func TestCastStartSession_ForwardsHTTPSOriginWhenLANBaseURLUnset(t *testing.T) {
+	f := setupAPITest(t)
+	defer f.db.Close()
+	defer f.repo.Close()
+
+	tvRec, err := casttest.StartReceiver(false)
+	if err != nil {
+		t.Fatalf("start tv receiver: %v", err)
+	}
+	defer tvRec.Close()
+
+	hub := events.NewHub()
+	configStore := cast.NewConfigStore(f.dataDir, "A1B2C3D4")
+	mgr := cast.NewManager(cast.ManagerConfig{
+		Repo:        f.repo,
+		Hub:         hub,
+		LibraryDir:  f.libDir,
+		DataDir:     f.dataDir,
+		LANBaseURL:  "",
+		ConfigStore: configStore,
+		StaticDevices: []cast.Device{
+			{ID: "tv-1", Name: "Living Room TV", Model: "Chromecast", Host: tvRec.Host, Port: tvRec.Port, HasVideo: true, HasAudio: true, IsStatic: true},
+		},
+		PollInterval:  150 * time.Millisecond,
+		ProgressEvery: 200 * time.Millisecond,
+		TokenMinter: func(userID, username, bookID string, ttl time.Duration) (string, error) {
+			tok, _, err := api.GenerateCastMediaJWT(userID, username, bookID, f.jwtSecret, ttl)
+			return tok, err
+		},
+	})
+	defer mgr.Close()
+
+	f.handler = api.NewRouter(api.RouterConfig{
+		Repo:            f.repo,
+		CastManager:     mgr,
+		CastConfigStore: configStore,
+		Hub:             hub,
+		DataDir:         f.dataDir,
+		LibraryDir:      f.libDir,
+		JWTSecret:       f.jwtSecret,
+	})
+
+	token := f.loginAndGetToken(t)
+	epubBytes := buildLargeAudioEPUB(t, bytes.Repeat([]byte{0x49, 0x44, 0x33}, 64))
+	bookRel := filepath.Join("Test Author", "HTTPS Cast Book", "HTTPS Cast Book.epub")
+	bookFull := filepath.Join(f.libDir, bookRel)
+	if err := os.MkdirAll(filepath.Dir(bookFull), 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(bookFull, epubBytes, 0644); err != nil {
+		t.Fatalf("write epub: %v", err)
+	}
+	dur := 9.0
+	book := &repository.Book{
+		Title:           "HTTPS Cast Book",
+		FilePath:        bookRel,
+		BookType:        "ebook",
+		DurationSeconds: &dur,
+	}
+	if err := f.repo.CreateBook(context.Background(), book); err != nil {
+		t.Fatalf("create book: %v", err)
+	}
+
+	body, _ := json.Marshal(map[string]any{"device_id": "tv-1", "book_id": book.ID})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/cast/session", bytes.NewReader(body))
+	req.Host = "shelfd.domain.tld"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/cast/session expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	_, customData := tvRec.LaunchedAppAndCustomData()
+	if len(customData) == 0 {
+		t.Fatalf("expected customData attached on TV load/queue_load")
+	}
+	shelfdData, ok := customData[0]["shelfd"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected customData.shelfd map, got %+v", customData[0])
+	}
+	if got := shelfdData["apiBase"]; got != "https://shelfd.domain.tld" {
+		t.Fatalf("expected customData.shelfd.apiBase = %q, got %q", "https://shelfd.domain.tld", got)
+	}
+}
+
 

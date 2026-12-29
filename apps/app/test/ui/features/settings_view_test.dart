@@ -448,7 +448,7 @@ void main() {
             'effective_app_id': 'CC1AD845',
             'default_app_id': 'CC1AD845',
             'custom_receiver_configured': false,
-            'receiver_url': 'http://localhost:8080/cast/receiver',
+            'receiver_url': 'http://localhost:8080/cast/receiver/',
           }),
           200,
         );
@@ -464,7 +464,7 @@ void main() {
             'effective_app_id': isCustom ? savedAppId : 'CC1AD845',
             'default_app_id': 'CC1AD845',
             'custom_receiver_configured': isCustom,
-            'receiver_url': 'http://localhost:8080/cast/receiver',
+            'receiver_url': 'http://localhost:8080/cast/receiver/',
           }),
           200,
         );
@@ -494,7 +494,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('cast_settings_card')), findsOneWidget);
-    expect(find.text('http://localhost:8080/cast/receiver'), findsOneWidget);
+    expect(find.text('http://localhost:8080/cast/receiver/'), findsOneWidget);
     expect(find.text('Default Audio'), findsOneWidget);
 
     await tester.ensureVisible(find.byKey(const Key('cast_receiver_app_id_input')));

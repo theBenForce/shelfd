@@ -77,6 +77,7 @@ type ReceiverConfigSnapshot struct {
 type StartSessionRequest struct {
 	UserID          string  `json:"-"`
 	Username        string  `json:"-"`
+	RequestOrigin   string  `json:"-"`
 	DeviceID        string  `json:"device_id"`
 	BookID          string  `json:"book_id"`
 	FileID          string  `json:"file_id,omitempty"`
