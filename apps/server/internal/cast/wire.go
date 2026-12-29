@@ -88,6 +88,11 @@ func UnmarshalCastMessage(data []byte) (*CastMessage, error) {
 			case 5:
 				msg.PayloadType = uint32(val)
 			}
+		case 1: // 64-bit
+			if 8 > len(data)-pos {
+				return nil, fmt.Errorf("truncated 64-bit field %d", fieldNum)
+			}
+			pos += 8
 		case 2: // length-delimited
 			length, ln := binary.Uvarint(data[pos:])
 			if ln <= 0 {
@@ -113,6 +118,11 @@ func UnmarshalCastMessage(data []byte) (*CastMessage, error) {
 				copy(cp, raw)
 				msg.PayloadBinary = cp
 			}
+		case 5: // 32-bit
+			if 4 > len(data)-pos {
+				return nil, fmt.Errorf("truncated 32-bit field %d", fieldNum)
+			}
+			pos += 4
 		default:
 			return nil, fmt.Errorf("unsupported protobuf wire type %d on field %d", wireType, fieldNum)
 		}

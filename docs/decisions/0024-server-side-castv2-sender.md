@@ -38,5 +38,17 @@ Chosen option: **Option 4 (Pure-Go CastV2 sender in `apps/server/internal/cast` 
 
 ### Negative consequences
 
-* Docker bridge deployments cannot receive LAN mDNS multicast packets without `network_mode: host` or explicit `SHELFD_CAST_STATIC_DEVICES` and `SHELFD_CAST_LAN_BASE_URL` configuration.
+* Docker bridge deployments cannot receive LAN mDNS multicast packets on the server without `network_mode: host` or explicit `SHELFD_CAST_STATIC_DEVICES` and `SHELFD_CAST_LAN_BASE_URL` configuration.
 * On-TV visual read-along in Phase 1 uses WebVTT captions on `CC1AD845` rather than full EPUB page rendering on the TV (which can be added later via an optional Custom Web Receiver).
+
+## Addendum (2026-12-29): Hybrid client-local discovery and CastV2 sender
+
+When Shelfd runs inside a Docker bridge container behind a reverse proxy on a public DNS hostname, server-side mDNS cannot cross Docker NAT to discover LAN Chromecasts and server-side CastV2 cannot always reach the listener's TV directly.
+
+To support this deployment out of the box without giving up browser or LAN server-side casting:
+
+* **Native clients (`!kIsWeb`)** discover `_googlecast._tcp` receivers directly on the user's Wi-Fi LAN via Android `NsdManager` (serialized FIFO `resolveService` queue with `WifiManager.MulticastLock`) plus a pure-Dart DNS-SD UDP fallback across active IPv4 interfaces.
+* **Direct CastV2 TLS sessions (`LocalCastTransport`)** connect from the native app to `<tv-ip>:<port>` using a 12-hour book-scoped `cast:media:<bookID>` JWT (`POST /api/v1/books/{id}/media-token`) and `apiService.baseUrl` media/cover/WebVTT URLs. `CastAudioPlayerEngine` swaps cleanly via `CastControlBackend`, preserving 100 ms read-along highlights and page turns while persisting playback progress to `/api/v1/audiobooks/{id}/progress`.
+* **Web clients (`dart.library.js_interop`)** compile cleanly without `dart:io` and continue using server-side `/api/v1/cast/*` endpoints.
+* Server-side mDNS discovery (`apps/server/internal/cast/discovery.go`) also gained multi-packet DNS-SD accumulation, `QU`/`QM` multi-interface queries, follow-up `SRV`/`TXT`/`A` lookups, and sender-IP fallback, while `MintBookMediaToken` raised its max `ttl_seconds` clamp from `7200` to `43200` (12 hours).
+
