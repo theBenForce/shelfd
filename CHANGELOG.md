@@ -1,3 +1,10 @@
+# [1.44.0](https://github.com/theBenForce/shelfd/compare/v1.43.1...v1.44.0) (2026-12-29)
+
+
+### Features
+
+* **cast:** render read-along book pages on TV via custom Cast web receiver ([#133](https://github.com/theBenForce/shelfd/issues/133)) ([24dbca6](https://github.com/theBenForce/shelfd/commit/24dbca66bd74289d8c07c59a2427721bde2c417f))
+
 ## [1.43.1](https://github.com/theBenForce/shelfd/compare/v1.43.0...v1.43.1) (2026-12-29)
 
 
