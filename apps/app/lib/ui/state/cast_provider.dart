@@ -11,15 +11,19 @@ import 'providers.dart';
 class CastState {
   final List<CastDevice> devices;
   final CastSessionSnapshot? session;
+  final CastReceiverConfig? receiverConfig;
   final bool isDiscovering;
   final bool isBusy;
+  final bool isSavingConfig;
   final String? errorMessage;
 
   const CastState({
     this.devices = const [],
     this.session,
+    this.receiverConfig,
     this.isDiscovering = false,
     this.isBusy = false,
+    this.isSavingConfig = false,
     this.errorMessage,
   });
 
@@ -30,16 +34,20 @@ class CastState {
     List<CastDevice>? devices,
     CastSessionSnapshot? session,
     bool clearSession = false,
+    CastReceiverConfig? receiverConfig,
     bool? isDiscovering,
     bool? isBusy,
+    bool? isSavingConfig,
     String? errorMessage,
     bool clearError = false,
   }) {
     return CastState(
       devices: devices ?? this.devices,
       session: clearSession ? null : (session ?? this.session),
+      receiverConfig: receiverConfig ?? this.receiverConfig,
       isDiscovering: isDiscovering ?? this.isDiscovering,
       isBusy: isBusy ?? this.isBusy,
+      isSavingConfig: isSavingConfig ?? this.isSavingConfig,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
     );
   }
@@ -90,7 +98,7 @@ class CastNotifier extends Notifier<CastState> {
       _localSessionSub?.cancel();
     });
 
-    unawaited(_bootstrap());
+    unawaited(Future<void>.microtask(_bootstrap));
     _reconcileTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       if (!_isDisposed && state.isConnected) {
         unawaited(refreshSession());
@@ -101,8 +109,44 @@ class CastNotifier extends Notifier<CastState> {
   }
 
   Future<void> _bootstrap() async {
-    await refreshSession();
-    await refreshDevices(refresh: false);
+    await Future.wait([
+      refreshCastConfig(),
+      refreshSession(),
+      refreshDevices(refresh: false),
+    ]);
+  }
+
+  Future<void> refreshCastConfig() async {
+    if (_isDisposed) return;
+    try {
+      final cfg = await _api.getCastConfig();
+      if (_isDisposed) return;
+      state = state.copyWith(receiverConfig: cfg);
+    } catch (_) {
+      // Ignore transient config fetch errors; defaults fall back to CC1AD845.
+    }
+  }
+
+  Future<bool> saveReceiverAppId(String appId) async {
+    if (_isDisposed) return false;
+    state = state.copyWith(isSavingConfig: true, clearError: true);
+    try {
+      final cfg = await _api.updateCastConfig(receiverAppId: appId.trim());
+      if (_isDisposed) return false;
+      state = state.copyWith(
+        receiverConfig: cfg,
+        isSavingConfig: false,
+        clearError: true,
+      );
+      return true;
+    } catch (e) {
+      if (_isDisposed) return false;
+      state = state.copyWith(
+        isSavingConfig: false,
+        errorMessage: 'Failed to save Cast receiver App ID: $e',
+      );
+      return false;
+    }
   }
 
   Future<void> refreshDevices({bool refresh = true}) async {
@@ -291,7 +335,10 @@ class CastNotifier extends Notifier<CastState> {
     final useLocal = device.isLocal && _localTransport.isSupported;
     final hasReadalong = book.hasReadalong ||
         playerState.playbackMode == AudioPlaybackMode.readalong;
-    final wantCaptions = captionsEnabled ?? (device.hasVideo && hasReadalong);
+    final customReceiverActive = device.hasVideo &&
+        (state.receiverConfig?.customReceiverConfigured ?? false);
+    final wantCaptions =
+        captionsEnabled ?? (device.hasVideo && hasReadalong && !customReceiverActive);
     final startPos = playerState.isAtEnd
         ? 0.0
         : playerState.position.inMilliseconds / 1000.0;
@@ -308,6 +355,7 @@ class CastNotifier extends Notifier<CastState> {
           speed: playerState.speed,
           captionsEnabled: wantCaptions,
           hasReadalong: hasReadalong,
+          receiverAppId: state.receiverConfig?.effectiveAppId,
         );
       } else {
         if (_localTransport.hasActiveSession) {

@@ -335,6 +335,133 @@ void main() {
       await castEngine.dispose();
     }
   });
+
+  testWidgets('CastDeviceSheet renders TV pages active banner without overflow at 320x640', (tester) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs);
+    final api = ApiService(
+      baseUrl: 'http://localhost:8080',
+      token: 'tok',
+      client: MockClient((_) async => http.Response(jsonEncode({'devices': []}), 200)),
+    );
+    const tv = CastDevice(
+      id: 'tv-1',
+      name: 'Living Room TV',
+      model: 'Google TV',
+      host: '192.168.1.40',
+      hasVideo: true,
+    );
+
+    final activeEngine = CastAudioPlayerEngine(api);
+    try {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            storageServiceProvider.overrideWithValue(storage),
+            apiServiceProvider.overrideWithValue(api),
+            audioPlayerEngineProvider.overrideWithValue(SimulatedAudioPlayerEngine()),
+            castAudioEngineProvider.overrideWithValue(activeEngine),
+            castProvider.overrideWith(
+              () => _FakeCastNotifier(
+                const CastState(
+                  devices: [tv],
+                  receiverConfig: CastReceiverConfig(
+                    receiverAppId: 'A1B2C3D4',
+                    effectiveAppId: 'A1B2C3D4',
+                    customReceiverConfigured: true,
+                  ),
+                ),
+              ),
+            ),
+          ],
+          child: const MaterialApp(
+            home: Scaffold(
+              body: CastDeviceSheet(
+                book: Book(id: 'b1', title: 'Peter Rabbit', hasReadalong: true),
+                hasReadalong: true,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('cast_sheet_tv_pages_active_banner')), findsOneWidget);
+      expect(find.textContaining('A1B2C3D4'), findsOneWidget);
+      expect(find.byKey(const Key('cast_sheet_tv_pages_setup_hint')), findsNothing);
+      expect(tester.takeException(), isNull);
+    } finally {
+      await activeEngine.dispose();
+    }
+  });
+
+  testWidgets('CastDeviceSheet renders TV pages setup hint without overflow at 375x812', (tester) async {
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs);
+    final api = ApiService(
+      baseUrl: 'http://localhost:8080',
+      token: 'tok',
+      client: MockClient((_) async => http.Response(jsonEncode({'devices': []}), 200)),
+    );
+    const tv = CastDevice(
+      id: 'tv-1',
+      name: 'Living Room TV',
+      model: 'Google TV',
+      host: '192.168.1.40',
+      hasVideo: true,
+    );
+
+    final hintEngine = CastAudioPlayerEngine(api);
+    try {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            storageServiceProvider.overrideWithValue(storage),
+            apiServiceProvider.overrideWithValue(api),
+            audioPlayerEngineProvider.overrideWithValue(SimulatedAudioPlayerEngine()),
+            castAudioEngineProvider.overrideWithValue(hintEngine),
+            castProvider.overrideWith(
+              () => _FakeCastNotifier(
+                const CastState(
+                  devices: [tv],
+                  receiverConfig: CastReceiverConfig(
+                    effectiveAppId: 'CC1AD845',
+                    customReceiverConfigured: false,
+                  ),
+                ),
+              ),
+            ),
+          ],
+          child: const MaterialApp(
+            home: Scaffold(
+              body: CastDeviceSheet(
+                book: Book(id: 'b1', title: 'Peter Rabbit', hasReadalong: true),
+                hasReadalong: true,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('cast_sheet_tv_pages_setup_hint')), findsOneWidget);
+      expect(find.byKey(const Key('cast_sheet_configure_receiver_button')), findsOneWidget);
+      expect(find.byKey(const Key('cast_sheet_tv_pages_active_banner')), findsNothing);
+      expect(tester.takeException(), isNull);
+    } finally {
+      await hintEngine.dispose();
+    }
+  });
 }
 
 class _ErrorOnConnectCastNotifier extends _FakeCastNotifier {

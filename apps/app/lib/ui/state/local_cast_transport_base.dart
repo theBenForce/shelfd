@@ -24,6 +24,7 @@ abstract class LocalCastTransport implements CastControlBackend {
     double speed = 1.0,
     bool captionsEnabled = false,
     bool hasReadalong = false,
+    String? receiverAppId,
   });
 
   Future<void> dispose();

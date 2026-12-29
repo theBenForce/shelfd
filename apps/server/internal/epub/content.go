@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"html"
+	"net/url"
 	"path"
 	"regexp"
 	"strconv"
@@ -449,17 +450,101 @@ func DetectMimeType(filePath string) string {
 	}
 }
 
+func appendMediaToken(rawURL, mediaToken string) string {
+	if mediaToken == "" {
+		return rawURL
+	}
+	fragment := ""
+	base := rawURL
+	if hashIdx := strings.IndexByte(base, '#'); hashIdx >= 0 {
+		fragment = base[hashIdx:]
+		base = base[:hashIdx]
+	}
+	sep := "?"
+	if strings.Contains(base, "?") {
+		sep = "&"
+	}
+	return base + sep + "token=" + url.QueryEscape(mediaToken) + fragment
+}
+
+// RewriteCSSAssetURLs rewrites relative url(...) asset references inside a stylesheet
+// to Shelfd asset endpoints and optionally appends a scoped media token.
+func RewriteCSSAssetURLs(rawCSS, bookID, cssAssetPath, mediaToken string) string {
+	baseDir := path.Dir(strings.TrimPrefix(path.Clean(cssAssetPath), "/"))
+	resolveCSSURL := func(relURL string) string {
+		trimmed := strings.TrimSpace(relURL)
+		if trimmed == "" ||
+			strings.HasPrefix(trimmed, "http://") ||
+			strings.HasPrefix(trimmed, "https://") ||
+			strings.HasPrefix(trimmed, "data:") ||
+			strings.HasPrefix(trimmed, "#") ||
+			strings.HasPrefix(trimmed, "/") {
+			if mediaToken != "" && strings.HasPrefix(trimmed, "/api/v1/books/"+bookID+"/assets/") {
+				return appendMediaToken(trimmed, mediaToken)
+			}
+			return trimmed
+		}
+		suffix := ""
+		cleanRel := trimmed
+		if hashIdx := strings.IndexByte(cleanRel, '#'); hashIdx >= 0 {
+			suffix = cleanRel[hashIdx:]
+			cleanRel = cleanRel[:hashIdx]
+		}
+		query := ""
+		if qIdx := strings.IndexByte(cleanRel, '?'); qIdx >= 0 {
+			query = cleanRel[qIdx:]
+			cleanRel = cleanRel[:qIdx]
+		}
+		target := path.Clean(path.Join(baseDir, cleanRel))
+		if strings.HasPrefix(target, "..") {
+			return trimmed
+		}
+		resolved := fmt.Sprintf("/api/v1/books/%s/assets/%s%s%s", bookID, target, query, suffix)
+		return appendMediaToken(resolved, mediaToken)
+	}
+
+	return cssUrlRegex.ReplaceAllStringFunc(rawCSS, func(m string) string {
+		parts := cssUrlRegex.FindStringSubmatch(m)
+		if len(parts) == 2 {
+			return fmt.Sprintf("url('%s')", resolveCSSURL(parts[1]))
+		}
+		return m
+	})
+}
+
 // RewritePageHTML rewrites relative asset paths in XHTML to Shelfd asset endpoints and normalizes styling.
 func RewritePageHTML(rawHTML, bookID, chapterHref string, pageWidth, pageHeight *int) string {
+	return RewritePageHTMLWithToken(rawHTML, bookID, chapterHref, pageWidth, pageHeight, "")
+}
+
+// RewritePageHTMLWithToken rewrites relative asset paths in XHTML to Shelfd asset endpoints,
+// normalizing styling and optionally appending a scoped ?token= parameter for cookie-free receivers.
+func RewritePageHTMLWithToken(rawHTML, bookID, chapterHref string, pageWidth, pageHeight *int, mediaToken string) string {
 	baseDir := path.Dir(chapterHref)
 	resolveURL := func(relURL string) string {
 		trimmed := strings.TrimSpace(relURL)
-		if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") ||
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") ||
+			strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") ||
 			strings.HasPrefix(trimmed, "data:") || strings.HasPrefix(trimmed, "/") {
+			if mediaToken != "" && strings.HasPrefix(trimmed, "/api/v1/books/"+bookID+"/assets/") {
+				return appendMediaToken(trimmed, mediaToken)
+			}
 			return trimmed
 		}
-		target := path.Clean(path.Join(baseDir, trimmed))
-		return fmt.Sprintf("/api/v1/books/%s/assets/%s", bookID, target)
+		suffix := ""
+		cleanRel := trimmed
+		if hashIdx := strings.IndexByte(cleanRel, '#'); hashIdx >= 0 {
+			suffix = cleanRel[hashIdx:]
+			cleanRel = cleanRel[:hashIdx]
+		}
+		query := ""
+		if qIdx := strings.IndexByte(cleanRel, '?'); qIdx >= 0 {
+			query = cleanRel[qIdx:]
+			cleanRel = cleanRel[:qIdx]
+		}
+		target := path.Clean(path.Join(baseDir, cleanRel))
+		resolved := fmt.Sprintf("/api/v1/books/%s/assets/%s%s%s", bookID, target, query, suffix)
+		return appendMediaToken(resolved, mediaToken)
 	}
 
 	htmlStr := normalizeXHTMLForHTML(rawHTML)

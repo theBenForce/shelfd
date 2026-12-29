@@ -52,3 +52,13 @@ To support this deployment out of the box without giving up browser or LAN serve
 * **Web clients (`dart.library.js_interop`)** compile cleanly without `dart:io` and continue using server-side `/api/v1/cast/*` endpoints.
 * Server-side mDNS discovery (`apps/server/internal/cast/discovery.go`) also gained multi-packet DNS-SD accumulation, `QU`/`QM` multi-interface queries, follow-up `SRV`/`TXT`/`A` lookups, and sender-IP fallback, while `MintBookMediaToken` raised its max `ttl_seconds` clamp from `7200` to `43200` (12 hours).
 
+## Addendum (2026-12-29, Phase 2): Custom CAF v3 Web Receiver for TV read-along pages
+
+To render synchronized read-along book pages directly on Chromecast TVs without server-side video encoding:
+
+* **Hosted CAF v3 receiver (`/cast/receiver`)**: `apps/server/internal/castreceiver` embeds static HTML/CSS/JS assets served with `no-cache` and permissive CORS headers at `/cast/receiver`, `/cast/receiver/`, `/cast/receiver/receiver.css`, and `/cast/receiver/receiver.js` (root-relative paths avoid broken relative loads when registered without a trailing slash).
+* **Custom Receiver App ID configuration**: Added `cast.receiver_app_id` / `SHELFD_CAST_RECEIVER_APP_ID` plus authenticated `GET`/`PUT /api/v1/cast/config`, persisted atomically to `<data_dir>/cast_settings.json` via `cast.ConfigStore` (`^[A-Za-z0-9_-]{4,32}$`). Both the server-side CastV2 sender and native Flutter `IoLocalCastTransport` launch the custom app ID on video-capable Cast devices (`HasVideo == true`) and retain `CC1AD845` for audio-only speakers or when unconfigured.
+* **Custom payload & cookie-free TV auth**: `LOAD` and `QUEUE_LOAD` attach `customData.shelfd` (`bookId`, `apiBase`, `token`, `layout`, `bookType`, `title`, `artist`, `trackGlobalBegin`, `trackGlobalEnd`, optional `audioSrc`). `CastScopeAllowsRequest` allows read-only `GET`/`HEAD` access on `/api/v1/books/{id}`, `/readalong`, `/chapters/{ident}`, and `/chapters/{ident}/html` for the scoped `cast:media:<bookID>` JWT, while `epub.RewritePageHTMLWithToken` and `epub.RewriteCSSAssetURLs` propagate `?token=` to sub-resources and preserve `?query`/`#fragment`.
+* **TV reader layouts**: Fixed-layout picture books display single covers/gatefolds and borderless two-page spreads matching `FixedLayoutReader._getSpreads(allowTwoPage: true)`, with SMIL highlights inside iframes. Reflowable read-alongs render large-type 10-foot TV prose with paragraph and word-level highlights (aligning word-level Whisper SMIL segments onto chapter paragraphs).
+
+

@@ -51,6 +51,7 @@ type QueueTrackOffset struct {
 type SessionSnapshot struct {
 	SessionID       string       `json:"session_id"`
 	UserID          string       `json:"user_id"`
+	AppID           string       `json:"app_id,omitempty"`
 	Device          Device       `json:"device"`
 	BookID          string       `json:"book_id"`
 	FileID          string       `json:"file_id,omitempty"`
@@ -63,6 +64,14 @@ type SessionSnapshot struct {
 	CaptionsEnabled bool         `json:"captions_enabled"`
 	ErrorMessage    string       `json:"error_message,omitempty"`
 	UpdatedAt       time.Time    `json:"updated_at"`
+}
+
+type ReceiverConfigSnapshot struct {
+	ReceiverAppID            string `json:"receiver_app_id"`
+	EnvReceiverAppID         string `json:"env_receiver_app_id,omitempty"`
+	EffectiveAppID           string `json:"effective_app_id"`
+	DefaultAppID             string `json:"default_app_id"`
+	CustomReceiverConfigured bool   `json:"custom_receiver_configured"`
 }
 
 type StartSessionRequest struct {
@@ -108,12 +117,13 @@ type MediaMetadata struct {
 }
 
 type MediaInformation struct {
-	ContentID   string        `json:"contentId"`
-	ContentType string        `json:"contentType"`
-	StreamType  string        `json:"streamType"`
-	Duration    float64       `json:"duration,omitempty"`
-	Metadata    MediaMetadata `json:"metadata"`
-	Tracks      []MediaTrack  `json:"tracks,omitempty"`
+	ContentID   string         `json:"contentId"`
+	ContentType string         `json:"contentType"`
+	StreamType  string         `json:"streamType"`
+	Duration    float64        `json:"duration,omitempty"`
+	Metadata    MediaMetadata  `json:"metadata"`
+	Tracks      []MediaTrack   `json:"tracks,omitempty"`
+	CustomData  map[string]any `json:"customData,omitempty"`
 }
 
 type QueueItem struct {
@@ -127,6 +137,8 @@ type QueueItem struct {
 type Manager interface {
 	ListDevices(ctx context.Context, refresh bool) ([]Device, error)
 	CurrentSession() *SessionSnapshot
+	ReceiverConfig() ReceiverConfigSnapshot
+	SetReceiverAppID(appID string) (ReceiverConfigSnapshot, error)
 	StartSession(ctx context.Context, req StartSessionRequest) (*SessionSnapshot, error)
 	Control(ctx context.Context, cmd ControlCommand) (*SessionSnapshot, error)
 	StopSession(ctx context.Context) error

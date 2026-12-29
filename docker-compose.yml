@@ -63,6 +63,8 @@ services:
       - SHELFD_CAST_ENABLED=${SHELFD_CAST_ENABLED:-true}
       - SHELFD_CAST_LAN_BASE_URL=${SHELFD_CAST_LAN_BASE_URL:-}
       - SHELFD_CAST_STATIC_DEVICES=${SHELFD_CAST_STATIC_DEVICES:-}
+      # Optional Custom Web Receiver App ID (register https://<SHELFD_DOMAIN>/cast/receiver in Google Cast Console)
+      - SHELFD_CAST_RECEIVER_APP_ID=${SHELFD_CAST_RECEIVER_APP_ID:-}
     volumes:
       # Shelfd state: extracted covers, search cache, and temporary uploads
       - ./data:/data

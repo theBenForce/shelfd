@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,12 +43,14 @@ func setupCastAPITest(t *testing.T, verifyHTTP bool) (*testFixture, *httptest.Se
 	})
 	srv = httptest.NewServer(muxHandler)
 
+	configStore := cast.NewConfigStore(f.dataDir, "")
 	mgr = cast.NewManager(cast.ManagerConfig{
-		Repo:       f.repo,
-		Hub:        hub,
-		LibraryDir: f.libDir,
-		DataDir:    f.dataDir,
-		LANBaseURL: srv.URL,
+		Repo:        f.repo,
+		Hub:         hub,
+		LibraryDir:  f.libDir,
+		DataDir:     f.dataDir,
+		LANBaseURL:  srv.URL,
+		ConfigStore: configStore,
 		StaticDevices: []cast.Device{
 			{ID: "tv-1", Name: "Living Room TV", Model: "Chromecast", Host: tvRec.Host, Port: tvRec.Port, HasVideo: true, HasAudio: true, IsStatic: true},
 			{ID: "spk-1", Name: "Bedroom Speaker", Model: "Nest Audio", Host: spkRec.Host, Port: spkRec.Port, HasVideo: false, HasAudio: true, IsStatic: true},
@@ -61,12 +64,13 @@ func setupCastAPITest(t *testing.T, verifyHTTP bool) (*testFixture, *httptest.Se
 	})
 
 	f.handler = api.NewRouter(api.RouterConfig{
-		Repo:       f.repo,
-		CastManager: mgr,
-		Hub:        hub,
-		DataDir:    f.dataDir,
-		LibraryDir: f.libDir,
-		JWTSecret:  f.jwtSecret,
+		Repo:            f.repo,
+		CastManager:     mgr,
+		CastConfigStore: configStore,
+		Hub:             hub,
+		DataDir:         f.dataDir,
+		LibraryDir:      f.libDir,
+		JWTSecret:       f.jwtSecret,
 	})
 
 	return f, srv, tvRec, spkRec, mgr, hub
@@ -252,3 +256,170 @@ func BenchmarkCastControlRoundTrip(b *testing.B) {
 		}
 	}
 }
+
+func TestCastConfigAndCustomReceiverLaunch(t *testing.T) {
+	f, srv, tvRec, spkRec, mgr, _ := setupCastAPITest(t, false)
+	defer mgr.Close()
+	defer spkRec.Close()
+	defer tvRec.Close()
+	defer srv.Close()
+	defer f.db.Close()
+	defer f.repo.Close()
+
+	token := f.loginAndGetToken(t)
+
+	epubBytes := buildLargeAudioEPUB(t, bytes.Repeat([]byte{0x49, 0x44, 0x33}, 128))
+	bookRel := filepath.Join("Test Author", "TV Cast Book", "TV Cast Book.epub")
+	bookFull := filepath.Join(f.libDir, bookRel)
+	if err := os.MkdirAll(filepath.Dir(bookFull), 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(bookFull, epubBytes, 0644); err != nil {
+		t.Fatalf("write epub: %v", err)
+	}
+	dur := 9.0
+	book := &repository.Book{
+		Title:           "TV Cast Book",
+		FilePath:        bookRel,
+		BookType:        "ebook",
+		DurationSeconds: &dur,
+	}
+	if err := f.repo.CreateBook(context.Background(), book); err != nil {
+		t.Fatalf("create book: %v", err)
+	}
+
+	// 1. Default GET /api/v1/cast/config.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/cast/config", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/cast/config expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var cfgResp struct {
+		EffectiveAppID           string `json:"effective_app_id"`
+		CustomReceiverConfigured bool   `json:"custom_receiver_configured"`
+		ReceiverURL              string `json:"receiver_url"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &cfgResp); err != nil {
+		t.Fatalf("decode config: %v", err)
+	}
+	if cfgResp.EffectiveAppID != cast.DefaultMediaReceiverAppID || cfgResp.CustomReceiverConfigured {
+		t.Fatalf("unexpected default cast config: %+v", cfgResp)
+	}
+	if !strings.HasSuffix(cfgResp.ReceiverURL, "/cast/receiver") {
+		t.Fatalf("expected receiver_url ending in /cast/receiver, got %q", cfgResp.ReceiverURL)
+	}
+
+	// 2. Invalid PUT returns 400.
+	badBody := `{"receiver_app_id":"bad id!"}`
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/cast/config", strings.NewReader(badBody))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid app ID, got %d", rec.Code)
+	}
+
+	// 3. Valid PUT saves custom receiver App ID.
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/cast/config", strings.NewReader(`{"receiver_app_id":"A1B2C3D4"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/v1/cast/config expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &cfgResp)
+	if cfgResp.EffectiveAppID != "A1B2C3D4" || !cfgResp.CustomReceiverConfigured {
+		t.Fatalf("unexpected updated config: %+v", cfgResp)
+	}
+
+	// 4. Video TV launches custom app ID and attaches customData.shelfd.
+	startTV, _ := json.Marshal(map[string]any{"device_id": "tv-1", "book_id": book.ID})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/cast/session", bytes.NewReader(startTV))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/cast/session (tv) expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var sessResp struct {
+		Session cast.SessionSnapshot `json:"session"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &sessResp)
+	if sessResp.Session.AppID != "A1B2C3D4" {
+		t.Fatalf("expected session.AppID A1B2C3D4, got %q", sessResp.Session.AppID)
+	}
+	tvApp, tvCustomData := tvRec.LaunchedAppAndCustomData()
+	if tvApp != "A1B2C3D4" {
+		t.Fatalf("expected TV launched app A1B2C3D4, got %q", tvApp)
+	}
+	if len(tvCustomData) == 0 {
+		t.Fatalf("expected customData attached on TV load/queue_load")
+	}
+	shelfdData, ok := tvCustomData[0]["shelfd"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected customData.shelfd map, got %+v", tvCustomData[0])
+	}
+	if shelfdData["bookId"] != book.ID || shelfdData["apiBase"] == "" || shelfdData["token"] == "" {
+		t.Fatalf("incomplete customData.shelfd: %+v", shelfdData)
+	}
+	if _, hasBegin := shelfdData["trackGlobalBegin"]; !hasBegin {
+		t.Fatalf("expected trackGlobalBegin in customData.shelfd: %+v", shelfdData)
+	}
+	if _, hasEnd := shelfdData["trackGlobalEnd"]; !hasEnd {
+		t.Fatalf("expected trackGlobalEnd in customData.shelfd: %+v", shelfdData)
+	}
+
+	// 5. Audio-only speaker still launches CC1AD845.
+	startSpk, _ := json.Marshal(map[string]any{"device_id": "spk-1", "book_id": book.ID})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/cast/session", bytes.NewReader(startSpk))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/cast/session (speaker) expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	spkApp, _ := spkRec.LaunchedAppAndCustomData()
+	if spkApp != cast.DefaultMediaReceiverAppID {
+		t.Fatalf("expected speaker launched app %s, got %q", cast.DefaultMediaReceiverAppID, spkApp)
+	}
+
+	// 6. LAUNCH_ERROR fails cleanly with 502 and surfaces NOT_FOUND.
+	tvRec.SetRejectAppID("BADAPP01")
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/cast/config", strings.NewReader(`{"receiver_app_id":"BADAPP01"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT BADAPP01 expected 200, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/cast/session", bytes.NewReader(startTV))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "NOT_FOUND") {
+		t.Fatalf("expected 502 containing NOT_FOUND, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 7. Clearing override reverts TV launches back to CC1AD845.
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/cast/config", strings.NewReader(`{"receiver_app_id":""}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT clear expected 200, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/cast/session", bytes.NewReader(startTV))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/cast/session after clear expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	tvAppAfterClear, _ := tvRec.LaunchedAppAndCustomData()
+	if tvAppAfterClear != cast.DefaultMediaReceiverAppID {
+		t.Fatalf("expected TV app reverted to %s after clear, got %q", cast.DefaultMediaReceiverAppID, tvAppAfterClear)
+	}
+}
+

@@ -178,6 +178,7 @@ class DartCastV2Client {
     Map<String, dynamic> media, {
     double currentTime = 0.0,
     List<int> activeTrackIds = const [],
+    Map<String, dynamic>? customData,
   }) async {
     if (_transportId.isEmpty) {
       throw StateError('No active receiver transport');
@@ -187,6 +188,7 @@ class DartCastV2Client {
       'autoplay': true,
       'currentTime': currentTime < 0 ? 0.0 : currentTime,
       'media': media,
+      if (customData != null && customData.isNotEmpty) 'customData': customData,
       if (activeTrackIds.isNotEmpty) 'activeTrackIds': activeTrackIds,
     };
     final resp = await _request(_transportId, _nsMedia, payload);
@@ -368,7 +370,12 @@ class DartCastV2Client {
       final type = resp['type']?.toString();
       if (type == 'LOAD_FAILED' ||
           type == 'INVALID_REQUEST' ||
-          type == 'INVALID_PLAYER_STATE') {
+          type == 'INVALID_PLAYER_STATE' ||
+          type == 'LAUNCH_ERROR') {
+        final reason = resp['reason']?.toString();
+        if (reason != null && reason.isNotEmpty) {
+          throw StateError('Cast receiver error: $type ($reason)');
+        }
         throw StateError('Cast receiver error: $type');
       }
       return resp;
@@ -678,6 +685,9 @@ class IoLocalCastTransport implements LocalCastTransport {
   }
 
   Future<List<CastDevice>> _browseMdnsUdp(Duration timeout) async {
+    if (Platform.environment.containsKey('FLUTTER_TEST')) {
+      return const [];
+    }
     final mcastAddr = InternetAddress(castMdnsMulticastIp);
     final quQuery = buildCastPtrQuery(unicastResponse: true);
     final qmQuery = buildCastPtrQuery(unicastResponse: false);
@@ -838,6 +848,7 @@ class IoLocalCastTransport implements LocalCastTransport {
     double speed = 1.0,
     bool captionsEnabled = false,
     bool hasReadalong = false,
+    String? receiverAppId,
   }) async {
     await _stopInternal(emitIdle: false);
 
@@ -851,6 +862,12 @@ class IoLocalCastTransport implements LocalCastTransport {
     final effectiveSpeed = speed > 0 ? speed : 1.0;
     final effectiveHasReadalong = book.hasReadalong || hasReadalong;
     final wantCaptions = captionsEnabled && device.hasVideo && effectiveHasReadalong;
+    final trimmedAppId = receiverAppId?.trim() ?? '';
+    final targetAppId = (device.hasVideo &&
+            trimmedAppId.isNotEmpty &&
+            trimmedAppId.toUpperCase() != _defaultMediaReceiverAppId)
+        ? trimmedAppId
+        : _defaultMediaReceiverAppId;
     final sessionId = 'local-${DateTime.now().microsecondsSinceEpoch}-${++_sessionCounter}';
 
     final client = await DartCastV2Client.connect(
@@ -862,7 +879,7 @@ class IoLocalCastTransport implements LocalCastTransport {
     );
 
     try {
-      final rs = await client.launch(_defaultMediaReceiverAppId);
+      final rs = await client.launch(targetAppId);
       final artist = book.authors.isNotEmpty ? book.authors.first.name : '';
       final metadata = <String, dynamic>{
         'metadataType': 3,
@@ -873,6 +890,27 @@ class IoLocalCastTransport implements LocalCastTransport {
             {'url': _appendQueryParam('$baseUrl/api/v1/books/${book.id}/cover', 'token', token)},
           ],
       };
+
+      Map<String, dynamic> buildCustomData({
+        required double trackGlobalBegin,
+        required double trackGlobalEnd,
+        String audioSrc = '',
+      }) {
+        return <String, dynamic>{
+          'shelfd': <String, dynamic>{
+            'bookId': book.id,
+            'apiBase': baseUrl,
+            'token': token,
+            'layout': book.layout,
+            'bookType': book.bookType,
+            'title': book.title,
+            'artist': artist,
+            'trackGlobalBegin': trackGlobalBegin,
+            'trackGlobalEnd': trackGlobalEnd,
+            if (audioSrc.isNotEmpty) 'audioSrc': audioSrc,
+          },
+        };
+      }
 
       ReadalongManifest? manifest;
       if ((fileId == null || fileId.isEmpty) && effectiveHasReadalong) {
@@ -924,6 +962,11 @@ class IoLocalCastTransport implements LocalCastTransport {
             'streamType': 'BUFFERED',
             if (trackDur > 0) 'duration': trackDur,
             'metadata': metadata,
+            'customData': buildCustomData(
+              trackGlobalBegin: tr.globalBegin,
+              trackGlobalEnd: tr.globalEnd,
+              audioSrc: tr.audioSrc,
+            ),
           };
           final activeIds = <int>[];
           if (device.hasVideo) {
@@ -955,12 +998,17 @@ class IoLocalCastTransport implements LocalCastTransport {
         final streamPath = (fileId != null && fileId.isNotEmpty)
             ? '/api/v1/books/${book.id}/files/$fileId/stream'
             : '/api/v1/audiobooks/${book.id}/stream';
+        final singleCustomData = buildCustomData(
+          trackGlobalBegin: 0.0,
+          trackGlobalEnd: durationSeconds,
+        );
         final media = <String, dynamic>{
           'contentId': _appendQueryParam('$baseUrl$streamPath', 'token', token),
           'contentType': _resolveSingleStreamMime(book, fileId, manifest),
           'streamType': 'BUFFERED',
           if (durationSeconds > 0) 'duration': durationSeconds,
           'metadata': metadata,
+          'customData': singleCustomData,
         };
         final activeIds = <int>[];
         if (device.hasVideo && effectiveHasReadalong) {
@@ -986,6 +1034,7 @@ class IoLocalCastTransport implements LocalCastTransport {
           media,
           currentTime: positionSeconds,
           activeTrackIds: activeIds,
+          customData: singleCustomData,
         );
       }
 
@@ -1001,6 +1050,7 @@ class IoLocalCastTransport implements LocalCastTransport {
       final baseSnap = CastSessionSnapshot(
         sessionId: sessionId,
         userId: 'local',
+        appId: targetAppId,
         device: device.copyWith(isLocal: true),
         bookId: book.id,
         fileId: fileId,
@@ -1076,6 +1126,7 @@ class IoLocalCastTransport implements LocalCastTransport {
         next = CastSessionSnapshot(
           sessionId: current.sessionId,
           userId: current.userId,
+          appId: current.appId,
           device: current.device,
           bookId: current.bookId,
           fileId: current.fileId,
@@ -1096,6 +1147,7 @@ class IoLocalCastTransport implements LocalCastTransport {
         next = CastSessionSnapshot(
           sessionId: applied.sessionId,
           userId: applied.userId,
+          appId: applied.appId,
           device: applied.device,
           bookId: applied.bookId,
           fileId: applied.fileId,
@@ -1149,6 +1201,7 @@ class IoLocalCastTransport implements LocalCastTransport {
         CastSessionSnapshot(
           sessionId: ended.sessionId,
           userId: ended.userId,
+          appId: ended.appId,
           device: ended.device,
           bookId: ended.bookId,
           fileId: ended.fileId,
@@ -1189,6 +1242,7 @@ class IoLocalCastTransport implements LocalCastTransport {
     final next = CastSessionSnapshot(
       sessionId: current.sessionId,
       userId: current.userId,
+      appId: current.appId,
       device: current.device,
       bookId: current.bookId,
       fileId: current.fileId,
@@ -1246,6 +1300,7 @@ class IoLocalCastTransport implements LocalCastTransport {
     final errorSnap = CastSessionSnapshot(
       sessionId: current.sessionId,
       userId: current.userId,
+      appId: current.appId,
       device: current.device,
       bookId: current.bookId,
       fileId: current.fileId,
@@ -1294,6 +1349,7 @@ class IoLocalCastTransport implements LocalCastTransport {
     return CastSessionSnapshot(
       sessionId: current.sessionId,
       userId: current.userId,
+      appId: current.appId,
       device: current.device,
       bookId: current.bookId,
       fileId: current.fileId,

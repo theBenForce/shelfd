@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Shelfd TV Read-Along Receiver</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23994b21'/%3E%3Ctext x='32' y='44' font-family='Georgia,serif' font-size='38' text-anchor='middle' fill='%23f4efe6'%3ES%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/cast/receiver/receiver.css" />
+</head>
+<body>
+  <cast-media-player id="shelfd-cast-player" aria-hidden="true"></cast-media-player>
+  <audio id="preview-audio" preload="auto"></audio>
+
+  <div id="receiver-app" class="receiver-app" data-mode="idle">
+    <section id="view-idle" class="view view-idle" aria-live="polite">
+      <div class="idle-card">
+        <div class="brand-mark" aria-hidden="true">S</div>
+        <h1 class="idle-title">Shelfd Read-Along</h1>
+        <p id="idle-status" class="idle-status">Ready to display your book pages and synchronized highlights.</p>
+      </div>
+    </section>
+
+    <section id="view-fixed" class="view view-fixed" aria-label="Book spread">
+      <main id="fixed-stage" class="fixed-stage">
+        <div id="spread-frame-wrap" class="spread-frame-wrap" data-spread-layout="single">
+          <iframe
+            id="spread-left-frame"
+            class="page-frame page-frame-left"
+            title="Left book page"
+            scrolling="no"
+            frameborder="0"
+          ></iframe>
+          <iframe
+            id="spread-right-frame"
+            class="page-frame page-frame-right"
+            title="Right book page"
+            scrolling="no"
+            frameborder="0"
+          ></iframe>
+        </div>
+      </main>
+    </section>
+
+    <section id="view-reflow" class="view view-reflow" aria-label="Reading view">
+      <div class="reflow-shell">
+        <header class="reflow-header">
+          <span id="reflow-book-title" class="reflow-book-label"></span>
+          <h2 id="reflow-chapter-title" class="reflow-chapter-title"></h2>
+        </header>
+        <div id="reflow-prose" class="reflow-prose" tabindex="-1"></div>
+      </div>
+    </section>
+
+    <section id="view-audiobook" class="view view-audiobook" aria-label="Now playing audiobook">
+      <div class="audiobook-card">
+        <img id="audiobook-cover" class="audiobook-cover" alt="" />
+        <div class="audiobook-meta">
+          <p class="audiobook-eyebrow">NOW PLAYING</p>
+          <h1 id="audiobook-title" class="audiobook-title"></h1>
+          <p id="audiobook-author" class="audiobook-author"></p>
+          <p id="audiobook-chapter" class="audiobook-chapter"></p>
+        </div>
+      </div>
+    </section>
+
+    <div id="caption-overlay" class="caption-overlay" hidden aria-live="polite">
+      <p id="caption-text" class="caption-text"></p>
+    </div>
+
+    <div id="error-banner" class="error-banner" hidden role="alert">
+      <span id="error-message"></span>
+    </div>
+
+    <footer id="hud-bar" class="hud-bar" aria-label="Playback status">
+      <div class="hud-progress-track" aria-hidden="true">
+        <div id="hud-progress-fill" class="hud-progress-fill"></div>
+      </div>
+      <div class="hud-content">
+        <img id="hud-cover" class="hud-cover" alt="" />
+        <div class="hud-titles">
+          <div id="hud-title" class="hud-title">Shelfd</div>
+          <div id="hud-subtitle" class="hud-subtitle">Standby</div>
+        </div>
+        <div class="hud-status-group">
+          <span id="hud-state-pill" class="hud-pill">IDLE</span>
+          <span id="hud-speed-badge" class="hud-speed">1.0x</span>
+          <span id="hud-time" class="hud-time">00:00 / 00:00</span>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <script src="/cast/receiver/receiver.js"></script>
+</body>
+</html>

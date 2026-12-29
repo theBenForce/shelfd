@@ -163,6 +163,9 @@ func (c *Client) Load(ctx context.Context, media MediaInformation, currentTime f
 		"currentTime": currentTime,
 		"media":       media,
 	}
+	if len(media.CustomData) > 0 {
+		payload["customData"] = media.CustomData
+	}
 	if len(activeTrackIDs) > 0 {
 		payload["activeTrackIds"] = activeTrackIDs
 	}
@@ -347,7 +350,10 @@ func (c *Client) request(ctx context.Context, dest, ns string, payload map[strin
 		if !ok {
 			return nil, errors.New("cast connection closed")
 		}
-		if t, _ := resp["type"].(string); t == "LOAD_FAILED" || t == "INVALID_REQUEST" || t == "INVALID_PLAYER_STATE" {
+		if t, _ := resp["type"].(string); t == "LOAD_FAILED" || t == "INVALID_REQUEST" || t == "INVALID_PLAYER_STATE" || t == "LAUNCH_ERROR" {
+			if reason, _ := resp["reason"].(string); reason != "" {
+				return nil, fmt.Errorf("cast receiver error: %s (%s)", t, reason)
+			}
 			return nil, fmt.Errorf("cast receiver error: %s", t)
 		}
 		return resp, nil

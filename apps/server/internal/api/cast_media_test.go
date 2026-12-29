@@ -311,3 +311,164 @@ func BenchmarkCastMediaEndpoints(b *testing.B) {
 		}
 	})
 }
+
+func buildStyledReadalongEPUB(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	writeStored := func(name string, data []byte) {
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
+		if err != nil {
+			t.Fatalf("create zip %s: %v", name, err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatalf("write zip %s: %v", name, err)
+		}
+	}
+	writeStored("mimetype", []byte("application/epub+zip"))
+	writeStored("META-INF/container.xml", []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>`))
+	writeStored("OEBPS/content.opf", []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:styled-tv-reader</dc:identifier>
+    <dc:title>Styled TV Reader</dc:title>
+    <meta property="rendition:layout">pre-paginated</meta>
+  </metadata>
+  <manifest>
+    <item id="p1" href="xhtml/page1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="css" href="css/style.css" media-type="text/css"/>
+    <item id="img" href="img/pic.png" media-type="image/png"/>
+    <item id="font" href="fonts/book.woff2" media-type="font/woff2"/>
+  </manifest>
+  <spine><itemref idref="p1"/></spine>
+</package>`))
+	writeStored("OEBPS/xhtml/page1.xhtml", []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head>
+  <meta name="viewport" content="width=800, height=1000"/>
+  <link rel="stylesheet" href="../css/style.css"/>
+</head><body><img src="../img/pic.png"/><p id="s1">Hello TV</p></body></html>`))
+	writeStored("OEBPS/css/style.css", []byte(`@font-face { src: url('../fonts/book.woff2?v=1#iefix'); } body { background: url('../img/pic.png'); }`))
+	writeStored("OEBPS/img/pic.png", []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A})
+	writeStored("OEBPS/fonts/book.woff2", []byte("wOF2"))
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close epub: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestCastMediaJWTBookReaderAndTokenizedHTMLCSS(t *testing.T) {
+	f := setupAPITest(t)
+	defer f.db.Close()
+	defer f.repo.Close()
+
+	_ = f.loginAndGetToken(t)
+	user, err := f.repo.GetUserByUsername(context.Background(), "admin")
+	if err != nil || user == nil {
+		t.Fatalf("get admin user: %v", err)
+	}
+
+	bookRel := filepath.Join("TV Author", "Styled TV Reader", "Styled TV Reader.epub")
+	bookFull := filepath.Join(f.libDir, bookRel)
+	if err := os.MkdirAll(filepath.Dir(bookFull), 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(bookFull, buildStyledReadalongEPUB(t), 0644); err != nil {
+		t.Fatalf("write epub: %v", err)
+	}
+
+	book := &repository.Book{
+		Title:    "Styled TV Reader",
+		FilePath: bookRel,
+		BookType: "ebook",
+		Layout:   "pre-paginated",
+	}
+	if err := f.repo.CreateBook(context.Background(), book); err != nil {
+		t.Fatalf("create book: %v", err)
+	}
+	href := "OEBPS/xhtml/page1.xhtml"
+	pw, ph := 800, 1000
+	ch := &repository.Chapter{
+		BookID:       book.ID,
+		ChapterIndex: 1,
+		ContentPlain: "Hello TV",
+		Href:         &href,
+		PageWidth:    &pw,
+		PageHeight:   &ph,
+	}
+	if err := f.repo.CreateChapter(context.Background(), ch); err != nil {
+		t.Fatalf("create chapter: %v", err)
+	}
+	otherBook := &repository.Book{
+		Title:    "Other TV Book",
+		FilePath: "Other/OtherTV.epub",
+		BookType: "ebook",
+	}
+	if err := f.repo.CreateBook(context.Background(), otherBook); err != nil {
+		t.Fatalf("create other book: %v", err)
+	}
+
+	castJWT, _, err := api.GenerateCastMediaJWT(user.ID, user.Username, book.ID, f.jwtSecret, time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCastMediaJWT: %v", err)
+	}
+
+	allowedPaths := []string{
+		fmt.Sprintf("/api/v1/books/%s?token=%s", book.ID, castJWT),
+		fmt.Sprintf("/api/v1/books/%s/readalong?token=%s", book.ID, castJWT),
+		fmt.Sprintf("/api/v1/books/%s/chapters/1?token=%s", book.ID, castJWT),
+		fmt.Sprintf("/api/v1/books/%s/chapters/1/html?token=%s", book.ID, castJWT),
+	}
+	for _, p := range allowedPaths {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			req := httptest.NewRequest(method, p, nil)
+			rec := httptest.NewRecorder()
+			f.handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s %s expected 200, got %d: %s", method, p, rec.Code, rec.Body.String())
+			}
+		}
+	}
+
+	// Verify HTML rewriter propagates ?token= to stylesheet and image assets.
+	htmlReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/books/%s/chapters/1/html?token=%s", book.ID, castJWT), nil)
+	htmlRec := httptest.NewRecorder()
+	f.handler.ServeHTTP(htmlRec, htmlReq)
+	htmlBody := htmlRec.Body.String()
+	wantCSS := fmt.Sprintf("/api/v1/books/%s/assets/OEBPS/css/style.css?token=%s", book.ID, castJWT)
+	wantImg := fmt.Sprintf("/api/v1/books/%s/assets/OEBPS/img/pic.png?token=%s", book.ID, castJWT)
+	if !strings.Contains(htmlBody, wantCSS) || !strings.Contains(htmlBody, wantImg) {
+		t.Fatalf("expected tokenized stylesheet and image URLs in chapter HTML:\n%s", htmlBody)
+	}
+
+	// Verify CSS asset rewriter propagates ?token= and marks Cache-Control private.
+	cssReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/books/%s/assets/OEBPS/css/style.css?token=%s", book.ID, castJWT), nil)
+	cssRec := httptest.NewRecorder()
+	f.handler.ServeHTTP(cssRec, cssReq)
+	if cssRec.Code != http.StatusOK {
+		t.Fatalf("GET css asset expected 200, got %d", cssRec.Code)
+	}
+	if cc := cssRec.Header().Get("Cache-Control"); cc != "private, max-age=3600" {
+		t.Fatalf("expected private cache control on tokenized CSS, got %q", cc)
+	}
+	wantFont := fmt.Sprintf("/api/v1/books/%s/assets/OEBPS/fonts/book.woff2?v=1&token=%s#iefix", book.ID, castJWT)
+	if !strings.Contains(cssRec.Body.String(), wantFont) || !strings.Contains(cssRec.Body.String(), wantImg) {
+		t.Fatalf("expected tokenized url(...) entries in CSS:\n%s", cssRec.Body.String())
+	}
+
+	// Cross-book access must be rejected with 403 Forbidden.
+	for _, deniedPath := range []string{
+		fmt.Sprintf("/api/v1/books/%s/readalong?token=%s", otherBook.ID, castJWT),
+		fmt.Sprintf("/api/v1/books/%s/chapters/1/html?token=%s", otherBook.ID, castJWT),
+	} {
+		req := httptest.NewRequest(http.MethodGet, deniedPath, nil)
+		rec := httptest.NewRecorder()
+		f.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("GET %s expected 403 Forbidden, got %d", deniedPath, rec.Code)
+		}
+	}
+}
+

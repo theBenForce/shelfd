@@ -28,6 +28,7 @@ class _LoopbackCastReceiver {
   String _playerState = 'PLAYING';
   List<int> _activeTrackIds = const [1];
   double _volume = 0.8;
+  String? rejectAppId;
 
   _LoopbackCastReceiver._(this.server, this.tempDir) {
     server.listen(_handleClient);
@@ -128,6 +129,14 @@ class _LoopbackCastReceiver {
 
     if (msg.namespace == 'urn:x-cast:com.google.cast.receiver') {
       if (type == 'LAUNCH') {
+        if (rejectAppId != null && body['appId']?.toString() == rejectAppId) {
+          send('receiver-0', msg.namespace, {
+            'type': 'LAUNCH_ERROR',
+            'requestId': reqId,
+            'reason': 'NOT_FOUND',
+          });
+          return;
+        }
         send('receiver-0', msg.namespace, {
           'type': 'RECEIVER_STATUS',
           'requestId': reqId,
@@ -688,6 +697,181 @@ void main() {
       );
       expect(media['contentType'], 'audio/mp4');
       expect(media.containsKey('tracks'), isFalse);
+    });
+
+    test('launches custom receiver on video TV with customData.shelfd, keeps CC1AD845 on speaker, preserves appId, and handles LAUNCH_ERROR', () async {
+      final receiver = await _LoopbackCastReceiver.start();
+      addTearDown(receiver.close);
+
+      SharedPreferences.setMockInitialValues({
+        'shelfd_server_url': 'https://shelfd.thebenforce.com',
+        'shelfd_auth_token': 'user-auth-tok',
+      });
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+
+      final mockClient = MockClient((req) async {
+        if (req.url.path == '/api/v1/cast/config') {
+          return http.Response(
+            jsonEncode({
+              'receiver_app_id': 'A1B2C3D4',
+              'env_receiver_app_id': '',
+              'effective_app_id': 'A1B2C3D4',
+              'default_app_id': 'CC1AD845',
+              'custom_receiver_configured': true,
+              'receiver_url': 'https://shelfd.thebenforce.com/cast/receiver',
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/api/v1/cast/devices') {
+          return http.Response(jsonEncode({'devices': []}), 200);
+        }
+        if (req.url.path == '/api/v1/cast/session') {
+          return http.Response(jsonEncode({'session': null}), 200);
+        }
+        if (req.url.path == '/api/v1/books/book-tv-1/media-token') {
+          return http.Response(
+            jsonEncode({
+              'token': 'tv-cast-jwt',
+              'expires_at': DateTime.now()
+                  .toUtc()
+                  .add(const Duration(hours: 12))
+                  .toIso8601String(),
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/api/v1/books/book-tv-1/readalong') {
+          return http.Response(
+            jsonEncode({
+              'book_id': 'book-tv-1',
+              'has_readalong': true,
+              'audio_tracks': [
+                {
+                  'audio_src': 'OEBPS/audio/ch1.mp3',
+                  'stream_url': '/api/v1/books/book-tv-1/assets/OEBPS/audio/ch1.mp3',
+                  'global_begin': 0.0,
+                  'global_end': 4.0,
+                  'duration_seconds': 4.0,
+                },
+                {
+                  'audio_src': 'OEBPS/audio/ch2.mp3',
+                  'stream_url': '/api/v1/books/book-tv-1/assets/OEBPS/audio/ch2.mp3',
+                  'global_begin': 4.0,
+                  'global_end': 9.0,
+                  'duration_seconds': 5.0,
+                },
+              ],
+              'segments': [],
+            }),
+            200,
+          );
+        }
+        return http.Response('{}', 200);
+      });
+
+      final api = ApiService(
+        baseUrl: 'https://shelfd.thebenforce.com',
+        token: 'user-auth-tok',
+        client: mockClient,
+      );
+      final tvDevice = CastDevice(
+        id: 'tv-custom-1',
+        name: 'Living Room TV',
+        host: '127.0.0.1',
+        port: receiver.port,
+        hasVideo: true,
+        isLocal: true,
+      );
+      final speakerDevice = CastDevice(
+        id: 'spk-audio-1',
+        name: 'Kitchen Speaker',
+        host: '127.0.0.1',
+        port: receiver.port,
+        hasVideo: false,
+        isLocal: true,
+      );
+
+      final container = ProviderContainer(
+        overrides: [
+          storageServiceProvider.overrideWithValue(storage),
+          apiServiceProvider.overrideWithValue(api),
+          audioPlayerEngineProvider.overrideWithValue(SimulatedAudioPlayerEngine()),
+          localCastTransportProvider.overrideWith(
+            (ref) {
+              final transport = IoLocalCastTransport(
+                () => ref.read(apiServiceProvider),
+                () => ref.read(audioRepositoryProvider),
+                isAndroidOverride: false,
+                udpDiscovererOverride: (_) async => [tvDevice, speakerDevice],
+                pollInterval: const Duration(seconds: 60),
+              );
+              ref.onDispose(() => unawaited(transport.dispose()));
+              return transport;
+            },
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final castNotifier = container.read(castProvider.notifier);
+      await castNotifier.refreshCastConfig();
+      expect(container.read(castProvider).receiverConfig?.effectiveAppId, 'A1B2C3D4');
+
+      final audioNotifier = container.read(audioPlayerProvider.notifier);
+      const book = Book(
+        id: 'book-tv-1',
+        title: 'Picture Book',
+        hasReadalong: true,
+        durationSeconds: 9.0,
+      );
+      await audioNotifier.loadBook(book, initialPosition: 0.0, autoPlay: false);
+      audioNotifier.setPlaybackMode(AudioPlaybackMode.readalong);
+
+      // Video TV launches custom app ID, defaults WebVTT captions off, and attaches customData.shelfd.
+      await castNotifier.connectToDevice(tvDevice);
+      expect(container.read(castProvider).errorMessage, isNull);
+      expect(container.read(castProvider).session?.appId, 'A1B2C3D4');
+      expect(container.read(castProvider).session?.captionsEnabled, isFalse);
+
+      final tvLaunch = receiver.received.lastWhere((m) => (m['body'] as Map)['type'] == 'LAUNCH');
+      expect((tvLaunch['body'] as Map)['appId'], 'A1B2C3D4');
+
+      final queueLoad = receiver.received.lastWhere((m) => (m['body'] as Map)['type'] == 'QUEUE_LOAD');
+      final firstItemMedia = (((queueLoad['body'] as Map)['items'] as List).first as Map)['media'] as Map;
+      final shelfdCustom = ((firstItemMedia['customData'] as Map)['shelfd'] as Map);
+      expect(shelfdCustom['bookId'], 'book-tv-1');
+      expect(shelfdCustom['apiBase'], 'https://shelfd.thebenforce.com');
+      expect(shelfdCustom['token'], 'tv-cast-jwt');
+      expect(shelfdCustom['trackGlobalBegin'], 0.0);
+      expect(shelfdCustom['trackGlobalEnd'], 4.0);
+
+      // appId persists across volume, seek, and pause updates.
+      await castNotifier.setCastVolume(0.5);
+      expect(container.read(castProvider).session?.appId, 'A1B2C3D4');
+      await audioNotifier.seek(const Duration(seconds: 5));
+      expect(container.read(castProvider).session?.appId, 'A1B2C3D4');
+      await audioNotifier.pause();
+      expect(container.read(castProvider).session?.appId, 'A1B2C3D4');
+
+      // Audio-only speaker launches CC1AD845.
+      await castNotifier.connectToDevice(speakerDevice);
+      expect(container.read(castProvider).session?.appId, 'CC1AD845');
+      final spkLaunch = receiver.received.lastWhere((m) => (m['body'] as Map)['type'] == 'LAUNCH');
+      expect((spkLaunch['body'] as Map)['appId'], 'CC1AD845');
+
+      // LAUNCH_ERROR (NOT_FOUND) fails fast without hanging.
+      receiver.rejectAppId = 'BADAPP01';
+      final transport = container.read(localCastTransportProvider);
+      await expectLater(
+        transport.startSession(
+          device: tvDevice,
+          book: book,
+          receiverAppId: 'BADAPP01',
+        ),
+        throwsA(predicate((e) => e.toString().contains('NOT_FOUND'))),
+      );
     });
   });
 }

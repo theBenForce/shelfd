@@ -1629,3 +1629,61 @@ func TestRewritePageHTML_LocksScrollOnFixedLayoutPages(t *testing.T) {
 		t.Errorf("expected fit() not to use position: absolute")
 	}
 }
+
+func TestRewritePageHTMLWithTokenAndCSSAssetURLs(t *testing.T) {
+	pw, ph := 800, 1000
+	rawHTML := `<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:xlink="http://www.w3.org/1999/xlink">
+<head>
+  <link rel="stylesheet" href="../css/style.css?v=2#top"/>
+  <style>.hero { background-image: url('../img/bg.png?size=lg#card'); }</style>
+</head>
+<body>
+  <img src="../img/cover.jpg?q=1#fig"/>
+  <svg><image xlink:href="../img/plate.png"/><image href="#local-symbol"/></svg>
+  <img src="data:image/png;base64,AAAA"/>
+  <img src="https://cdn.example.com/ext.png"/>
+  <audio><source src="../audio/clip.mp3"/></audio>
+  <img src="/api/v1/books/b1/assets/OEBPS/img/already.png"/>
+</body>
+</html>`
+
+	tokenized := epub.RewritePageHTMLWithToken(rawHTML, "b1", "OEBPS/xhtml/page1.xhtml", &pw, &ph, "tok123")
+	for _, want := range []string{
+		"/api/v1/books/b1/assets/OEBPS/css/style.css?v=2&token=tok123#top",
+		"url('/api/v1/books/b1/assets/OEBPS/img/bg.png?size=lg&token=tok123#card')",
+		"/api/v1/books/b1/assets/OEBPS/img/cover.jpg?q=1&token=tok123#fig",
+		"/api/v1/books/b1/assets/OEBPS/img/plate.png?token=tok123",
+		"/api/v1/books/b1/assets/OEBPS/audio/clip.mp3?token=tok123",
+		"/api/v1/books/b1/assets/OEBPS/img/already.png?token=tok123",
+		`href="#local-symbol"`,
+		`src="data:image/png;base64,AAAA"`,
+		`src="https://cdn.example.com/ext.png"`,
+	} {
+		if !strings.Contains(tokenized, want) {
+			t.Errorf("expected tokenized HTML to contain %q\nfull output:\n%s", want, tokenized)
+		}
+	}
+
+	plain := epub.RewritePageHTMLWithToken(rawHTML, "b1", "OEBPS/xhtml/page1.xhtml", &pw, &ph, "")
+	if strings.Contains(plain, "token=") {
+		t.Errorf("expected empty mediaToken not to append token= parameter")
+	}
+
+	rawCSS := `@font-face { src: url('../fonts/book.woff2?v=1#iefix'); }
+.bg { background: url('/api/v1/books/b1/assets/OEBPS/img/dot.png'); }
+.ext { background: url('https://cdn.example.com/a.png'); }
+.hash { clip-path: url('#clip1'); }`
+	rewrittenCSS := epub.RewriteCSSAssetURLs(rawCSS, "b1", "OEBPS/css/style.css", "tok123")
+	for _, want := range []string{
+		"url('/api/v1/books/b1/assets/OEBPS/fonts/book.woff2?v=1&token=tok123#iefix')",
+		"url('/api/v1/books/b1/assets/OEBPS/img/dot.png?token=tok123')",
+		"url('https://cdn.example.com/a.png')",
+		"url('#clip1')",
+	} {
+		if !strings.Contains(rewrittenCSS, want) {
+			t.Errorf("expected rewritten CSS to contain %q\nfull CSS:\n%s", want, rewrittenCSS)
+		}
+	}
+}
+

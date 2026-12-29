@@ -33,6 +33,7 @@ class WebLocalCastTransport implements LocalCastTransport {
     double speed = 1.0,
     bool captionsEnabled = false,
     bool hasReadalong = false,
+    String? receiverAppId,
   }) {
     throw UnsupportedError('Direct LAN CastV2 is not supported on web.');
   }

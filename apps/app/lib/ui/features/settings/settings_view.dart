@@ -55,6 +55,11 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   String? _revokingTokenId;
   bool _didAutoOpenRequestedPlugin = false;
 
+  final _castAppIdController = TextEditingController();
+  bool _castAppIdDirty = false;
+  String? _castSettingsMessage;
+  String? _castSettingsError;
+
   bool get _effectiveIsWeb => widget.isWebOverride ?? kIsWeb;
 
   String? get _requestedPluginToOpen {
@@ -75,6 +80,11 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     final storage = ref.read(storageServiceProvider);
     final savedUsername = storage.getSavedUsername();
     _defaultUsernameController.text = savedUsername ?? '';
+
+    final initialCastCfg = ref.read(castProvider).receiverConfig;
+    if (initialCastCfg != null) {
+      _castAppIdController.text = initialCastCfg.receiverAppId;
+    }
 
     final callbackCode = Uri.base.queryParameters['code'];
     if (callbackCode != null && callbackCode.trim().isNotEmpty) {
@@ -98,6 +108,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     _newPasswordController.dispose();
     _confirmPasswordController.dispose();
     _defaultUsernameController.dispose();
+    _castAppIdController.dispose();
     super.dispose();
   }
 
@@ -371,6 +382,15 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<CastState>(castProvider, (previous, next) {
+      final nextCfg = next.receiverConfig;
+      if (!_castAppIdDirty &&
+          nextCfg != null &&
+          _castAppIdController.text != nextCfg.receiverAppId) {
+        _castAppIdController.text = nextCfg.receiverAppId;
+      }
+    });
+
     final authState = ref.watch(authProvider);
     final horizontalPad = Responsive.horizontalPadding(context);
     final isDesktop = Responsive.isDesktop(context);
@@ -421,6 +441,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             _buildServerCard(authState.serverUrl),
             const SizedBox(height: AppTokens.space20),
             _buildAccountCard(colors, currentUsername),
+            const SizedBox(height: AppTokens.space20),
+            _buildCastSettingsCard(colors, authState.serverUrl),
             const SizedBox(height: AppTokens.space32),
           ],
         ),
@@ -1341,6 +1363,202 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
           ),
         ],
       ),
+    );
+  }
+
+  Future<void> _handleSaveCastAppId(String rawAppId) async {
+    final trimmed = rawAppId.trim();
+    setState(() {
+      _castSettingsError = null;
+      _castSettingsMessage = null;
+    });
+
+    final ok = await ref.read(castProvider.notifier).saveReceiverAppId(trimmed);
+    if (!mounted) return;
+    if (ok) {
+      final updated = ref.read(castProvider).receiverConfig;
+      _castAppIdDirty = false;
+      _castAppIdController.text = updated?.receiverAppId ?? trimmed;
+      setState(() {
+        _castSettingsMessage = trimmed.isEmpty
+            ? 'Reverted to default receiver (${updated?.effectiveAppId ?? 'CC1AD845'}).'
+            : 'Saved Custom Receiver App ID (${updated?.effectiveAppId ?? trimmed}).';
+      });
+    } else {
+      setState(() {
+        _castSettingsError = ref.read(castProvider).errorMessage ??
+            'Failed to save Custom Receiver App ID.';
+      });
+    }
+  }
+
+  Widget _buildCastSettingsCard(ShelfdColors c, String? serverUrl) {
+    return Consumer(
+      builder: (context, ref, _) {
+        final castState = ref.watch(castProvider);
+        final cfg = castState.receiverConfig;
+        final isCustom = cfg?.customReceiverConfigured ?? false;
+        final trimmedServer = (serverUrl ?? '').trim().replaceAll(RegExp(r'/+$'), '');
+        final receiverUrl = (cfg != null && cfg.receiverUrl.isNotEmpty)
+            ? cfg.receiverUrl
+            : (trimmedServer.isNotEmpty
+                ? '$trimmedServer/cast/receiver'
+                : '/cast/receiver');
+        final hasOverrideToClear =
+            (cfg?.receiverAppId.isNotEmpty ?? false) || isCustom;
+
+        return ShelfdSectionCard(
+          key: const Key('cast_settings_card'),
+          icon: Icons.cast_connected_rounded,
+          title: 'Chromecast & TV Read-Along',
+          subtitle:
+              'Host Shelfd\'s Custom Web Receiver to render book pages and word highlights directly on a TV.',
+          trailing: StatusBadge(
+            label: isCustom ? 'Custom Receiver' : 'Default Audio',
+            backgroundColor:
+                isCustom ? c.accentSecondaryContainer : c.containerLow,
+            textColor: isCustom ? c.accentSecondary : c.mutedInk,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'Receiver URL (register in Google Cast Developer Console)',
+                style: AppTypography.bodySans(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: c.ink,
+                ),
+              ),
+              const SizedBox(height: AppTokens.space8),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: AppTokens.space12,
+                  vertical: AppTokens.space8,
+                ),
+                decoration: BoxDecoration(
+                  color: c.containerLow,
+                  borderRadius: BorderRadius.circular(AppTokens.radiusSm),
+                  border: Border.all(color: c.subtleBorder),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        receiverUrl,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTypography.mono(
+                          fontSize: 12,
+                          color: c.secondaryInk,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: AppTokens.space8),
+                    ShelfdSecondaryButton(
+                      key: const Key('cast_receiver_url_copy_button'),
+                      label: 'Copy',
+                      icon: Icons.copy_rounded,
+                      compact: true,
+                      onPressed: () async {
+                        await Clipboard.setData(
+                          ClipboardData(text: receiverUrl),
+                        );
+                        if (!context.mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('Receiver URL copied to clipboard.'),
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: AppTokens.space16),
+              Text(
+                'Custom Receiver App ID',
+                style: AppTypography.bodySans(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: c.ink,
+                ),
+              ),
+              const SizedBox(height: AppTokens.space4),
+              Text(
+                'Leave blank to use Google\'s Default Media Receiver (${cfg?.defaultAppId ?? 'CC1AD845'}) with WebVTT captions.',
+                style: AppTypography.captionSans(color: c.mutedInk),
+              ),
+              if (cfg != null && cfg.envReceiverAppId.isNotEmpty) ...[
+                const SizedBox(height: AppTokens.space4),
+                Text(
+                  'Environment default: ${cfg.envReceiverAppId}',
+                  style: AppTypography.mono(fontSize: 11, color: c.mutedInk),
+                ),
+              ],
+              const SizedBox(height: AppTokens.space8),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      key: const Key('cast_receiver_app_id_input'),
+                      controller: _castAppIdController,
+                      onChanged: (_) {
+                        _castAppIdDirty = true;
+                        if (_castSettingsError != null ||
+                            _castSettingsMessage != null) {
+                          setState(() {
+                            _castSettingsError = null;
+                            _castSettingsMessage = null;
+                          });
+                        }
+                      },
+                      style: AppTypography.mono(fontSize: 13, color: c.ink),
+                      decoration: const InputDecoration(
+                        hintText: 'e.g. A1B2C3D4',
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: AppTokens.space8),
+                  ShelfdSecondaryButton(
+                    key: const Key('cast_receiver_app_id_save_button'),
+                    label: castState.isSavingConfig ? 'Saving...' : 'Save App ID',
+                    onPressed: castState.isSavingConfig
+                        ? null
+                        : () =>
+                            _handleSaveCastAppId(_castAppIdController.text),
+                  ),
+                  if (hasOverrideToClear) ...[
+                    const SizedBox(width: AppTokens.space8),
+                    ShelfdSecondaryButton(
+                      key: const Key('cast_receiver_app_id_clear_button'),
+                      label: 'Clear',
+                      onPressed: castState.isSavingConfig
+                          ? null
+                          : () => _handleSaveCastAppId(''),
+                    ),
+                  ],
+                ],
+              ),
+              if (_castSettingsError != null) ...[
+                const SizedBox(height: AppTokens.space12),
+                ShelfdInlineBanner(
+                  message: _castSettingsError!,
+                  tone: ShelfdBannerTone.error,
+                ),
+              ],
+              if (_castSettingsMessage != null) ...[
+                const SizedBox(height: AppTokens.space12),
+                ShelfdInlineBanner(
+                  message: _castSettingsMessage!,
+                  tone: ShelfdBannerTone.success,
+                ),
+              ],
+            ],
+          ),
+        );
+      },
     );
   }
 }
