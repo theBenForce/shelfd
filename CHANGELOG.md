@@ -1,3 +1,10 @@
+## [1.44.1](https://github.com/theBenForce/shelfd/compare/v1.44.0...v1.44.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cast:** wait for custom receiver media readiness and comply with CAF v3 queue load ([#134](https://github.com/theBenForce/shelfd/issues/134)) ([aeb30ff](https://github.com/theBenForce/shelfd/commit/aeb30ffef78529f1c041579104fb4fdfbe9731ba))
+
 # [1.44.0](https://github.com/theBenForce/shelfd/compare/v1.43.1...v1.44.0) (2026-12-29)
 
 
