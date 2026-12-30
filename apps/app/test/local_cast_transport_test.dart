@@ -23,11 +23,14 @@ class _LoopbackCastReceiver {
   final List<Map<String, dynamic>> received = [];
   final List<Socket> _sockets = [];
   int _currentItemId = 1;
+  int _loadingItemId = 0;
   double _currentTime = 0.0;
   double _playbackRate = 1.0;
   String _playerState = 'PLAYING';
   List<int> _activeTrackIds = const [1];
   double _volume = 0.8;
+  int coldLaunchMediaDrops = 0;
+  bool simulateCafLoadingStatus = false;
   String? rejectAppId;
 
   _LoopbackCastReceiver._(this.server, this.tempDir) {
@@ -176,11 +179,21 @@ class _LoopbackCastReceiver {
     }
 
     if (msg.namespace == 'urn:x-cast:com.google.cast.media') {
+      if (coldLaunchMediaDrops > 0) {
+        coldLaunchMediaDrops--;
+        return;
+      }
       switch (type) {
         case 'LOAD':
           _currentItemId = 1;
           _currentTime = (body['currentTime'] as num?)?.toDouble() ?? 0.0;
-          _playerState = 'PLAYING';
+          if (simulateCafLoadingStatus) {
+            _playerState = 'IDLE';
+            _loadingItemId = 1;
+          } else {
+            _playerState = 'PLAYING';
+            _loadingItemId = 0;
+          }
           _activeTrackIds = ((body['activeTrackIds'] as List?) ?? const [])
               .whereType<num>()
               .map((e) => e.toInt())
@@ -189,25 +202,45 @@ class _LoopbackCastReceiver {
         case 'QUEUE_LOAD':
           final startIdx = (body['startIndex'] as num?)?.toInt() ?? 0;
           final items = (body['items'] as List?) ?? const [];
+          for (final raw in items) {
+            if (raw is Map && raw.containsKey('itemId')) {
+              send(msg.destinationId, msg.namespace, {
+                'type': 'INVALID_REQUEST',
+                'reason': 'INVALID_PARAMS',
+                'requestId': reqId,
+              });
+              return;
+            }
+          }
           if (items.isNotEmpty && startIdx < items.length) {
             final item = items[startIdx] as Map;
-            _currentItemId = (item['itemId'] as num?)?.toInt() ?? (startIdx + 1);
+            _currentItemId = startIdx + 1;
             _currentTime = (item['startTime'] as num?)?.toDouble() ?? 0.0;
             _activeTrackIds = ((item['activeTrackIds'] as List?) ?? const [])
                 .whereType<num>()
                 .map((e) => e.toInt())
                 .toList();
           }
-          _playerState = 'PLAYING';
+          if (simulateCafLoadingStatus) {
+            _playerState = 'IDLE';
+            _loadingItemId = _currentItemId;
+          } else {
+            _playerState = 'PLAYING';
+            _loadingItemId = 0;
+          }
           break;
         case 'QUEUE_UPDATE':
           if (body['currentItemId'] is num) {
             _currentItemId = (body['currentItemId'] as num).toInt();
             _currentTime = 0.0;
           }
+          if (body['currentTime'] is num) {
+            _currentTime = (body['currentTime'] as num).toDouble();
+          }
           break;
         case 'PLAY':
           _playerState = 'PLAYING';
+          _loadingItemId = 0;
           break;
         case 'PAUSE':
           _playerState = 'PAUSED';
@@ -226,23 +259,29 @@ class _LoopbackCastReceiver {
           break;
         case 'STOP':
           _playerState = 'IDLE';
+          _loadingItemId = 0;
           break;
+      }
+
+      final entry = <String, dynamic>{
+        'mediaSessionId': 42,
+        'playerState': _playerState,
+        'currentTime': _currentTime,
+        'playbackRate': _playbackRate,
+        'activeTrackIds': _activeTrackIds,
+        'media': {'duration': 9.0},
+      };
+      if (_playerState == 'IDLE' && _loadingItemId > 0) {
+        entry['loadingItemId'] = _loadingItemId;
+        entry['extendedStatus'] = {'playerState': 'LOADING'};
+      } else {
+        entry['currentItemId'] = _currentItemId;
       }
 
       send(msg.destinationId, msg.namespace, {
         'type': 'MEDIA_STATUS',
         'requestId': reqId,
-        'status': [
-          {
-            'mediaSessionId': 42,
-            'playerState': _playerState,
-            'currentTime': _currentTime,
-            'playbackRate': _playbackRate,
-            'currentItemId': _currentItemId,
-            'activeTrackIds': _activeTrackIds,
-            'media': {'duration': 9.0},
-          },
-        ],
+        'status': [entry],
       });
     }
   }
@@ -616,12 +655,7 @@ void main() {
       expect(
         receiver.received.any((m) =>
             (m['body'] as Map)['type'] == 'QUEUE_UPDATE' &&
-            (m['body'] as Map)['currentItemId'] == 2),
-        isTrue,
-      );
-      expect(
-        receiver.received.any((m) =>
-            (m['body'] as Map)['type'] == 'SEEK' &&
+            (m['body'] as Map)['currentItemId'] == 2 &&
             ((m['body'] as Map)['currentTime'] as num).toDouble() == 2.0),
         isTrue,
       );
@@ -872,6 +906,154 @@ void main() {
         ),
         throwsA(predicate((e) => e.toString().contains('NOT_FOUND'))),
       );
+    });
+
+    test('retries cold-launch media probes, omits itemId on QUEUE_LOAD, and preserves session on CAF IDLE+LOADING', () async {
+      final receiver = await _LoopbackCastReceiver.start();
+      addTearDown(receiver.close);
+      receiver.coldLaunchMediaDrops = 2;
+      receiver.simulateCafLoadingStatus = true;
+
+      SharedPreferences.setMockInitialValues({
+        'shelfd_server_url': 'https://shelfd.thebenforce.com',
+        'shelfd_auth_token': 'user-auth-tok',
+      });
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+
+      final mockClient = MockClient((req) async {
+        if (req.url.path == '/api/v1/cast/config') {
+          return http.Response(
+            jsonEncode({
+              'receiver_app_id': '3400ADE1',
+              'env_receiver_app_id': '',
+              'effective_app_id': '3400ADE1',
+              'default_app_id': 'CC1AD845',
+              'custom_receiver_configured': true,
+              'receiver_url': 'https://shelfd.thebenforce.com/cast/receiver',
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/api/v1/cast/devices') {
+          return http.Response(jsonEncode({'devices': []}), 200);
+        }
+        if (req.url.path == '/api/v1/cast/session') {
+          return http.Response(jsonEncode({'session': null}), 200);
+        }
+        if (req.url.path == '/api/v1/books/book-tv-2/media-token') {
+          return http.Response(
+            jsonEncode({
+              'token': 'tv-cast-jwt-2',
+              'expires_at': DateTime.now()
+                  .toUtc()
+                  .add(const Duration(hours: 12))
+                  .toIso8601String(),
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/api/v1/books/book-tv-2/readalong') {
+          return http.Response(
+            jsonEncode({
+              'book_id': 'book-tv-2',
+              'has_readalong': true,
+              'audio_tracks': [
+                {
+                  'audio_src': 'OEBPS/audio/ch1.mp3',
+                  'stream_url': '/api/v1/books/book-tv-2/assets/OEBPS/audio/ch1.mp3',
+                  'global_begin': 0.0,
+                  'global_end': 4.0,
+                  'duration_seconds': 4.0,
+                },
+                {
+                  'audio_src': 'OEBPS/audio/ch2.mp3',
+                  'stream_url': '/api/v1/books/book-tv-2/assets/OEBPS/audio/ch2.mp3',
+                  'global_begin': 4.0,
+                  'global_end': 9.0,
+                  'duration_seconds': 5.0,
+                },
+              ],
+              'segments': [],
+            }),
+            200,
+          );
+        }
+        return http.Response('{}', 200);
+      });
+
+      final api = ApiService(
+        baseUrl: 'https://shelfd.thebenforce.com',
+        token: 'user-auth-tok',
+        client: mockClient,
+      );
+      final tvDevice = CastDevice(
+        id: 'tv-custom-2',
+        name: 'Living Room TV',
+        host: '127.0.0.1',
+        port: receiver.port,
+        hasVideo: true,
+        isLocal: true,
+      );
+
+      final container = ProviderContainer(
+        overrides: [
+          storageServiceProvider.overrideWithValue(storage),
+          apiServiceProvider.overrideWithValue(api),
+          audioPlayerEngineProvider.overrideWithValue(SimulatedAudioPlayerEngine()),
+          localCastTransportProvider.overrideWith(
+            (ref) {
+              final transport = IoLocalCastTransport(
+                () => ref.read(apiServiceProvider),
+                () => ref.read(audioRepositoryProvider),
+                isAndroidOverride: false,
+                udpDiscovererOverride: (_) async => [tvDevice],
+                pollInterval: const Duration(seconds: 60),
+              );
+              ref.onDispose(() => unawaited(transport.dispose()));
+              return transport;
+            },
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final castNotifier = container.read(castProvider.notifier);
+      await castNotifier.refreshCastConfig();
+
+      final audioNotifier = container.read(audioPlayerProvider.notifier);
+      const book = Book(
+        id: 'book-tv-2',
+        title: 'The Good, the Bad, and the Spooky',
+        hasReadalong: true,
+        durationSeconds: 9.0,
+      );
+      await audioNotifier.loadBook(book, initialPosition: 5.5, autoPlay: false);
+      audioNotifier.setPlaybackMode(AudioPlaybackMode.readalong);
+
+      await castNotifier.connectToDevice(tvDevice);
+
+      final castState = container.read(castProvider);
+      expect(castState.errorMessage, isNull);
+      expect(castState.isConnected, isTrue);
+      expect(castState.session?.phase, CastSessionPhase.loading);
+      expect(castState.session?.positionSeconds, closeTo(5.5, 0.05));
+
+      final mediaStatusProbes = receiver.received.where(
+        (m) =>
+            m['namespace'] == 'urn:x-cast:com.google.cast.media' &&
+            (m['body'] as Map)['type'] == 'GET_STATUS',
+      );
+      expect(mediaStatusProbes.length, greaterThanOrEqualTo(3));
+
+      final queueLoad = receiver.received.firstWhere(
+        (m) => (m['body'] as Map)['type'] == 'QUEUE_LOAD',
+      );
+      final items = (queueLoad['body'] as Map)['items'] as List;
+      expect(items, hasLength(2));
+      for (final rawItem in items) {
+        expect((rawItem as Map).containsKey('itemId'), isFalse);
+      }
     });
   });
 }

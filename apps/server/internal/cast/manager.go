@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -298,7 +299,6 @@ func (s *Service) StartSession(ctx context.Context, req StartSessionRequest) (*S
 				}
 			}
 			items = append(items, QueueItem{
-				ItemID:         tr.ItemID,
 				Media:          media,
 				Autoplay:       true,
 				StartTime:      itemStart,
@@ -306,6 +306,17 @@ func (s *Service) StartSession(ctx context.Context, req StartSessionRequest) (*S
 			})
 		}
 		ms, err = client.QueueLoad(ctx, items, startIdx)
+		if err == nil {
+			assignedStartID := ms.CurrentItemID
+			if assignedStartID <= 0 {
+				assignedStartID = ms.LoadingItemID
+			}
+			if assignedStartID > 0 {
+				for i := range tracks {
+					tracks[i].ItemID = (assignedStartID - startIdx) + i
+				}
+			}
+		}
 	} else {
 		streamPath := "/api/v1/audiobooks/" + book.ID + "/stream"
 		if req.FileID != "" {
@@ -343,7 +354,7 @@ func (s *Service) StartSession(ctx context.Context, req StartSessionRequest) (*S
 		return nil, fmt.Errorf("load media on cast receiver: %w", err)
 	}
 
-	if speed != 1.0 {
+	if !ms.IsLoading() && speed != 1.0 {
 		if rateStatus, rErr := client.SetPlaybackRate(ctx, speed); rErr == nil {
 			ms = rateStatus
 		}
@@ -548,9 +559,11 @@ func (s *Service) handleReceiverStatus(sessionID string, rs ReceiverStatus) {
 
 func (s *Service) handleMediaStatus(sessionID string, ms MediaStatus) {
 	var (
-		out        SessionSnapshot
-		shouldSave bool
-		completed  bool
+		out         SessionSnapshot
+		shouldSave  bool
+		completed   bool
+		syncClient  *Client
+		targetSpeed float64
 	)
 
 	s.mu.Lock()
@@ -559,7 +572,15 @@ func (s *Service) handleMediaStatus(sessionID string, ms MediaStatus) {
 		return
 	}
 	prevPhase := s.session.Phase
+	prevSpeed := s.session.Speed
 	s.applyMediaStatusLocked(s.session, ms)
+	if (prevPhase == PhaseLoading || prevPhase == PhaseBuffering) &&
+		s.session.Phase == PhasePlaying &&
+		prevSpeed != 1.0 &&
+		math.Abs(ms.PlaybackRate-prevSpeed) > 0.05 {
+		syncClient = s.client
+		targetSpeed = prevSpeed
+	}
 	if ms.PlayerState == "IDLE" && ms.IdleReason == "FINISHED" {
 		completed = true
 		shouldSave = true
@@ -573,6 +594,13 @@ func (s *Service) handleMediaStatus(sessionID string, ms MediaStatus) {
 	out = *s.session
 	s.mu.Unlock()
 
+	if syncClient != nil {
+		go func(c *Client, rate float64) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = c.SetPlaybackRate(ctx, rate)
+		}(syncClient, targetSpeed)
+	}
 	if shouldSave {
 		s.persistProgress(context.Background(), out, completed)
 	}
@@ -606,32 +634,53 @@ func (s *Service) handleDisconnect(sessionID string, err error) {
 }
 
 func (s *Service) applyMediaStatusLocked(snap *SessionSnapshot, ms MediaStatus) {
-	if ms.PlaybackRate > 0 {
+	if !ms.IsLoading() && ms.PlaybackRate > 0 {
 		snap.Speed = ms.PlaybackRate
 	}
 	if ms.Duration > 0 && len(s.queueTracks) <= 1 {
 		snap.DurationSeconds = ms.Duration
 	}
-	if len(s.queueTracks) > 1 && ms.CurrentItemID > 0 {
-		for _, tr := range s.queueTracks {
-			if tr.ItemID == ms.CurrentItemID {
-				snap.PositionSeconds = tr.GlobalBegin + ms.CurrentTime
-				break
+	if len(s.queueTracks) > 1 {
+		if ms.CurrentItemID > 0 {
+			for _, tr := range s.queueTracks {
+				if tr.ItemID == ms.CurrentItemID {
+					snap.PositionSeconds = tr.GlobalBegin + ms.CurrentTime
+					break
+				}
+			}
+		} else if ms.IsLoading() && ms.LoadingItemID > 0 && ms.CurrentTime > 0 {
+			for _, tr := range s.queueTracks {
+				if tr.ItemID == ms.LoadingItemID {
+					snap.PositionSeconds = tr.GlobalBegin + ms.CurrentTime
+					break
+				}
 			}
 		}
+	} else if ms.IsLoading() && ms.CurrentTime == 0 && snap.PositionSeconds > 0 {
+		// Preserve requested starting offset while CAF reports LOADING at 0.
 	} else if ms.CurrentTime >= 0 {
 		snap.PositionSeconds = ms.CurrentTime
 	}
 
-	switch strings.ToUpper(ms.PlayerState) {
-	case "PLAYING":
-		snap.Phase = PhasePlaying
-	case "PAUSED":
-		snap.Phase = PhasePaused
-	case "BUFFERING":
-		snap.Phase = PhaseBuffering
-	case "IDLE":
-		snap.Phase = PhaseIdle
+	upperState := strings.ToUpper(ms.PlayerState)
+	upperIdle := strings.ToUpper(ms.IdleReason)
+	snap.ErrorMessage = ""
+	if ms.IsLoading() {
+		snap.Phase = PhaseLoading
+	} else if upperState == "IDLE" && upperIdle == "ERROR" {
+		snap.Phase = PhaseError
+		snap.ErrorMessage = "Cast receiver failed to load media"
+	} else {
+		switch upperState {
+		case "PLAYING":
+			snap.Phase = PhasePlaying
+		case "PAUSED":
+			snap.Phase = PhasePaused
+		case "BUFFERING":
+			snap.Phase = PhaseBuffering
+		case "IDLE":
+			snap.Phase = PhaseIdle
+		}
 	}
 	if len(ms.ActiveTrackIDs) > 0 {
 		snap.CaptionsEnabled = true

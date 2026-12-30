@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,17 +20,35 @@ type ReceiverStatus struct {
 	AppID       string
 	Volume      float64
 	Muted       bool
+	Namespaces  []string
+}
+
+func (r ReceiverStatus) SupportsNamespace(ns string) bool {
+	for _, n := range r.Namespaces {
+		if n == ns {
+			return true
+		}
+	}
+	return false
 }
 
 type MediaStatus struct {
-	MediaSessionID int
-	PlayerState    string
-	IdleReason     string
-	CurrentTime    float64
-	Duration       float64
-	PlaybackRate   float64
-	CurrentItemID  int
-	ActiveTrackIDs []int
+	MediaSessionID      int
+	PlayerState         string
+	IdleReason          string
+	CurrentTime         float64
+	Duration            float64
+	PlaybackRate        float64
+	CurrentItemID       int
+	LoadingItemID       int
+	ExtendedPlayerState string
+	ActiveTrackIDs      []int
+}
+
+func (m MediaStatus) IsLoading() bool {
+	return strings.EqualFold(m.PlayerState, "LOADING") ||
+		strings.EqualFold(m.ExtendedPlayerState, "LOADING") ||
+		(strings.EqualFold(m.PlayerState, "IDLE") && m.LoadingItemID > 0)
 }
 
 type ClientCallbacks struct {
@@ -46,16 +66,18 @@ type Client struct {
 	conn    net.Conn
 	writeMu sync.Mutex
 
-	stateMu     sync.RWMutex
-	transportID string
-	sessionID   string
-	mediaSessID int
-	closed      bool
+	stateMu       sync.RWMutex
+	launchedAppID string
+	transportID   string
+	sessionID     string
+	mediaSessID   int
+	closed        bool
 
 	reqSeq  atomic.Int64
 	pendMu  sync.Mutex
 	pending map[int64]chan map[string]any
 
+	statusCh chan struct{}
 	stopCh   chan struct{}
 	stopOnce sync.Once
 	lastPong atomic.Int64
@@ -86,6 +108,7 @@ func DialClient(ctx context.Context, host string, port int, cb ClientCallbacks) 
 		callbacks: cb,
 		conn:      tlsConn,
 		pending:   make(map[int64]chan map[string]any),
+		statusCh:  make(chan struct{}, 1),
 		stopCh:    make(chan struct{}),
 	}
 	c.lastPong.Store(time.Now().UnixNano())
@@ -126,9 +149,30 @@ func (c *Client) Close() error {
 }
 
 func (c *Client) Launch(ctx context.Context, appID string) (ReceiverStatus, error) {
+	return c.LaunchWithTimeouts(ctx, appID, 15*time.Second, 1200*time.Millisecond, 250*time.Millisecond)
+}
+
+func (c *Client) LaunchWithTimeouts(ctx context.Context, appID string, readyTimeout, probeTimeout, retryDelay time.Duration) (ReceiverStatus, error) {
 	if appID == "" {
 		appID = DefaultMediaReceiverAppID
 	}
+	if readyTimeout <= 0 {
+		readyTimeout = 15 * time.Second
+	}
+	if probeTimeout <= 0 {
+		probeTimeout = 1200 * time.Millisecond
+	}
+	if retryDelay <= 0 {
+		retryDelay = 250 * time.Millisecond
+	}
+
+	c.stateMu.Lock()
+	c.launchedAppID = appID
+	c.transportID = ""
+	c.sessionID = ""
+	c.stateMu.Unlock()
+
+	deadline := time.Now().Add(readyTimeout)
 	resp, err := c.request(ctx, PlatformReceiverID, NamespaceReceiver, map[string]any{
 		"type":  "LAUNCH",
 		"appId": appID,
@@ -137,6 +181,61 @@ func (c *Client) Launch(ctx context.Context, appID string) (ReceiverStatus, erro
 		return ReceiverStatus{}, err
 	}
 	rs := parseReceiverStatusForApp(resp, appID)
+
+	for rs.TransportID == "" {
+		if tid := c.getTransportID(); tid != "" {
+			rs.TransportID = tid
+			c.stateMu.RLock()
+			rs.SessionID = c.sessionID
+			c.stateMu.RUnlock()
+			rs.AppID = appID
+			break
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return ReceiverStatus{}, errors.New("cast receiver launched without transportId")
+		}
+		waitDur := retryDelay
+		if remaining < waitDur {
+			waitDur = remaining
+		}
+		timer := time.NewTimer(waitDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ReceiverStatus{}, ctx.Err()
+		case <-c.stopCh:
+			timer.Stop()
+			return ReceiverStatus{}, errors.New("cast connection closed")
+		case <-c.statusCh:
+			timer.Stop()
+		case <-timer.C:
+		}
+		if tid := c.getTransportID(); tid != "" {
+			continue
+		}
+		statusRemaining := time.Until(deadline)
+		if statusRemaining <= 0 {
+			break
+		}
+		attemptTimeout := probeTimeout
+		if statusRemaining < attemptTimeout {
+			attemptTimeout = statusRemaining
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		statusResp, sErr := c.request(probeCtx, PlatformReceiverID, NamespaceReceiver, map[string]any{
+			"type": "GET_STATUS",
+		})
+		cancel()
+		if sErr == nil {
+			rs = parseReceiverStatusForApp(statusResp, appID)
+		} else if ctx.Err() != nil {
+			return ReceiverStatus{}, ctx.Err()
+		} else if !errors.Is(sErr, context.DeadlineExceeded) {
+			return ReceiverStatus{}, sErr
+		}
+	}
+
 	if rs.TransportID == "" {
 		return ReceiverStatus{}, errors.New("cast receiver launched without transportId")
 	}
@@ -146,10 +245,54 @@ func (c *Client) Launch(ctx context.Context, appID string) (ReceiverStatus, erro
 	c.sessionID = rs.SessionID
 	c.stateMu.Unlock()
 
-	if err := c.sendJSON(rs.TransportID, NamespaceConnection, map[string]any{"type": "CONNECT"}); err != nil {
-		return ReceiverStatus{}, fmt.Errorf("connect transport %s: %w", rs.TransportID, err)
+	// On cold launches (especially Android TV / Google TV WebViews), RECEIVER_STATUS
+	// arrives before the receiver page loads CAF and registers the media namespace.
+	// Loop CONNECT + media GET_STATUS until the WebView responds.
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return ReceiverStatus{}, fmt.Errorf("timed out waiting for cast receiver %s media channel", appID)
+		}
+		if err := c.sendJSON(rs.TransportID, NamespaceConnection, map[string]any{"type": "CONNECT"}); err != nil {
+			return ReceiverStatus{}, fmt.Errorf("connect transport %s: %w", rs.TransportID, err)
+		}
+		attemptTimeout := probeTimeout
+		if remaining < attemptTimeout {
+			attemptTimeout = remaining
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		_, probeErr := c.request(probeCtx, rs.TransportID, NamespaceMedia, map[string]any{"type": "GET_STATUS"})
+		cancel()
+		if probeErr == nil {
+			return rs, nil
+		}
+		if ctx.Err() != nil {
+			return ReceiverStatus{}, ctx.Err()
+		}
+		if !errors.Is(probeErr, context.DeadlineExceeded) {
+			return ReceiverStatus{}, probeErr
+		}
+		afterRemaining := time.Until(deadline)
+		if afterRemaining <= 0 {
+			return ReceiverStatus{}, fmt.Errorf("timed out waiting for cast receiver %s media channel", appID)
+		}
+		waitDur := retryDelay
+		if afterRemaining < waitDur {
+			waitDur = afterRemaining
+		}
+		timer := time.NewTimer(waitDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ReceiverStatus{}, ctx.Err()
+		case <-c.stopCh:
+			timer.Stop()
+			return ReceiverStatus{}, errors.New("cast connection closed")
+		case <-c.statusCh:
+			timer.Stop()
+		case <-timer.C:
+		}
 	}
-	return rs, nil
 }
 
 func (c *Client) Load(ctx context.Context, media MediaInformation, currentTime float64, activeTrackIDs []int) (MediaStatus, error) {
@@ -234,15 +377,20 @@ func (c *Client) Seek(ctx context.Context, positionSeconds float64) (MediaStatus
 }
 
 func (c *Client) QueueJump(ctx context.Context, itemID int, trackTime float64) (MediaStatus, error) {
+	clamped := trackTime
+	if clamped < 0 {
+		clamped = 0
+	}
 	ms, err := c.mediaCommand(ctx, map[string]any{
 		"type":          "QUEUE_UPDATE",
 		"currentItemId": itemID,
+		"currentTime":   clamped,
 	})
 	if err != nil {
 		return MediaStatus{}, err
 	}
-	if trackTime > 0 {
-		return c.Seek(ctx, trackTime)
+	if !ms.IsLoading() && ms.CurrentItemID == itemID && clamped > 0 && math.Abs(ms.CurrentTime-clamped) > 0.25 {
+		return c.Seek(ctx, clamped)
 	}
 	return ms, nil
 }
@@ -416,8 +564,24 @@ func (c *Client) readLoop() {
 			}
 			continue
 		case NamespaceReceiver:
-			if msgType == "RECEIVER_STATUS" && c.callbacks.OnReceiverStatus != nil {
-				c.callbacks.OnReceiverStatus(parseReceiverStatus(body))
+			if msgType == "RECEIVER_STATUS" {
+				c.stateMu.RLock()
+				targetApp := c.launchedAppID
+				c.stateMu.RUnlock()
+				rs := parseReceiverStatusForApp(body, targetApp)
+				if targetApp != "" && rs.TransportID != "" {
+					c.stateMu.Lock()
+					c.transportID = rs.TransportID
+					c.sessionID = rs.SessionID
+					c.stateMu.Unlock()
+				}
+				select {
+				case c.statusCh <- struct{}{}:
+				default:
+				}
+				if c.callbacks.OnReceiverStatus != nil {
+					c.callbacks.OnReceiverStatus(rs)
+				}
 			}
 		case NamespaceMedia:
 			if msgType == "MEDIA_STATUS" {
@@ -508,20 +672,28 @@ func parseReceiverStatusForApp(body map[string]any, targetAppID string) Receiver
 		if targetAppID != "" {
 			for _, raw := range apps {
 				if app, _ := raw.(map[string]any); app != nil {
-					if id, _ := app["appId"].(string); id == targetAppID {
+					if id, _ := app["appId"].(string); strings.EqualFold(id, targetAppID) {
 						selected = app
 						break
 					}
 				}
 			}
-		}
-		if selected == nil {
+		} else {
 			selected, _ = apps[0].(map[string]any)
 		}
 		if selected != nil {
 			rs.SessionID, _ = selected["sessionId"].(string)
 			rs.TransportID, _ = selected["transportId"].(string)
 			rs.AppID, _ = selected["appId"].(string)
+			if rawNamespaces, _ := selected["namespaces"].([]any); len(rawNamespaces) > 0 {
+				for _, raw := range rawNamespaces {
+					if nsMap, _ := raw.(map[string]any); nsMap != nil {
+						if name, _ := nsMap["name"].(string); name != "" {
+							rs.Namespaces = append(rs.Namespaces, name)
+						}
+					}
+				}
+			}
 		}
 	}
 	return rs
@@ -552,6 +724,12 @@ func parseMediaStatus(body map[string]any) MediaStatus {
 	}
 	if v, ok := entry["currentItemId"].(float64); ok {
 		ms.CurrentItemID = int(v)
+	}
+	if v, ok := entry["loadingItemId"].(float64); ok {
+		ms.LoadingItemID = int(v)
+	}
+	if ext, _ := entry["extendedStatus"].(map[string]any); ext != nil {
+		ms.ExtendedPlayerState, _ = ext["playerState"].(string)
 	}
 	if media, _ := entry["media"].(map[string]any); media != nil {
 		if d, ok := media["duration"].(float64); ok {
