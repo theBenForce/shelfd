@@ -37,14 +37,18 @@ type Receiver struct {
 	playbackRate      float64
 	volume            float64
 	muted             bool
-	activeTrackIDs    []int
-	currentItemID     int
-	loadedContentIDs  []string
-	loadedCustomData  []map[string]any
-	fetchedURLs       map[string]int
-	receivedCommands  []string
-	lastUpdate        time.Time
-	verifyHTTPFetches bool
+	activeTrackIDs           []int
+	currentItemID            int
+	loadingItemID            int
+	coldLaunchMediaDrops     int
+	simulateCafLoadingStatus bool
+	sawQueueItemID           bool
+	loadedContentIDs         []string
+	loadedCustomData         []map[string]any
+	fetchedURLs              map[string]int
+	receivedCommands         []string
+	lastUpdate               time.Time
+	verifyHTTPFetches        bool
 }
 
 func StartReceiver(verifyHTTPFetches bool) (*Receiver, error) {
@@ -88,6 +92,24 @@ func (r *Receiver) SetRejectAppID(badAppID string) {
 	r.mu.Lock()
 	r.rejectAppID = badAppID
 	r.mu.Unlock()
+}
+
+func (r *Receiver) SetColdLaunchDrops(n int) {
+	r.mu.Lock()
+	r.coldLaunchMediaDrops = n
+	r.mu.Unlock()
+}
+
+func (r *Receiver) SetSimulateCafLoadingStatus(enabled bool) {
+	r.mu.Lock()
+	r.simulateCafLoadingStatus = enabled
+	r.mu.Unlock()
+}
+
+func (r *Receiver) SawQueueItemID() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.sawQueueItemID
 }
 
 func (r *Receiver) LaunchedAppAndCustomData() (string, []map[string]any) {
@@ -212,11 +234,22 @@ func (r *Receiver) handleMediaCmd(conn net.Conn, msg *cast.CastMessage, req map[
 	var urlsToProbe []string
 
 	r.mu.Lock()
+	if r.coldLaunchMediaDrops > 0 {
+		r.coldLaunchMediaDrops--
+		r.mu.Unlock()
+		return
+	}
 	r.advanceClockLocked()
 
 	switch reqType {
 	case "LOAD":
-		r.playerState = "PLAYING"
+		if r.simulateCafLoadingStatus {
+			r.playerState = "IDLE"
+			r.loadingItemID = 1
+		} else {
+			r.playerState = "PLAYING"
+			r.loadingItemID = 0
+		}
 		r.currentTime, _ = req["currentTime"].(float64)
 		r.currentItemID = 1
 		r.activeTrackIDs = parseIntSlice(req["activeTrackIds"])
@@ -251,12 +284,25 @@ func (r *Receiver) handleMediaCmd(conn net.Conn, msg *cast.CastMessage, req map[
 			}
 		}
 	case "QUEUE_LOAD":
-		r.playerState = "PLAYING"
 		startIdx := 0
 		if si, ok := req["startIndex"].(float64); ok {
 			startIdx = int(si)
 		}
 		if items, _ := req["items"].([]any); len(items) > 0 {
+			for _, raw := range items {
+				if item, _ := raw.(map[string]any); item != nil {
+					if _, hasID := item["itemId"]; hasID {
+						r.sawQueueItemID = true
+						r.mu.Unlock()
+						r.send(conn, r.transportID, msg.SourceID, cast.NamespaceMedia, map[string]any{
+							"type":      "INVALID_REQUEST",
+							"reason":    "INVALID_PARAMS",
+							"requestId": reqID,
+						})
+						return
+					}
+				}
+			}
 			if startIdx >= len(items) {
 				startIdx = 0
 			}
@@ -273,11 +319,7 @@ func (r *Receiver) handleMediaCmd(conn net.Conn, msg *cast.CastMessage, req map[
 				}
 			}
 			if activeItem, _ := items[startIdx].(map[string]any); activeItem != nil {
-				if iid, ok := activeItem["itemId"].(float64); ok {
-					r.currentItemID = int(iid)
-				} else {
-					r.currentItemID = startIdx + 1
-				}
+				r.currentItemID = startIdx + 1
 				r.currentTime, _ = activeItem["startTime"].(float64)
 				r.activeTrackIDs = parseIntSlice(activeItem["activeTrackIds"])
 				if media, _ := activeItem["media"].(map[string]any); media != nil {
@@ -287,17 +329,29 @@ func (r *Receiver) handleMediaCmd(conn net.Conn, msg *cast.CastMessage, req map[
 				}
 			}
 		}
+		if r.simulateCafLoadingStatus {
+			r.playerState = "IDLE"
+			r.loadingItemID = r.currentItemID
+		} else {
+			r.playerState = "PLAYING"
+			r.loadingItemID = 0
+		}
 	case "QUEUE_UPDATE":
 		if iid, ok := req["currentItemId"].(float64); ok {
 			r.currentItemID = int(iid)
 			r.currentTime = 0
 		}
+		if ct, ok := req["currentTime"].(float64); ok {
+			r.currentTime = ct
+		}
 	case "PLAY":
 		r.playerState = "PLAYING"
+		r.loadingItemID = 0
 	case "PAUSE":
 		r.playerState = "PAUSED"
 	case "STOP":
 		r.playerState = "IDLE"
+		r.loadingItemID = 0
 	case "SEEK":
 		if ct, ok := req["currentTime"].(float64); ok {
 			r.currentTime = ct
@@ -311,18 +365,25 @@ func (r *Receiver) handleMediaCmd(conn net.Conn, msg *cast.CastMessage, req map[
 	}
 	r.lastUpdate = time.Now()
 
+	entry := map[string]any{
+		"mediaSessionId": r.mediaSessionID,
+		"playerState":    r.playerState,
+		"currentTime":    r.currentTime,
+		"playbackRate":   r.playbackRate,
+		"activeTrackIds": r.activeTrackIDs,
+		"media":          map[string]any{"duration": r.duration},
+	}
+	if r.playerState == "IDLE" && r.loadingItemID > 0 {
+		entry["loadingItemId"] = r.loadingItemID
+		entry["extendedStatus"] = map[string]any{"playerState": "LOADING"}
+	} else {
+		entry["currentItemId"] = r.currentItemID
+	}
+
 	status := map[string]any{
 		"type":      "MEDIA_STATUS",
 		"requestId": reqID,
-		"status": []map[string]any{{
-			"mediaSessionId": r.mediaSessionID,
-			"playerState":    r.playerState,
-			"currentTime":    r.currentTime,
-			"playbackRate":   r.playbackRate,
-			"currentItemId":  r.currentItemID,
-			"activeTrackIds": r.activeTrackIDs,
-			"media":          map[string]any{"duration": r.duration},
-		}},
+		"status":    []map[string]any{entry},
 	}
 	verify := r.verifyHTTPFetches
 	r.mu.Unlock()
