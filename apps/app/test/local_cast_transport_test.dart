@@ -28,9 +28,15 @@ class _LoopbackCastReceiver {
   double _playbackRate = 1.0;
   String _playerState = 'PLAYING';
   List<int> _activeTrackIds = const [1];
+  int _mediaSessionId = 42;
+  String _launchedAppId = '';
   double _volume = 0.8;
   int coldLaunchMediaDrops = 0;
   bool simulateCafLoadingStatus = false;
+  bool simulateLaunchStatus = false;
+  bool broadcastReceiverStatusOnLaunch = true;
+  String? rejectLaunchStatusReason;
+  bool simulateUnsolicitedLoadMediaStatus = false;
   String? rejectAppId;
 
   _LoopbackCastReceiver._(this.server, this.tempDir) {
@@ -140,6 +146,55 @@ class _LoopbackCastReceiver {
           });
           return;
         }
+        if (rejectLaunchStatusReason != null) {
+          send('receiver-0', msg.namespace, {
+            'type': 'LAUNCH_STATUS',
+            'launchRequestId': reqId,
+            'status': rejectLaunchStatusReason,
+          });
+          return;
+        }
+        _launchedAppId = body['appId']?.toString() ?? '';
+        if (simulateLaunchStatus) {
+          send('receiver-0', msg.namespace, {
+            'type': 'LAUNCH_STATUS',
+            'launchRequestId': reqId,
+            'status': 'USER_ALLOWED',
+          });
+          if (broadcastReceiverStatusOnLaunch) {
+            final appId = _launchedAppId;
+            Future<void>.delayed(const Duration(milliseconds: 40), () {
+              if (!socket.remotePort.isNegative) {
+                try {
+                  final frame = encodeCastFrame(
+                    CastWireMessage(
+                      sourceId: 'receiver-0',
+                      destinationId: '*',
+                      namespace: msg.namespace,
+                      payloadType: castPayloadTypeString,
+                      payloadUtf8: jsonEncode({
+                        'type': 'RECEIVER_STATUS',
+                        'requestId': 0,
+                        'status': {
+                          'volume': {'level': _volume, 'muted': false},
+                          'applications': [
+                            {
+                              'appId': appId,
+                              'sessionId': 'sess-cast-1',
+                              'transportId': 'transport-1',
+                            },
+                          ],
+                        },
+                      }),
+                    ),
+                  );
+                  socket.add(frame);
+                } catch (_) {}
+              }
+            });
+          }
+          return;
+        }
         send('receiver-0', msg.namespace, {
           'type': 'RECEIVER_STATUS',
           'requestId': reqId,
@@ -147,11 +202,28 @@ class _LoopbackCastReceiver {
             'volume': {'level': _volume, 'muted': false},
             'applications': [
               {
-                'appId': body['appId'],
+                'appId': _launchedAppId,
                 'sessionId': 'sess-cast-1',
                 'transportId': 'transport-1',
               },
             ],
+          },
+        });
+      } else if (type == 'GET_STATUS') {
+        send('receiver-0', msg.namespace, {
+          'type': 'RECEIVER_STATUS',
+          'requestId': reqId,
+          'status': {
+            'volume': {'level': _volume, 'muted': false},
+            'applications': _launchedAppId.isEmpty
+                ? const []
+                : [
+                    {
+                      'appId': _launchedAppId,
+                      'sessionId': 'sess-cast-1',
+                      'transportId': 'transport-1',
+                    },
+                  ],
           },
         });
       } else if (type == 'SET_VOLUME') {
@@ -183,8 +255,13 @@ class _LoopbackCastReceiver {
         coldLaunchMediaDrops--;
         return;
       }
+      var respReqId = reqId;
       switch (type) {
         case 'LOAD':
+          if (simulateUnsolicitedLoadMediaStatus) {
+            _mediaSessionId++;
+            respReqId = 0;
+          }
           _currentItemId = 1;
           _currentTime = (body['currentTime'] as num?)?.toDouble() ?? 0.0;
           if (simulateCafLoadingStatus) {
@@ -200,6 +277,10 @@ class _LoopbackCastReceiver {
               .toList();
           break;
         case 'QUEUE_LOAD':
+          if (simulateUnsolicitedLoadMediaStatus) {
+            _mediaSessionId++;
+            respReqId = 0;
+          }
           final startIdx = (body['startIndex'] as num?)?.toInt() ?? 0;
           final items = (body['items'] as List?) ?? const [];
           for (final raw in items) {
@@ -264,7 +345,7 @@ class _LoopbackCastReceiver {
       }
 
       final entry = <String, dynamic>{
-        'mediaSessionId': 42,
+        'mediaSessionId': _mediaSessionId,
         'playerState': _playerState,
         'currentTime': _currentTime,
         'playbackRate': _playbackRate,
@@ -280,7 +361,7 @@ class _LoopbackCastReceiver {
 
       send(msg.destinationId, msg.namespace, {
         'type': 'MEDIA_STATUS',
-        'requestId': reqId,
+        'requestId': respReqId,
         'status': [entry],
       });
     }
@@ -1054,6 +1135,62 @@ void main() {
       for (final rawItem in items) {
         expect((rawItem as Map).containsKey('itemId'), isFalse);
       }
+    });
+
+    test('DartCastV2Client handles firmware 3.74 LAUNCH_STATUS (broadcast and GET_STATUS-only) and unsolicited load MEDIA_STATUS', () async {
+      for (final broadcast in [true, false]) {
+        final receiver = await _LoopbackCastReceiver.start()
+          ..simulateLaunchStatus = true
+          ..broadcastReceiverStatusOnLaunch = broadcast
+          ..simulateUnsolicitedLoadMediaStatus = true;
+        addTearDown(receiver.close);
+
+        final client = await DartCastV2Client.connect('127.0.0.1', receiver.port);
+        addTearDown(client.close);
+
+        final rs = await client.launch(
+          '3400ADE1',
+          readyTimeout: const Duration(seconds: 5),
+        );
+        expect(rs.appId, '3400ADE1');
+        expect(rs.transportId, 'transport-1');
+
+        final ms = await client.queueLoad(
+          const [
+            {
+              'media': {
+                'contentId': 'https://example.com/ch1.mp3',
+                'contentType': 'audio/mpeg',
+                'streamType': 'BUFFERED',
+              },
+              'autoplay': true,
+            },
+          ],
+          startIndex: 0,
+        );
+        expect(ms.mediaSessionId, greaterThan(42));
+        expect(ms.playerState, 'PLAYING');
+      }
+    });
+
+    test('DartCastV2Client fails fast on rejected LAUNCH_STATUS', () async {
+      final receiver = await _LoopbackCastReceiver.start()
+        ..rejectLaunchStatusReason = 'USER_NOT_ALLOWED';
+      addTearDown(receiver.close);
+
+      final client = await DartCastV2Client.connect('127.0.0.1', receiver.port);
+      addTearDown(client.close);
+
+      await expectLater(
+        client.launch('3400ADE1', readyTimeout: const Duration(seconds: 5)),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            contains('LAUNCH_ERROR (USER_NOT_ALLOWED)'),
+          ),
+        ),
+      );
     });
   });
 }

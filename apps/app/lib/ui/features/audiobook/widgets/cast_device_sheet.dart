@@ -42,6 +42,8 @@ class CastDeviceSheet extends ConsumerStatefulWidget {
 }
 
 class _CastDeviceSheetState extends ConsumerState<CastDeviceSheet> {
+  String? _pendingDeviceId;
+
   @override
   void initState() {
     super.initState();
@@ -52,19 +54,25 @@ class _CastDeviceSheetState extends ConsumerState<CastDeviceSheet> {
   }
 
   Future<void> _selectDevice(CastDevice device) async {
-    final playerState = ref.read(audioPlayerProvider);
-    if (widget.book != null && playerState.book?.id != widget.book!.id) {
-      await ref.read(audioPlayerProvider.notifier).loadBook(
-            widget.book!,
-            autoPlay: false,
-          );
-      if (widget.hasReadalong) {
-        ref
-            .read(audioPlayerProvider.notifier)
-            .setPlaybackMode(AudioPlaybackMode.readalong);
+    if (_pendingDeviceId != null || ref.read(castProvider).isBusy) return;
+    setState(() {
+      _pendingDeviceId = device.id;
+    });
+    try {
+      if (widget.book != null) {
+        await ref.read(audioPlayerProvider.notifier).prepareForCast(
+              widget.book!,
+              hasReadalong: widget.hasReadalong,
+            );
+      }
+      await ref.read(castProvider.notifier).connectToDevice(device);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _pendingDeviceId = null;
+        });
       }
     }
-    await ref.read(castProvider.notifier).connectToDevice(device);
     if (mounted && ref.read(castProvider).errorMessage == null) {
       Navigator.of(context).pop();
     }
@@ -75,6 +83,8 @@ class _CastDeviceSheetState extends ConsumerState<CastDeviceSheet> {
     final castState = ref.watch(castProvider);
     final playerState = ref.watch(audioPlayerProvider);
     final activeDevice = castState.activeDevice ?? playerState.activeCastDevice;
+    final connectingDeviceId = castState.connectingDeviceId ?? _pendingDeviceId;
+    final isConnectingAny = castState.isBusy || connectingDeviceId != null;
     final session = castState.session;
     final effectiveHasReadalong =
         widget.hasReadalong || (playerState.book?.hasReadalong ?? false);
@@ -257,12 +267,14 @@ class _CastDeviceSheetState extends ConsumerState<CastDeviceSheet> {
                     trailing: activeDevice == null
                         ? const Icon(Icons.check, color: AppTokens.amberAccent)
                         : null,
-                    onTap: () async {
-                      if (activeDevice != null) {
-                        await ref.read(castProvider.notifier).disconnectToLocal();
-                      }
-                      if (context.mounted) Navigator.of(context).pop();
-                    },
+                    onTap: isConnectingAny
+                        ? null
+                        : () async {
+                            if (activeDevice != null) {
+                              await ref.read(castProvider.notifier).disconnectToLocal();
+                            }
+                            if (context.mounted) Navigator.of(context).pop();
+                          },
                   ),
                 ),
               ),
@@ -312,57 +324,85 @@ class _CastDeviceSheetState extends ConsumerState<CastDeviceSheet> {
                 ),
 
               for (final device in castState.devices) ...[
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: activeDevice?.id == device.id
-                          ? AppTokens.amberAccent.withValues(alpha: 0.12)
-                          : Colors.white.withValues(alpha: 0.04),
-                      borderRadius: BorderRadius.circular(AppTokens.radiusMd),
-                    ),
-                    child: Material(
-                      type: MaterialType.transparency,
-                      child: ListTile(
-                        key: Key('cast_device_tile_${device.id}'),
-                        leading: Icon(
-                          device.hasVideo ? Icons.tv_rounded : Icons.speaker_rounded,
-                          color: activeDevice?.id == device.id
-                              ? AppTokens.amberAccent
-                              : AppTokens.antiqueCream.withValues(alpha: 0.8),
+                Builder(
+                  builder: (context) {
+                    final isSelected = activeDevice?.id == device.id;
+                    final isConnectingThis = connectingDeviceId == device.id;
+                    final highlight = isSelected || isConnectingThis;
+                    final subtitleText = isConnectingThis
+                        ? (device.hasVideo ? 'Connecting to TV…' : 'Connecting…')
+                        : device.model;
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: highlight
+                              ? AppTokens.amberAccent.withValues(alpha: 0.12)
+                              : Colors.white.withValues(alpha: 0.04),
+                          borderRadius: BorderRadius.circular(AppTokens.radiusMd),
+                          border: highlight
+                              ? Border.all(
+                                  color: AppTokens.amberAccent.withValues(alpha: 0.45),
+                                )
+                              : null,
                         ),
-                        title: Text(
-                          device.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: AppTypography.bodySans(
-                            fontSize: 14,
-                            fontWeight: activeDevice?.id == device.id
-                                ? FontWeight.w700
-                                : FontWeight.w500,
-                            color: activeDevice?.id == device.id
-                                ? AppTokens.amberAccent
-                                : Colors.white,
+                        child: Material(
+                          type: MaterialType.transparency,
+                          child: ListTile(
+                            key: Key('cast_device_tile_${device.id}'),
+                            leading: Icon(
+                              device.hasVideo ? Icons.tv_rounded : Icons.speaker_rounded,
+                              color: highlight
+                                  ? AppTokens.amberAccent
+                                  : AppTokens.antiqueCream.withValues(alpha: 0.8),
+                            ),
+                            title: Text(
+                              device.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTypography.bodySans(
+                                fontSize: 14,
+                                fontWeight: highlight ? FontWeight.w700 : FontWeight.w500,
+                                color: highlight ? AppTokens.amberAccent : Colors.white,
+                              ),
+                            ),
+                            subtitle: subtitleText.isNotEmpty
+                                ? Text(
+                                    subtitleText,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: AppTypography.bodySans(
+                                      fontSize: 12,
+                                      color: isConnectingThis
+                                          ? AppTokens.amberAccent
+                                          : AppTokens.antiqueCream.withValues(alpha: 0.6),
+                                    ),
+                                  )
+                                : null,
+                            trailing: isConnectingThis
+                                ? SizedBox(
+                                    key: Key('cast_device_connecting_${device.id}'),
+                                    width: 18,
+                                    height: 18,
+                                    child: const CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: AppTokens.amberAccent,
+                                    ),
+                                  )
+                                : (isSelected
+                                    ? const Icon(
+                                        Icons.cast_connected,
+                                        color: AppTokens.amberAccent,
+                                      )
+                                    : null),
+                            onTap: isConnectingAny
+                                ? null
+                                : () => _selectDevice(device),
                           ),
                         ),
-                        subtitle: device.model.isNotEmpty
-                            ? Text(
-                                device.model,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: AppTypography.bodySans(
-                                  fontSize: 12,
-                                  color: AppTokens.antiqueCream.withValues(alpha: 0.6),
-                                ),
-                              )
-                            : null,
-                        trailing: activeDevice?.id == device.id
-                            ? const Icon(Icons.cast_connected, color: AppTokens.amberAccent)
-                            : null,
-                        onTap: castState.isBusy ? null : () => _selectDevice(device),
                       ),
-                    ),
-                  ),
+                    );
+                  },
                 ),
               ],
 

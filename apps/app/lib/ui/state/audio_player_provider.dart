@@ -1002,6 +1002,86 @@ class AudioPlayerNotifier extends Notifier<AudioPlayerState> {
     setSleepTimer(SleepTimerOption.none);
   }
 
+  Future<void> prepareForCast(Book book, {bool hasReadalong = false}) async {
+    if (_isDisposed) return;
+    final effectiveReadalong = hasReadalong || book.hasReadalong;
+
+    if (state.book?.id == book.id) {
+      state = state.copyWith(
+        book: book,
+        playbackMode: effectiveReadalong
+            ? AudioPlaybackMode.readalong
+            : state.playbackMode,
+        status: state.status == AudioPlaybackStatus.error
+            ? AudioPlaybackStatus.ready
+            : state.status,
+        clearError: true,
+      );
+      return;
+    }
+
+    if (state.book != null) {
+      _syncTimer?.cancel();
+      await _syncProgressToServer();
+    }
+    if (_overrideEngine == null) {
+      try {
+        await _localEngine.pause();
+      } catch (_) {}
+    }
+
+    List<AudioChapter> chapters = book.audioChapters;
+    if (chapters.isEmpty) {
+      try {
+        chapters = await _repository.getChapters(book.id);
+      } catch (_) {}
+    }
+
+    var savedPosSec = 0.0;
+    var savedSpeed = 1.0;
+    var savedCompleted = false;
+    try {
+      final progress = await _repository.getProgress(book.id);
+      savedPosSec = progress.positionSeconds;
+      savedSpeed = progress.speed > 0 ? progress.speed : 1.0;
+      savedCompleted = progress.isCompleted;
+    } catch (_) {}
+
+    if (_isDisposed) return;
+
+    final initialDuration = book.durationSeconds != null && book.durationSeconds! > 0
+        ? Duration(milliseconds: (book.durationSeconds! * 1000).round())
+        : (chapters.isNotEmpty
+            ? Duration(
+                milliseconds: ((chapters.last.startOffsetSec +
+                            chapters.last.durationSec) *
+                        1000)
+                    .round(),
+              )
+            : Duration.zero);
+    final startPos = Duration(milliseconds: (savedPosSec * 1000).round());
+    final activeChapter = _resolveChapter(startPos, chapters);
+    final isCompletedAtLoad = savedCompleted ||
+        AudioPlayerState.isPositionAtEnd(startPos, initialDuration);
+
+    state = state.copyWith(
+      book: book,
+      status: isCompletedAtLoad
+          ? AudioPlaybackStatus.completed
+          : AudioPlaybackStatus.ready,
+      position: startPos,
+      duration: initialDuration,
+      speed: savedSpeed,
+      chapters: chapters,
+      activeChapter: activeChapter,
+      isCompleted: isCompletedAtLoad,
+      playbackMode: effectiveReadalong
+          ? AudioPlaybackMode.readalong
+          : state.playbackMode,
+      clearError: true,
+    );
+  }
+
   Future<void> handoffToCast(
     CastDevice device, {
     CastSessionSnapshot? snapshot,
@@ -1111,8 +1191,10 @@ class AudioPlayerNotifier extends Notifier<AudioPlayerState> {
           headers: streamHeaders,
         );
         await _localEngine.setSpeed(preservedSpeed);
-      } catch (_) {}
-      _startPeriodicSync();
+        _startPeriodicSync();
+      } catch (_) {
+        state = state.copyWith(status: AudioPlaybackStatus.idle);
+      }
     }
     _syncMediaSession(forcePosition: true);
   }

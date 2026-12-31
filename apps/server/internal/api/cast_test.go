@@ -608,3 +608,106 @@ func TestCastStartSession_ColdLaunchAndCafLoadingStatus(t *testing.T) {
 		t.Fatalf("expected speed 1.25 preserved during LOADING, got %f", sessResp.Session.Speed)
 	}
 }
+
+func TestCastStartSession_Firmware374LaunchStatusAndWarmLoad(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		broadcastReceiverStatus bool
+	}{
+		{name: "cold_broadcast_requestId_0", broadcastReceiverStatus: true},
+		{name: "warm_get_status_only", broadcastReceiverStatus: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setupAPITest(t)
+			defer f.db.Close()
+			defer f.repo.Close()
+
+			tvRec, err := casttest.StartReceiver(false)
+			if err != nil {
+				t.Fatalf("start tv receiver: %v", err)
+			}
+			defer tvRec.Close()
+			tvRec.SetSimulateLaunchStatus(true, tc.broadcastReceiverStatus)
+			tvRec.SetSimulateWarmLoadBroadcast(true)
+
+			hub := events.NewHub()
+			configStore := cast.NewConfigStore(f.dataDir, "3400ADE1")
+			mgr := cast.NewManager(cast.ManagerConfig{
+				Repo:        f.repo,
+				Hub:         hub,
+				LibraryDir:  f.libDir,
+				DataDir:     f.dataDir,
+				LANBaseURL:  "https://shelfd.domain.tld",
+				ConfigStore: configStore,
+				StaticDevices: []cast.Device{
+					{ID: "tv-1", Name: "Living Room TV", Model: "SmartTV 4K", Host: tvRec.Host, Port: tvRec.Port, HasVideo: true, HasAudio: true, IsStatic: true},
+				},
+				PollInterval:  150 * time.Millisecond,
+				ProgressEvery: 200 * time.Millisecond,
+				TokenMinter: func(userID, username, bookID string, ttl time.Duration) (string, error) {
+					tok, _, err := api.GenerateCastMediaJWT(userID, username, bookID, f.jwtSecret, ttl)
+					return tok, err
+				},
+			})
+			defer mgr.Close()
+
+			f.handler = api.NewRouter(api.RouterConfig{
+				Repo:            f.repo,
+				CastManager:     mgr,
+				CastConfigStore: configStore,
+				Hub:             hub,
+				DataDir:         f.dataDir,
+				LibraryDir:      f.libDir,
+				JWTSecret:       f.jwtSecret,
+			})
+
+			token := f.loginAndGetToken(t)
+			epubBytes := buildLargeAudioEPUB(t, bytes.Repeat([]byte{0x49, 0x44, 0x33}, 64))
+			bookRel := filepath.Join("Test Author", "Firmware 374 Book", "Firmware 374 Book.epub")
+			bookFull := filepath.Join(f.libDir, bookRel)
+			if err := os.MkdirAll(filepath.Dir(bookFull), 0755); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			if err := os.WriteFile(bookFull, epubBytes, 0644); err != nil {
+				t.Fatalf("write epub: %v", err)
+			}
+			dur := 9.0
+			book := &repository.Book{
+				Title:           "Firmware 374 Book",
+				FilePath:        bookRel,
+				BookType:        "ebook",
+				DurationSeconds: &dur,
+			}
+			if err := f.repo.CreateBook(context.Background(), book); err != nil {
+				t.Fatalf("create book: %v", err)
+			}
+
+			body, _ := json.Marshal(map[string]any{
+				"device_id":        "tv-1",
+				"book_id":          book.ID,
+				"position_seconds": 4.5,
+				"speed":            1.0,
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/cast/session", bytes.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+token)
+			rec := httptest.NewRecorder()
+			f.handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST /api/v1/cast/session expected 200 for %s, got %d: %s", tc.name, rec.Code, rec.Body.String())
+			}
+			var sessResp struct {
+				Session cast.SessionSnapshot `json:"session"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &sessResp); err != nil {
+				t.Fatalf("unmarshal session: %v", err)
+			}
+			if sessResp.Session.AppID != "3400ADE1" {
+				t.Fatalf("expected appId 3400ADE1, got %q", sessResp.Session.AppID)
+			}
+			if sessResp.Session.Phase != cast.PhasePlaying && sessResp.Session.Phase != cast.PhaseLoading {
+				t.Fatalf("expected active phase, got %q", sessResp.Session.Phase)
+			}
+		})
+	}
+}
+

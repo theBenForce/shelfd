@@ -14,6 +14,7 @@ class CastState {
   final CastReceiverConfig? receiverConfig;
   final bool isDiscovering;
   final bool isBusy;
+  final String? connectingDeviceId;
   final bool isSavingConfig;
   final String? errorMessage;
 
@@ -23,6 +24,7 @@ class CastState {
     this.receiverConfig,
     this.isDiscovering = false,
     this.isBusy = false,
+    this.connectingDeviceId,
     this.isSavingConfig = false,
     this.errorMessage,
   });
@@ -37,6 +39,8 @@ class CastState {
     CastReceiverConfig? receiverConfig,
     bool? isDiscovering,
     bool? isBusy,
+    String? connectingDeviceId,
+    bool clearConnectingDevice = false,
     bool? isSavingConfig,
     String? errorMessage,
     bool clearError = false,
@@ -47,6 +51,9 @@ class CastState {
       receiverConfig: receiverConfig ?? this.receiverConfig,
       isDiscovering: isDiscovering ?? this.isDiscovering,
       isBusy: isBusy ?? this.isBusy,
+      connectingDeviceId: clearConnectingDevice
+          ? null
+          : (connectingDeviceId ?? this.connectingDeviceId),
       isSavingConfig: isSavingConfig ?? this.isSavingConfig,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
     );
@@ -343,7 +350,11 @@ class CastNotifier extends Notifier<CastState> {
         ? 0.0
         : playerState.position.inMilliseconds / 1000.0;
 
-    state = state.copyWith(isBusy: true, clearError: true);
+    state = state.copyWith(
+      isBusy: true,
+      connectingDeviceId: device.id,
+      clearError: true,
+    );
     try {
       CastSessionSnapshot snap;
       if (useLocal) {
@@ -371,7 +382,11 @@ class CastNotifier extends Notifier<CastState> {
         );
       }
       if (_isDisposed) return;
-      state = state.copyWith(session: snap, isBusy: false);
+      state = state.copyWith(
+        session: snap,
+        isBusy: false,
+        clearConnectingDevice: true,
+      );
       _castEngine.applyServerSnapshot(snap, forceSnap: true);
       await ref
           .read(audioPlayerProvider.notifier)
@@ -383,6 +398,7 @@ class CastNotifier extends Notifier<CastState> {
       if (_isDisposed) return;
       state = state.copyWith(
         isBusy: false,
+        clearConnectingDevice: true,
         errorMessage: 'Failed to connect to ${device.name}: $e',
       );
     }
@@ -390,7 +406,11 @@ class CastNotifier extends Notifier<CastState> {
 
   Future<void> disconnectToLocal() async {
     if (_isDisposed) return;
-    state = state.copyWith(isBusy: true, clearError: true);
+    state = state.copyWith(
+      isBusy: true,
+      clearConnectingDevice: true,
+      clearError: true,
+    );
     try {
       if (_localTransport.hasActiveSession) {
         await _localTransport.stop();
@@ -402,7 +422,11 @@ class CastNotifier extends Notifier<CastState> {
     }
     _castEngine.setControlBackend(null);
     if (_isDisposed) return;
-    state = state.copyWith(clearSession: true, isBusy: false);
+    state = state.copyWith(
+      clearSession: true,
+      isBusy: false,
+      clearConnectingDevice: true,
+    );
     await ref.read(audioPlayerProvider.notifier).handoffToLocal();
   }
 
