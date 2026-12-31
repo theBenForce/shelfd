@@ -1,3 +1,10 @@
+## [1.44.2](https://github.com/theBenForce/shelfd/compare/v1.44.1...v1.44.2) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cast:** handle firmware 3.74 LAUNCH_STATUS and show connecting state ([#135](https://github.com/theBenForce/shelfd/issues/135)) ([498cc94](https://github.com/theBenForce/shelfd/commit/498cc94016f8e57efcf7c933b72e280669e49c05))
+
 ## [1.44.1](https://github.com/theBenForce/shelfd/compare/v1.44.0...v1.44.1) (2026-12-30)
 
 
