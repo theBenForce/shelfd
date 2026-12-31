@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -462,6 +463,99 @@ void main() {
       await hintEngine.dispose();
     }
   });
+
+  testWidgets('CastDeviceSheet shows connecting spinner immediately, blocks double-tap, and avoids local setUrl for read-along book', (tester) async {
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs);
+    final api = ApiService(
+      baseUrl: 'http://localhost:8080',
+      token: 'tok',
+      client: MockClient((req) async {
+        if (req.url.path.endsWith('/progress')) {
+          return http.Response(
+            jsonEncode({'book_id': 'ra-1', 'position_seconds': 12.0, 'speed': 1.25}),
+            200,
+          );
+        }
+        return http.Response(jsonEncode({'devices': []}), 200);
+      }),
+    );
+
+    const tv = CastDevice(
+      id: 'tv-1',
+      name: 'Living Room TV',
+      model: 'SmartTV 4K',
+      host: '192.168.1.40',
+      hasVideo: true,
+      isLocal: true,
+    );
+
+    final simEngine = SimulatedAudioPlayerEngine();
+    final delayedNotifier = _DelayedConnectCastNotifier(const CastState(devices: [tv]));
+    final castEngine = CastAudioPlayerEngine(api);
+    final container = ProviderContainer(
+      overrides: [
+        storageServiceProvider.overrideWithValue(storage),
+        apiServiceProvider.overrideWithValue(api),
+        audioPlayerEngineProvider.overrideWithValue(simEngine),
+        castAudioEngineProvider.overrideWithValue(castEngine),
+        castProvider.overrideWith(() => delayedNotifier),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    try {
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(
+            home: Scaffold(
+              body: CastDeviceSheet(
+                book: Book(
+                  id: 'ra-1',
+                  title: 'The Good, the Bad, and the Spooky',
+                  hasReadalong: true,
+                ),
+                hasReadalong: true,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('cast_device_tile_tv-1')));
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byKey(const Key('cast_device_connecting_tv-1')), findsOneWidget);
+      expect(find.text('Connecting to TV…'), findsOneWidget);
+      expect(delayedNotifier.connectCalls, 1);
+
+      // Duplicate tap while connecting must be ignored.
+      await tester.tap(find.byKey(const Key('cast_device_tile_tv-1')), warnIfMissed: false);
+      await tester.pump();
+      expect(delayedNotifier.connectCalls, 1);
+
+      // Read-along preparation populated book metadata without calling local setUrl.
+      final playerState = container.read(audioPlayerProvider);
+      expect(playerState.book?.id, 'ra-1');
+      expect(playerState.playbackMode, AudioPlaybackMode.readalong);
+      expect(playerState.position, const Duration(seconds: 12));
+      expect(playerState.speed, 1.25);
+      expect(simEngine.lastUrl, isNull);
+
+      delayedNotifier.completeConnect();
+      await tester.pumpAndSettle();
+    } finally {
+      await castEngine.dispose();
+    }
+  });
 }
 
 class _ErrorOnConnectCastNotifier extends _FakeCastNotifier {
@@ -473,5 +567,31 @@ class _ErrorOnConnectCastNotifier extends _FakeCastNotifier {
   Future<void> connectToDevice(CastDevice device, {bool? captionsEnabled}) async {
     lastConnected = device;
     state = state.copyWith(errorMessage: errorToSet);
+  }
+}
+
+class _DelayedConnectCastNotifier extends _FakeCastNotifier {
+  int connectCalls = 0;
+  final _connectDone = Completer<void>();
+
+  _DelayedConnectCastNotifier(super.initial);
+
+  void completeConnect() {
+    if (!_connectDone.isCompleted) {
+      _connectDone.complete();
+    }
+  }
+
+  @override
+  Future<void> connectToDevice(CastDevice device, {bool? captionsEnabled}) async {
+    connectCalls++;
+    lastConnected = device;
+    state = state.copyWith(isBusy: true, connectingDeviceId: device.id, clearError: true);
+    await _connectDone.future;
+    state = state.copyWith(
+      isBusy: false,
+      clearConnectingDevice: true,
+      errorMessage: 'done-keep-open',
+    );
   }
 }

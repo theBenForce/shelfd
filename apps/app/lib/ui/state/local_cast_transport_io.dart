@@ -110,7 +110,10 @@ class DartCastV2Client {
   String _launchedAppId = '';
   String _transportId = '';
   String _sessionId = '';
+  String? _launchErrorReason;
   Completer<void>? _receiverStatusSignal;
+  Completer<Map<String, dynamic>>? _pendingLoadStatus;
+  int _pendingLoadPrevSessionId = 0;
   bool _closed = false;
 
   DartCastV2Client._({
@@ -193,24 +196,48 @@ class DartCastV2Client {
 
   Future<CastReceiverStatus> launch(
     String appId, {
-    Duration readyTimeout = const Duration(seconds: 15),
+    Duration readyTimeout = const Duration(seconds: 25),
     Duration probeTimeout = const Duration(milliseconds: 1200),
     Duration retryDelay = const Duration(milliseconds: 250),
   }) async {
     final targetApp = appId.isNotEmpty ? appId : _defaultMediaReceiverAppId;
     _launchedAppId = targetApp;
+    _transportId = '';
+    _sessionId = '';
+    _launchErrorReason = null;
     final deadline = DateTime.now().add(readyTimeout);
 
-    final resp = await _request(_platformReceiverId, _nsReceiver, {
-      'type': 'LAUNCH',
-      'appId': targetApp,
-    });
-    var rs = _parseReceiverStatus(resp, targetAppId: targetApp);
+    final launchAckTimeout = readyTimeout < const Duration(milliseconds: 2500)
+        ? readyTimeout
+        : const Duration(milliseconds: 2500);
+    var rs = const CastReceiverStatus();
+    try {
+      final resp = await _request(
+        _platformReceiverId,
+        _nsReceiver,
+        {
+          'type': 'LAUNCH',
+          'appId': targetApp,
+        },
+        timeout: launchAckTimeout,
+      );
+      rs = _parseReceiverStatus(resp, targetAppId: targetApp);
+    } on TimeoutException {
+      // Fall through to GET_STATUS / RECEIVER_STATUS readiness loop until deadline.
+    }
 
     // Wait until the target appId appears in RECEIVER_STATUS with a transportId.
     while (rs.transportId.isEmpty) {
       if (_closed) {
         throw StateError('Cast connection closed');
+      }
+      if (_launchErrorReason != null) {
+        final reason = _launchErrorReason!;
+        throw StateError(
+          reason.isNotEmpty
+              ? 'Cast receiver error: LAUNCH_ERROR ($reason)'
+              : 'Cast receiver error: LAUNCH_ERROR',
+        );
       }
       if (_transportId.isNotEmpty) {
         rs = CastReceiverStatus(
@@ -223,6 +250,40 @@ class DartCastV2Client {
         );
         break;
       }
+      final statusRemaining = deadline.difference(DateTime.now());
+      if (statusRemaining <= Duration.zero) {
+        throw StateError('Cast receiver launched without transportId');
+      }
+      final reqTimeout =
+          statusRemaining < probeTimeout ? statusRemaining : probeTimeout;
+      try {
+        final statusResp = await _request(
+          _platformReceiverId,
+          _nsReceiver,
+          {'type': 'GET_STATUS'},
+          timeout: reqTimeout,
+        );
+        rs = _parseReceiverStatus(statusResp, targetAppId: targetApp);
+        if (rs.transportId.isNotEmpty) {
+          break;
+        }
+      } on TimeoutException {
+        // Keep waiting until deadline.
+      }
+      if (_closed) {
+        throw StateError('Cast connection closed');
+      }
+      if (_launchErrorReason != null) {
+        final reason = _launchErrorReason!;
+        throw StateError(
+          reason.isNotEmpty
+              ? 'Cast receiver error: LAUNCH_ERROR ($reason)'
+              : 'Cast receiver error: LAUNCH_ERROR',
+        );
+      }
+      if (_transportId.isNotEmpty) {
+        continue;
+      }
       final remaining = deadline.difference(DateTime.now());
       if (remaining <= Duration.zero) {
         throw StateError('Cast receiver launched without transportId');
@@ -232,28 +293,6 @@ class DartCastV2Client {
         Future<void>.delayed(waitDur),
         _waitForReceiverStatus(),
       ]);
-      if (_closed) {
-        throw StateError('Cast connection closed');
-      }
-      if (_transportId.isNotEmpty) {
-        continue;
-      }
-      final statusRemaining = deadline.difference(DateTime.now());
-      if (statusRemaining <= Duration.zero) {
-        break;
-      }
-      final reqTimeout = statusRemaining < probeTimeout ? statusRemaining : probeTimeout;
-      try {
-        final statusResp = await _request(
-          _platformReceiverId,
-          _nsReceiver,
-          {'type': 'GET_STATUS'},
-          timeout: reqTimeout,
-        );
-        rs = _parseReceiverStatus(statusResp, targetAppId: targetApp);
-      } on TimeoutException {
-        // Keep waiting until deadline.
-      }
     }
 
     if (rs.transportId.isEmpty) {
@@ -303,6 +342,32 @@ class DartCastV2Client {
     }
   }
 
+  Future<CastMediaStatus> _loadRequest(Map<String, dynamic> payload) async {
+    if (_transportId.isEmpty) {
+      throw StateError('No active receiver transport');
+    }
+    _pendingLoadPrevSessionId = _mediaSessionId;
+    final loadStatusCompleter = Completer<Map<String, dynamic>>();
+    _pendingLoadStatus = loadStatusCompleter;
+    try {
+      final reqFuture = _request(_transportId, _nsMedia, payload);
+      unawaited(reqFuture.then<void>((_) {}, onError: (_) {}));
+      final resp = await Future.any<Map<String, dynamic>>([
+        reqFuture,
+        loadStatusCompleter.future,
+      ]);
+      final ms = _parseMediaStatus(resp);
+      if (ms.mediaSessionId > 0) {
+        _mediaSessionId = ms.mediaSessionId;
+      }
+      return ms;
+    } finally {
+      if (identical(_pendingLoadStatus, loadStatusCompleter)) {
+        _pendingLoadStatus = null;
+      }
+    }
+  }
+
   Future<CastMediaStatus> load(
     Map<String, dynamic> media, {
     double currentTime = 0.0,
@@ -310,9 +375,6 @@ class DartCastV2Client {
     List<int> activeTrackIds = const [],
     Map<String, dynamic>? customData,
   }) async {
-    if (_transportId.isEmpty) {
-      throw StateError('No active receiver transport');
-    }
     final payload = <String, dynamic>{
       'type': 'LOAD',
       'autoplay': true,
@@ -323,33 +385,20 @@ class DartCastV2Client {
       if (customData != null && customData.isNotEmpty) 'customData': customData,
       if (activeTrackIds.isNotEmpty) 'activeTrackIds': activeTrackIds,
     };
-    final resp = await _request(_transportId, _nsMedia, payload);
-    final ms = _parseMediaStatus(resp);
-    if (ms.mediaSessionId > 0) {
-      _mediaSessionId = ms.mediaSessionId;
-    }
-    return ms;
+    return _loadRequest(payload);
   }
 
   Future<CastMediaStatus> queueLoad(
     List<Map<String, dynamic>> items, {
     required int startIndex,
   }) async {
-    if (_transportId.isEmpty) {
-      throw StateError('No active receiver transport');
-    }
     final payload = <String, dynamic>{
       'type': 'QUEUE_LOAD',
       'items': items,
       'startIndex': startIndex,
       'repeatMode': 'REPEAT_OFF',
     };
-    final resp = await _request(_transportId, _nsMedia, payload);
-    final ms = _parseMediaStatus(resp);
-    if (ms.mediaSessionId > 0) {
-      _mediaSessionId = ms.mediaSessionId;
-    }
-    return ms;
+    return _loadRequest(payload);
   }
 
   Future<CastMediaStatus> play() => _mediaCommand({'type': 'PLAY'});
@@ -472,6 +521,11 @@ class DartCastV2Client {
       if (!completer.isCompleted) {
         completer.completeError(error);
       }
+    }
+    final pendingLoad = _pendingLoadStatus;
+    _pendingLoadStatus = null;
+    if (pendingLoad != null && !pendingLoad.isCompleted) {
+      pendingLoad.completeError(error);
     }
   }
 
@@ -604,6 +658,26 @@ class DartCastV2Client {
             }
             _notifyReceiverStatus();
             onReceiverStatus?.call(rs);
+          } else if (msgType == 'LAUNCH_ERROR') {
+            _launchErrorReason = body['reason']?.toString() ?? '';
+            _notifyReceiverStatus();
+          } else if (msgType == 'LAUNCH_STATUS') {
+            final status = (body['status']?.toString() ?? '').trim();
+            final upper = status.toUpperCase();
+            if (upper == 'USER_NOT_ALLOWED' ||
+                upper == 'NOT_ALLOWED' ||
+                upper == 'CANCELLED' ||
+                upper == 'CANCELED' ||
+                upper == 'LAUNCH_ERROR' ||
+                upper == 'ERROR') {
+              _launchErrorReason = status;
+              _notifyReceiverStatus();
+              body = <String, dynamic>{
+                ...body,
+                'type': 'LAUNCH_ERROR',
+                'reason': status,
+              };
+            }
           }
           break;
         case _nsMedia:
@@ -612,14 +686,34 @@ class DartCastV2Client {
             if (ms.mediaSessionId > 0) {
               _mediaSessionId = ms.mediaSessionId;
             }
+            final pendingLoad = _pendingLoadStatus;
+            if (pendingLoad != null && !pendingLoad.isCompleted) {
+              final isNewSession = ms.mediaSessionId > 0 &&
+                  (_pendingLoadPrevSessionId <= 0 ||
+                      ms.mediaSessionId != _pendingLoadPrevSessionId);
+              final isActiveOrLoading = ms.isLoading ||
+                  ms.playerState == 'PLAYING' ||
+                  ms.playerState == 'BUFFERING' ||
+                  ms.playerState == 'PAUSED';
+              if (isNewSession && isActiveOrLoading) {
+                pendingLoad.complete(body);
+                _pendingLoadStatus = null;
+              }
+            }
             onMediaStatus?.call(ms);
           }
           break;
       }
 
       final rawRid = body['requestId'];
-      if (rawRid is num && rawRid > 0) {
-        final completer = _pending.remove(rawRid.toInt());
+      final rawLaunchRid = body['launchRequestId'];
+      final corrId = (rawRid is num && rawRid > 0)
+          ? rawRid.toInt()
+          : ((rawLaunchRid is num && rawLaunchRid > 0)
+              ? rawLaunchRid.toInt()
+              : 0);
+      if (corrId > 0) {
+        final completer = _pending.remove(corrId);
         if (completer != null && !completer.isCompleted) {
           completer.complete(body);
         }

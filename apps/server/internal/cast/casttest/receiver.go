@@ -42,6 +42,9 @@ type Receiver struct {
 	loadingItemID            int
 	coldLaunchMediaDrops     int
 	simulateCafLoadingStatus bool
+	simulateLaunchStatus     bool
+	broadcastReceiverStatus  bool
+	simulateWarmLoad         bool
 	sawQueueItemID           bool
 	loadedContentIDs         []string
 	loadedCustomData         []map[string]any
@@ -103,6 +106,19 @@ func (r *Receiver) SetColdLaunchDrops(n int) {
 func (r *Receiver) SetSimulateCafLoadingStatus(enabled bool) {
 	r.mu.Lock()
 	r.simulateCafLoadingStatus = enabled
+	r.mu.Unlock()
+}
+
+func (r *Receiver) SetSimulateLaunchStatus(enabled, broadcastReceiverStatus bool) {
+	r.mu.Lock()
+	r.simulateLaunchStatus = enabled
+	r.broadcastReceiverStatus = broadcastReceiverStatus
+	r.mu.Unlock()
+}
+
+func (r *Receiver) SetSimulateWarmLoadBroadcast(enabled bool) {
+	r.mu.Lock()
+	r.simulateWarmLoad = enabled
 	r.mu.Unlock()
 }
 
@@ -202,6 +218,34 @@ func (r *Receiver) handleReceiverCmd(conn net.Conn, msg *cast.CastMessage, req m
 			return
 		}
 		r.appID = requestedApp
+		if r.simulateLaunchStatus {
+			broadcast := r.broadcastReceiverStatus
+			statusCopy := map[string]any{
+				"type":      "RECEIVER_STATUS",
+				"requestId": 0,
+				"status": map[string]any{
+					"volume": map[string]any{"level": r.volume, "muted": r.muted},
+					"applications": []map[string]any{{
+						"appId":       r.appID,
+						"sessionId":   r.sessionID,
+						"transportId": r.transportID,
+					}},
+				},
+			}
+			r.mu.Unlock()
+			r.send(conn, cast.PlatformReceiverID, msg.SourceID, cast.NamespaceReceiver, map[string]any{
+				"type":            "LAUNCH_STATUS",
+				"launchRequestId": reqID,
+				"status":          "USER_ALLOWED",
+			})
+			if broadcast {
+				go func() {
+					time.Sleep(40 * time.Millisecond)
+					r.send(conn, cast.PlatformReceiverID, "*", cast.NamespaceReceiver, statusCopy)
+				}()
+			}
+			return
+		}
 	case "SET_VOLUME":
 		if vol, _ := req["volume"].(map[string]any); vol != nil {
 			if lvl, ok := vol["level"].(float64); ok {
@@ -214,16 +258,20 @@ func (r *Receiver) handleReceiverCmd(conn net.Conn, msg *cast.CastMessage, req m
 	case "STOP":
 		r.playerState = "IDLE"
 	}
+	apps := []map[string]any{}
+	if r.appID != "" {
+		apps = append(apps, map[string]any{
+			"appId":       r.appID,
+			"sessionId":   r.sessionID,
+			"transportId": r.transportID,
+		})
+	}
 	status := map[string]any{
 		"type":      "RECEIVER_STATUS",
 		"requestId": reqID,
 		"status": map[string]any{
-			"volume": map[string]any{"level": r.volume, "muted": r.muted},
-			"applications": []map[string]any{{
-				"appId":       r.appID,
-				"sessionId":   r.sessionID,
-				"transportId": r.transportID,
-			}},
+			"volume":       map[string]any{"level": r.volume, "muted": r.muted},
+			"applications": apps,
 		},
 	}
 	r.mu.Unlock()
@@ -232,6 +280,7 @@ func (r *Receiver) handleReceiverCmd(conn net.Conn, msg *cast.CastMessage, req m
 
 func (r *Receiver) handleMediaCmd(conn net.Conn, msg *cast.CastMessage, req map[string]any, reqType string, reqID int64) {
 	var urlsToProbe []string
+	respReqID := reqID
 
 	r.mu.Lock()
 	if r.coldLaunchMediaDrops > 0 {
@@ -243,6 +292,10 @@ func (r *Receiver) handleMediaCmd(conn net.Conn, msg *cast.CastMessage, req map[
 
 	switch reqType {
 	case "LOAD":
+		if r.simulateWarmLoad {
+			r.mediaSessionID++
+			respReqID = 0
+		}
 		if r.simulateCafLoadingStatus {
 			r.playerState = "IDLE"
 			r.loadingItemID = 1
@@ -284,6 +337,10 @@ func (r *Receiver) handleMediaCmd(conn net.Conn, msg *cast.CastMessage, req map[
 			}
 		}
 	case "QUEUE_LOAD":
+		if r.simulateWarmLoad {
+			r.mediaSessionID++
+			respReqID = 0
+		}
 		startIdx := 0
 		if si, ok := req["startIndex"].(float64); ok {
 			startIdx = int(si)
@@ -382,7 +439,7 @@ func (r *Receiver) handleMediaCmd(conn net.Conn, msg *cast.CastMessage, req map[
 
 	status := map[string]any{
 		"type":      "MEDIA_STATUS",
-		"requestId": reqID,
+		"requestId": respReqID,
 		"status":    []map[string]any{entry},
 	}
 	verify := r.verifyHTTPFetches

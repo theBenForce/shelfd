@@ -57,6 +57,8 @@ type ClientCallbacks struct {
 	OnDisconnect     func(error)
 }
 
+var errCastRequestTimeout = errors.New("cast request timed out")
+
 type Client struct {
 	host      string
 	port      int
@@ -66,16 +68,20 @@ type Client struct {
 	conn    net.Conn
 	writeMu sync.Mutex
 
-	stateMu       sync.RWMutex
-	launchedAppID string
-	transportID   string
-	sessionID     string
-	mediaSessID   int
-	closed        bool
+	stateMu         sync.RWMutex
+	launchedAppID   string
+	transportID     string
+	sessionID       string
+	launchErrReason string
+	hasLaunchErr    bool
+	mediaSessID     int
+	closed          bool
 
-	reqSeq  atomic.Int64
-	pendMu  sync.Mutex
-	pending map[int64]chan map[string]any
+	reqSeq              atomic.Int64
+	pendMu              sync.Mutex
+	pending             map[int64]chan map[string]any
+	pendingLoadCh       chan map[string]any
+	pendingLoadPrevSess int
 
 	statusCh chan struct{}
 	stopCh   chan struct{}
@@ -143,13 +149,23 @@ func (c *Client) Close() error {
 			close(ch)
 			delete(c.pending, id)
 		}
+		if c.pendingLoadCh != nil {
+			close(c.pendingLoadCh)
+			c.pendingLoadCh = nil
+		}
 		c.pendMu.Unlock()
 	})
 	return err
 }
 
+func (c *Client) getLaunchError() (string, bool) {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.launchErrReason, c.hasLaunchErr
+}
+
 func (c *Client) Launch(ctx context.Context, appID string) (ReceiverStatus, error) {
-	return c.LaunchWithTimeouts(ctx, appID, 15*time.Second, 1200*time.Millisecond, 250*time.Millisecond)
+	return c.LaunchWithTimeouts(ctx, appID, 25*time.Second, 1200*time.Millisecond, 250*time.Millisecond)
 }
 
 func (c *Client) LaunchWithTimeouts(ctx context.Context, appID string, readyTimeout, probeTimeout, retryDelay time.Duration) (ReceiverStatus, error) {
@@ -157,7 +173,7 @@ func (c *Client) LaunchWithTimeouts(ctx context.Context, appID string, readyTime
 		appID = DefaultMediaReceiverAppID
 	}
 	if readyTimeout <= 0 {
-		readyTimeout = 15 * time.Second
+		readyTimeout = 25 * time.Second
 	}
 	if probeTimeout <= 0 {
 		probeTimeout = 1200 * time.Millisecond
@@ -170,19 +186,36 @@ func (c *Client) LaunchWithTimeouts(ctx context.Context, appID string, readyTime
 	c.launchedAppID = appID
 	c.transportID = ""
 	c.sessionID = ""
+	c.launchErrReason = ""
+	c.hasLaunchErr = false
 	c.stateMu.Unlock()
 
 	deadline := time.Now().Add(readyTimeout)
-	resp, err := c.request(ctx, PlatformReceiverID, NamespaceReceiver, map[string]any{
+	ackTimeout := 2500 * time.Millisecond
+	if readyTimeout < ackTimeout {
+		ackTimeout = readyTimeout
+	}
+	var rs ReceiverStatus
+	resp, err := c.requestWithTimeout(ctx, PlatformReceiverID, NamespaceReceiver, map[string]any{
 		"type":  "LAUNCH",
 		"appId": appID,
-	})
+	}, ackTimeout)
 	if err != nil {
-		return ReceiverStatus{}, err
+		if ctx.Err() != nil || !errors.Is(err, errCastRequestTimeout) {
+			return ReceiverStatus{}, err
+		}
+		// Fall through to GET_STATUS / RECEIVER_STATUS readiness loop until deadline.
+	} else {
+		rs = parseReceiverStatusForApp(resp, appID)
 	}
-	rs := parseReceiverStatusForApp(resp, appID)
 
 	for rs.TransportID == "" {
+		if reason, hasErr := c.getLaunchError(); hasErr {
+			if reason != "" {
+				return ReceiverStatus{}, fmt.Errorf("cast receiver error: LAUNCH_ERROR (%s)", reason)
+			}
+			return ReceiverStatus{}, errors.New("cast receiver error: LAUNCH_ERROR")
+		}
 		if tid := c.getTransportID(); tid != "" {
 			rs.TransportID = tid
 			c.stateMu.RLock()
@@ -190,6 +223,38 @@ func (c *Client) LaunchWithTimeouts(ctx context.Context, appID string, readyTime
 			c.stateMu.RUnlock()
 			rs.AppID = appID
 			break
+		}
+		statusRemaining := time.Until(deadline)
+		if statusRemaining <= 0 {
+			return ReceiverStatus{}, errors.New("cast receiver launched without transportId")
+		}
+		attemptTimeout := probeTimeout
+		if statusRemaining < attemptTimeout {
+			attemptTimeout = statusRemaining
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		statusResp, sErr := c.requestWithTimeout(probeCtx, PlatformReceiverID, NamespaceReceiver, map[string]any{
+			"type": "GET_STATUS",
+		}, attemptTimeout)
+		cancel()
+		if sErr == nil {
+			rs = parseReceiverStatusForApp(statusResp, appID)
+			if rs.TransportID != "" {
+				break
+			}
+		} else if ctx.Err() != nil {
+			return ReceiverStatus{}, ctx.Err()
+		} else if !errors.Is(sErr, context.DeadlineExceeded) && !errors.Is(sErr, errCastRequestTimeout) {
+			return ReceiverStatus{}, sErr
+		}
+		if reason, hasErr := c.getLaunchError(); hasErr {
+			if reason != "" {
+				return ReceiverStatus{}, fmt.Errorf("cast receiver error: LAUNCH_ERROR (%s)", reason)
+			}
+			return ReceiverStatus{}, errors.New("cast receiver error: LAUNCH_ERROR")
+		}
+		if tid := c.getTransportID(); tid != "" {
+			continue
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
@@ -210,29 +275,6 @@ func (c *Client) LaunchWithTimeouts(ctx context.Context, appID string, readyTime
 		case <-c.statusCh:
 			timer.Stop()
 		case <-timer.C:
-		}
-		if tid := c.getTransportID(); tid != "" {
-			continue
-		}
-		statusRemaining := time.Until(deadline)
-		if statusRemaining <= 0 {
-			break
-		}
-		attemptTimeout := probeTimeout
-		if statusRemaining < attemptTimeout {
-			attemptTimeout = statusRemaining
-		}
-		probeCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
-		statusResp, sErr := c.request(probeCtx, PlatformReceiverID, NamespaceReceiver, map[string]any{
-			"type": "GET_STATUS",
-		})
-		cancel()
-		if sErr == nil {
-			rs = parseReceiverStatusForApp(statusResp, appID)
-		} else if ctx.Err() != nil {
-			return ReceiverStatus{}, ctx.Err()
-		} else if !errors.Is(sErr, context.DeadlineExceeded) {
-			return ReceiverStatus{}, sErr
 		}
 	}
 
@@ -295,6 +337,51 @@ func (c *Client) LaunchWithTimeouts(ctx context.Context, appID string, readyTime
 	}
 }
 
+func (c *Client) loadRequest(ctx context.Context, tid string, payload map[string]any) (MediaStatus, error) {
+	loadCh := make(chan map[string]any, 1)
+	prevSess := c.getMediaSessionID()
+	c.pendMu.Lock()
+	c.pendingLoadCh = loadCh
+	c.pendingLoadPrevSess = prevSess
+	c.pendMu.Unlock()
+	defer func() {
+		c.pendMu.Lock()
+		if c.pendingLoadCh == loadCh {
+			c.pendingLoadCh = nil
+		}
+		c.pendMu.Unlock()
+	}()
+
+	type reqResult struct {
+		resp map[string]any
+		err  error
+	}
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	defer cancelReq()
+	resCh := make(chan reqResult, 1)
+	go func() {
+		resp, err := c.request(reqCtx, tid, NamespaceMedia, payload)
+		resCh <- reqResult{resp: resp, err: err}
+	}()
+
+	var resp map[string]any
+	select {
+	case res := <-resCh:
+		if res.err != nil {
+			return MediaStatus{}, res.err
+		}
+		resp = res.resp
+	case statusBody, ok := <-loadCh:
+		if !ok {
+			return MediaStatus{}, errors.New("cast connection closed")
+		}
+		resp = statusBody
+	}
+	ms := parseMediaStatus(resp)
+	c.setMediaSessionID(ms.MediaSessionID)
+	return ms, nil
+}
+
 func (c *Client) Load(ctx context.Context, media MediaInformation, currentTime float64, activeTrackIDs []int) (MediaStatus, error) {
 	tid := c.getTransportID()
 	if tid == "" {
@@ -312,13 +399,7 @@ func (c *Client) Load(ctx context.Context, media MediaInformation, currentTime f
 	if len(activeTrackIDs) > 0 {
 		payload["activeTrackIds"] = activeTrackIDs
 	}
-	resp, err := c.request(ctx, tid, NamespaceMedia, payload)
-	if err != nil {
-		return MediaStatus{}, err
-	}
-	ms := parseMediaStatus(resp)
-	c.setMediaSessionID(ms.MediaSessionID)
-	return ms, nil
+	return c.loadRequest(ctx, tid, payload)
 }
 
 func (c *Client) QueueLoad(ctx context.Context, items []QueueItem, startIndex int) (MediaStatus, error) {
@@ -332,13 +413,7 @@ func (c *Client) QueueLoad(ctx context.Context, items []QueueItem, startIndex in
 		"startIndex": startIndex,
 		"repeatMode": "REPEAT_OFF",
 	}
-	resp, err := c.request(ctx, tid, NamespaceMedia, payload)
-	if err != nil {
-		return MediaStatus{}, err
-	}
-	ms := parseMediaStatus(resp)
-	c.setMediaSessionID(ms.MediaSessionID)
-	return ms, nil
+	return c.loadRequest(ctx, tid, payload)
 }
 
 func (c *Client) Play(ctx context.Context) (MediaStatus, error) {
@@ -472,6 +547,13 @@ func (c *Client) mediaCommand(ctx context.Context, payload map[string]any) (Medi
 }
 
 func (c *Client) request(ctx context.Context, dest, ns string, payload map[string]any) (map[string]any, error) {
+	return c.requestWithTimeout(ctx, dest, ns, payload, 20*time.Second)
+}
+
+func (c *Client) requestWithTimeout(ctx context.Context, dest, ns string, payload map[string]any, timeout time.Duration) (map[string]any, error) {
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
 	reqID := c.reqSeq.Add(1)
 	payload["requestId"] = reqID
 
@@ -490,7 +572,7 @@ func (c *Client) request(ctx context.Context, dest, ns string, payload map[strin
 		return nil, err
 	}
 
-	timer := time.NewTimer(20 * time.Second)
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
 	select {
@@ -510,7 +592,7 @@ func (c *Client) request(ctx context.Context, dest, ns string, payload map[strin
 	case <-c.stopCh:
 		return nil, errors.New("cast connection closed")
 	case <-timer.C:
-		return nil, fmt.Errorf("cast request %d timed out", reqID)
+		return nil, fmt.Errorf("cast request %d: %w", reqID, errCastRequestTimeout)
 	}
 }
 
@@ -582,6 +664,32 @@ func (c *Client) readLoop() {
 				if c.callbacks.OnReceiverStatus != nil {
 					c.callbacks.OnReceiverStatus(rs)
 				}
+			} else if msgType == "LAUNCH_ERROR" {
+				reason, _ := body["reason"].(string)
+				c.stateMu.Lock()
+				c.launchErrReason = reason
+				c.hasLaunchErr = true
+				c.stateMu.Unlock()
+				select {
+				case c.statusCh <- struct{}{}:
+				default:
+				}
+			} else if msgType == "LAUNCH_STATUS" {
+				rawStatus, _ := body["status"].(string)
+				status := strings.TrimSpace(rawStatus)
+				switch strings.ToUpper(status) {
+				case "USER_NOT_ALLOWED", "NOT_ALLOWED", "CANCELLED", "CANCELED", "LAUNCH_ERROR", "ERROR":
+					c.stateMu.Lock()
+					c.launchErrReason = status
+					c.hasLaunchErr = true
+					c.stateMu.Unlock()
+					select {
+					case c.statusCh <- struct{}{}:
+					default:
+					}
+					body["type"] = "LAUNCH_ERROR"
+					body["reason"] = status
+				}
 			}
 		case NamespaceMedia:
 			if msgType == "MEDIA_STATUS" {
@@ -589,15 +697,39 @@ func (c *Client) readLoop() {
 				if ms.MediaSessionID > 0 {
 					c.setMediaSessionID(ms.MediaSessionID)
 				}
+				c.pendMu.Lock()
+				loadCh := c.pendingLoadCh
+				prevSess := c.pendingLoadPrevSess
+				if loadCh != nil {
+					isNewSession := ms.MediaSessionID > 0 && (prevSess <= 0 || ms.MediaSessionID != prevSess)
+					isActiveOrLoading := ms.IsLoading() ||
+						strings.EqualFold(ms.PlayerState, "PLAYING") ||
+						strings.EqualFold(ms.PlayerState, "BUFFERING") ||
+						strings.EqualFold(ms.PlayerState, "PAUSED")
+					if isNewSession && isActiveOrLoading {
+						select {
+						case loadCh <- body:
+							c.pendingLoadCh = nil
+						default:
+						}
+					}
+				}
+				c.pendMu.Unlock()
 				if c.callbacks.OnMediaStatus != nil {
 					c.callbacks.OnMediaStatus(ms)
 				}
 			}
 		}
 
+		corrID := int64(0)
 		if rid, ok := body["requestId"].(float64); ok && rid > 0 {
+			corrID = int64(rid)
+		} else if launchRid, ok := body["launchRequestId"].(float64); ok && launchRid > 0 {
+			corrID = int64(launchRid)
+		}
+		if corrID > 0 {
 			c.pendMu.Lock()
-			if ch, exists := c.pending[int64(rid)]; exists {
+			if ch, exists := c.pending[corrID]; exists {
 				select {
 				case ch <- body:
 				default:
