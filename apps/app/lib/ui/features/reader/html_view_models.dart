@@ -1,6 +1,10 @@
 import 'package:flutter/foundation.dart';
 
-typedef OnReadalongClick = void Function(String fragmentId, [double? relX]);
+typedef OnReadalongClick = void Function(
+  String fragmentId, [
+  double? relX,
+  List<String>? candidateFragmentIds,
+]);
 typedef OnToggleControls = VoidCallback;
 typedef OnPageTap = void Function(double relX);
 typedef OnSwipePage = void Function(int delta);

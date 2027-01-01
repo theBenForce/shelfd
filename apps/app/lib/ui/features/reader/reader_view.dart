@@ -59,6 +59,14 @@ class _ReaderViewState extends ConsumerState<ReaderView>
   double _pendingProgress = 0.0;
   int? _pendingChapterIndex;
   ReaderRepository? _readerRepo;
+  int _seekSeq = 0;
+  bool _seekInFlight = false;
+  double? _pendingSeekTargetSec;
+  DateTime? _pendingSeekExpiresAt;
+  String? _cachedSpanChapterId;
+  String? _cachedSpanContent;
+  ReadalongManifest? _cachedSpanManifest;
+  Map<int, List<ReadalongBlockSpanRange>> _cachedBlockReadalongSpans = const {};
 
   void _scheduleEpubProgressSync({
     required double progress,
@@ -245,17 +253,147 @@ class _ReaderViewState extends ConsumerState<ReaderView>
     _loadChapter(target);
   }
 
+  Duration _segmentStartDuration(ReadalongSegment seg) {
+    var beginMs = (seg.globalBegin * 1000.0).ceil();
+    final endMs = (seg.globalEnd * 1000.0).floor();
+    if (seg.globalEnd > seg.globalBegin && beginMs >= endMs) {
+      beginMs = (seg.globalBegin * 1000.0).round();
+    }
+    if (beginMs < 0) beginMs = 0;
+    return Duration(milliseconds: beginMs);
+  }
+
+  Map<int, List<ReadalongBlockSpanRange>> _getCachedReadalongSpans(
+    List<ReaderBlock> blocks,
+  ) {
+    final chapter = _currentChapter;
+    final manifest = _readalongManifest;
+    if (chapter == null || manifest == null || manifest.segments.isEmpty) {
+      return const {};
+    }
+    if (_cachedSpanChapterId == chapter.id &&
+        _cachedSpanContent == chapter.content &&
+        identical(_cachedSpanManifest, manifest)) {
+      return _cachedBlockReadalongSpans;
+    }
+
+    final chapterSegments = chapter.chapterIndex > 0
+        ? manifest.segments
+            .where((s) => s.chapterIndex == chapter.chapterIndex)
+            .toList()
+        : manifest.segments;
+    final mapped = mapReadalongSegmentsToBlocks(blocks, chapterSegments);
+    _cachedSpanChapterId = chapter.id;
+    _cachedSpanContent = chapter.content;
+    _cachedSpanManifest = manifest;
+    _cachedBlockReadalongSpans = mapped;
+    return mapped;
+  }
+
+  Future<void> _seekAudioToPosition({
+    required Duration targetPosition,
+    ReadalongSegment? targetSegment,
+    Book? book,
+    required bool autoPlayIfPaused,
+    required bool loadIfIdle,
+  }) async {
+    final audioState = ref.read(audioPlayerProvider);
+    final notifier = ref.read(audioPlayerProvider.notifier);
+    final isLoaded = audioState.book?.id == widget.bookId &&
+        audioState.status != AudioPlaybackStatus.idle &&
+        audioState.status != AudioPlaybackStatus.error;
+    if (!isLoaded && !loadIfIdle) {
+      return;
+    }
+
+    notifier.setPlaybackMode(AudioPlaybackMode.readalong);
+    if (book != null) {
+      notifier.syncBookMetadata(book);
+    }
+    if (mounted) {
+      setState(() {
+        _activeSegment = targetSegment;
+      });
+    }
+
+    final seq = ++_seekSeq;
+    _seekInFlight = true;
+    _pendingSeekTargetSec = targetPosition.inMilliseconds / 1000.0;
+    _pendingSeekExpiresAt = DateTime.now().add(const Duration(milliseconds: 800));
+
+    try {
+      if (!isLoaded) {
+        final targetBook = book ??
+            Book(
+              id: widget.bookId,
+              title: _currentChapter?.title ?? 'Book',
+              hasReadalong: true,
+              spine: _spine,
+            );
+        await notifier.loadBook(
+          targetBook,
+          initialPosition: targetPosition.inMilliseconds / 1000.0,
+          autoPlay: autoPlayIfPaused,
+          audioTracks: _readalongManifest?.audioTracks,
+        );
+      } else {
+        await notifier.seek(targetPosition);
+        if (autoPlayIfPaused && !ref.read(audioPlayerProvider).isPlaying) {
+          await notifier.play(restartIfAtEnd: false);
+        }
+      }
+    } finally {
+      if (mounted && seq == _seekSeq) {
+        _seekInFlight = false;
+        _pendingSeekExpiresAt =
+            DateTime.now().add(const Duration(milliseconds: 500));
+        final effectiveSpine =
+            _spine.isNotEmpty ? _spine : (book?.spine ?? const []);
+        _onAudioStateChanged(ref.read(audioPlayerProvider), effectiveSpine);
+      }
+    }
+  }
+
+  Future<void> _handleReadalongSegmentTap(
+    ReadalongSegment seg,
+    Book? book,
+  ) async {
+    await _seekAudioToPosition(
+      targetPosition: _segmentStartDuration(seg),
+      targetSegment: seg,
+      book: book,
+      autoPlayIfPaused: true,
+      loadIfIdle: true,
+    );
+  }
+
   void _onAudioStateChanged(
     AudioPlayerState audioState,
     List<SpineItem> effectiveSpine, {
     AudioPlayerState? previousState,
   }) {
     _syncWakeLock(audioState);
+    if (_seekInFlight) return;
     if (audioState.book?.id != widget.bookId) return;
     final manifest = _readalongManifest;
     if (manifest == null || manifest.segments.isEmpty) return;
 
     final posSec = audioState.position.inMilliseconds / 1000.0;
+    if (_pendingSeekTargetSec != null) {
+      final delta = posSec - _pendingSeekTargetSec!;
+      final expired = _pendingSeekExpiresAt == null ||
+          DateTime.now().isAfter(_pendingSeekExpiresAt!);
+      if (delta >= -0.005 || expired) {
+        _pendingSeekTargetSec = null;
+        _pendingSeekExpiresAt = null;
+      } else if (delta >= -0.25) {
+        return;
+      } else {
+        _pendingSeekTargetSec = null;
+        _pendingSeekExpiresAt = null;
+      }
+    }
+
     final seg = manifest.segmentAt(posSec);
 
     if (seg?.parId != _activeSegment?.parId ||
@@ -452,7 +590,7 @@ class _ReaderViewState extends ConsumerState<ReaderView>
     );
   }
 
-  Future<void> _loadChapter(dynamic identifier) async {
+  Future<void> _loadChapter(dynamic identifier, {bool syncAudio = false}) async {
     _flushEpubProgressSync();
     setState(() {
       _isLoading = true;
@@ -480,6 +618,21 @@ class _ReaderViewState extends ConsumerState<ReaderView>
           progress: progress,
           chapterIndex: ch.chapterIndex,
         );
+        if (syncAudio && ch.chapterIndex > 0) {
+          final firstSeg =
+              _readalongManifest?.firstSegmentForChapter(ch.chapterIndex);
+          if (firstSeg != null) {
+            unawaited(
+              _seekAudioToPosition(
+                targetPosition: _segmentStartDuration(firstSeg),
+                targetSegment: firstSeg,
+                book: ref.read(bookDetailProvider(widget.bookId)).book,
+                autoPlayIfPaused: false,
+                loadIfIdle: false,
+              ),
+            );
+          }
+        }
       }
     } catch (e) {
       if (mounted) {
@@ -552,6 +705,9 @@ class _ReaderViewState extends ConsumerState<ReaderView>
     }).toList();
 
     final blocks = parseReaderBlocks(_currentChapter?.content ?? '');
+    final readalongSpansByBlock = hasReadalong
+        ? _getCachedReadalongSpans(blocks)
+        : const <int, List<ReadalongBlockSpanRange>>{};
 
     final canPrev = effectiveSpine.isNotEmpty
         ? spineIdx > 0
@@ -564,9 +720,9 @@ class _ReaderViewState extends ConsumerState<ReaderView>
     if (canPrev) {
       onPrev = () {
         if (effectiveSpine.isNotEmpty && spineIdx > 0) {
-          _loadChapter(effectiveSpine[spineIdx - 1].id);
+          _loadChapter(effectiveSpine[spineIdx - 1].id, syncAudio: true);
         } else if (_currentChapter != null && _currentChapter!.chapterIndex > 1) {
-          _loadChapter(_currentChapter!.chapterIndex - 1);
+          _loadChapter(_currentChapter!.chapterIndex - 1, syncAudio: true);
         }
       };
     }
@@ -575,9 +731,9 @@ class _ReaderViewState extends ConsumerState<ReaderView>
     if (canNext) {
       onNext = () {
         if (effectiveSpine.isNotEmpty && spineIdx >= 0 && spineIdx < effectiveSpine.length - 1) {
-          _loadChapter(effectiveSpine[spineIdx + 1].id);
+          _loadChapter(effectiveSpine[spineIdx + 1].id, syncAudio: true);
         } else if (_currentChapter != null) {
-          _loadChapter(_currentChapter!.chapterIndex + 1);
+          _loadChapter(_currentChapter!.chapterIndex + 1, syncAudio: true);
         }
       };
     }
@@ -822,7 +978,7 @@ class _ReaderViewState extends ConsumerState<ReaderView>
                               ),
                               onTap: () {
                                 Navigator.of(context).pop();
-                                _loadChapter(item.id);
+                                _loadChapter(item.id, syncAudio: true);
                               },
                             );
                           },
@@ -849,7 +1005,7 @@ class _ReaderViewState extends ConsumerState<ReaderView>
                               ),
                               onTap: () {
                                 Navigator.of(context).pop();
-                                _loadChapter(chapterNum);
+                                _loadChapter(chapterNum, syncAudio: true);
                               },
                             );
                           },
@@ -1026,6 +1182,11 @@ class _ReaderViewState extends ConsumerState<ReaderView>
                                           _activeSegment!.chapterIndex == _currentChapter!.chapterIndex))
                                   ? _activeSegment!.text
                                   : null,
+                              readalongSpans: readalongSpansByBlock[idx] ?? const [],
+                              onReadalongSegmentTap: hasReadalong
+                                  ? (seg) => _handleReadalongSegmentTap(seg, book)
+                                  : null,
+                              hasActiveSelection: () => _selectedText?.trim().isNotEmpty ?? false,
                             );
                           },
                         ),

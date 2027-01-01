@@ -111,6 +111,12 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
   double _pendingProgress = 0.0;
   int? _pendingChapterIndex;
   ReaderRepository? _readerRepo;
+  bool _isScrubbingSlider = false;
+  bool _userSelectedSpread = false;
+  int _seekSeq = 0;
+  bool _seekInFlight = false;
+  double? _pendingSeekTargetSec;
+  DateTime? _pendingSeekExpiresAt;
 
   void _flushEpubProgressSync() {
     if (!_hasDirtyProgress) return;
@@ -268,6 +274,114 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
     return null;
   }
 
+  bool _segmentMatchesPage(ReadalongSegment seg, SpineItem page) {
+    final segHref = _normalizeHref(seg.chapterHref);
+    final pageHref = _normalizeHref(page.href ?? '');
+    if (segHref.isNotEmpty && pageHref.isNotEmpty) {
+      if (segHref == pageHref) return true;
+      final segBase = segHref.split('/').last;
+      final pageBase = pageHref.split('/').last;
+      if (segBase.isNotEmpty && segBase == pageBase) {
+        final baseMatches = widget.book.spine.where((item) {
+          final itemHref = _normalizeHref(item.href ?? '');
+          return itemHref.isNotEmpty && itemHref.split('/').last == segBase;
+        }).length;
+        return baseMatches == 1;
+      }
+      return false;
+    }
+    if (seg.chapterIndex > 0) {
+      if (page.chapterIndex == seg.chapterIndex) return true;
+      if (page.chapterIndex <= 0) {
+        final idx = widget.book.spine.indexOf(page);
+        if (idx >= 0 && (idx + 1) == seg.chapterIndex) return true;
+      }
+    }
+    return false;
+  }
+
+  ReadalongSegment? _firstSegmentForPage(SpineItem page) {
+    final manifest = _readalongManifest;
+    if (manifest == null || manifest.segments.isEmpty) return null;
+    for (final seg in manifest.segments) {
+      if (_segmentMatchesPage(seg, page)) {
+        return seg;
+      }
+    }
+    return null;
+  }
+
+  ReadalongSegment? _firstSegmentForSpread(FixedSpread spread) {
+    if (spread.leftPage != null) {
+      final leftSeg = _firstSegmentForPage(spread.leftPage!);
+      if (leftSeg != null) return leftSeg;
+    }
+    return _firstSegmentForPage(spread.rightPage);
+  }
+
+  Duration _segmentStartDuration(ReadalongSegment seg) {
+    var beginMs = (seg.globalBegin * 1000.0).ceil();
+    final endMs = (seg.globalEnd * 1000.0).floor();
+    if (seg.globalEnd > seg.globalBegin && beginMs >= endMs) {
+      beginMs = (seg.globalBegin * 1000.0).round();
+    }
+    if (beginMs < 0) beginMs = 0;
+    return Duration(milliseconds: beginMs);
+  }
+
+  ({ReadalongSegment? segment, Duration? position}) _resolveSeekTargetForSpread(
+    int spreadIndex,
+    List<FixedSpread> spreads,
+  ) {
+    final manifest = _readalongManifest;
+    if (manifest == null ||
+        manifest.segments.isEmpty ||
+        spreadIndex < 0 ||
+        spreadIndex >= spreads.length) {
+      return (segment: null, position: null);
+    }
+
+    final directSeg = _firstSegmentForSpread(spreads[spreadIndex]);
+    if (directSeg != null) {
+      return (segment: directSeg, position: _segmentStartDuration(directSeg));
+    }
+
+    ReadalongSegment? prevSeg;
+    for (int i = spreadIndex - 1; i >= 0 && prevSeg == null; i--) {
+      final s = spreads[i];
+      final pages = <SpineItem>[s.rightPage, if (s.leftPage != null) s.leftPage!];
+      for (final page in pages) {
+        for (int j = manifest.segments.length - 1; j >= 0; j--) {
+          final seg = manifest.segments[j];
+          if (_segmentMatchesPage(seg, page)) {
+            prevSeg = seg;
+            break;
+          }
+        }
+        if (prevSeg != null) break;
+      }
+    }
+
+    ReadalongSegment? nextSeg;
+    for (int i = spreadIndex + 1; i < spreads.length && nextSeg == null; i++) {
+      nextSeg = _firstSegmentForSpread(spreads[i]);
+    }
+
+    if (prevSeg == null && nextSeg != null) {
+      return (segment: null, position: Duration.zero);
+    }
+    if (prevSeg != null && nextSeg != null) {
+      if (nextSeg.globalBegin > prevSeg.globalEnd) {
+        return (
+          segment: null,
+          position: Duration(milliseconds: (prevSeg.globalEnd * 1000.0).ceil()),
+        );
+      }
+      return (segment: nextSeg, position: _segmentStartDuration(nextSeg));
+    }
+    return (segment: null, position: null);
+  }
+
   @override
   void didUpdateWidget(covariant FixedLayoutReader oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -381,12 +495,92 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
     }
   }
 
+  Future<void> _seekAudioToPosition({
+    required Duration targetPosition,
+    ReadalongSegment? targetSegment,
+    required bool autoPlayIfPaused,
+    required bool loadIfIdle,
+  }) async {
+    final audioState = ref.read(audioPlayerProvider);
+    final notifier = ref.read(audioPlayerProvider.notifier);
+    final isLoaded = audioState.book?.id == widget.book.id &&
+        audioState.status != AudioPlaybackStatus.idle &&
+        audioState.status != AudioPlaybackStatus.error;
+    if (!isLoaded && !loadIfIdle) {
+      return;
+    }
+
+    notifier.setPlaybackMode(AudioPlaybackMode.readalong);
+    notifier.syncBookMetadata(widget.book);
+
+    _activeSegment = targetSegment;
+    final manifest = _readalongManifest;
+    final activeClass = manifest?.activeClass ?? '-epub-media-overlay-active';
+    final playbackActiveClass =
+        manifest?.playbackActiveClass ?? '-epub-media-overlay-playing';
+    if (targetSegment != null) {
+      final targetPage = _findPageForSegment(targetSegment);
+      final targetViewKey = targetPage != null ? _pageViewKey(targetPage) : null;
+      final effectiveChapterHref = (targetPage?.href?.isNotEmpty ?? false)
+          ? targetPage!.href!
+          : targetSegment.chapterHref;
+      _emitDeduplicatedHighlight(
+        targetViewKey: targetViewKey,
+        bookId: widget.book.id,
+        chapterHref: effectiveChapterHref,
+        fragmentId: targetSegment.fragmentId,
+        activeClass: activeClass,
+        playbackActiveClass: playbackActiveClass,
+        playing: autoPlayIfPaused || audioState.isPlaying,
+      );
+    } else {
+      _emitDeduplicatedHighlight(
+        bookId: widget.book.id,
+        fragmentId: '',
+        activeClass: activeClass,
+        playbackActiveClass: playbackActiveClass,
+        playing: autoPlayIfPaused || audioState.isPlaying,
+      );
+    }
+
+    final seq = ++_seekSeq;
+    _seekInFlight = true;
+    _pendingSeekTargetSec = targetPosition.inMilliseconds / 1000.0;
+    _pendingSeekExpiresAt = DateTime.now().add(const Duration(milliseconds: 800));
+
+    try {
+      if (!isLoaded) {
+        await notifier.loadBook(
+          widget.book,
+          initialPosition: targetPosition.inMilliseconds / 1000.0,
+          autoPlay: autoPlayIfPaused,
+          audioTracks: manifest?.audioTracks,
+        );
+      } else {
+        await notifier.seek(targetPosition);
+        if (autoPlayIfPaused && !ref.read(audioPlayerProvider).isPlaying) {
+          await notifier.play(restartIfAtEnd: false);
+        }
+      }
+    } finally {
+      if (mounted && seq == _seekSeq) {
+        _seekInFlight = false;
+        _pendingSeekExpiresAt =
+            DateTime.now().add(const Duration(milliseconds: 500));
+        _onAudioStateChanged(ref.read(audioPlayerProvider));
+      }
+    }
+  }
+
   void _onAudioStateChanged(
     AudioPlayerState audioState, {
     AudioPlayerState? previousState,
     bool forceSyncSpread = false,
   }) {
     _syncWakeLock(audioState);
+    if ((_isScrubbingSlider || _seekInFlight) && !forceSyncSpread) {
+      return;
+    }
     if (audioState.book?.id != widget.book.id) {
       if (_activeSegment != null) {
         _activeSegment = null;
@@ -404,6 +598,21 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
     if (manifest == null || manifest.segments.isEmpty) return;
 
     final posSec = audioState.position.inMilliseconds / 1000.0;
+    if (_pendingSeekTargetSec != null && !forceSyncSpread) {
+      final delta = posSec - _pendingSeekTargetSec!;
+      final expired = _pendingSeekExpiresAt == null ||
+          DateTime.now().isAfter(_pendingSeekExpiresAt!);
+      if (delta >= -0.005 || expired) {
+        _pendingSeekTargetSec = null;
+        _pendingSeekExpiresAt = null;
+      } else if (delta >= -0.25) {
+        return;
+      } else {
+        _pendingSeekTargetSec = null;
+        _pendingSeekExpiresAt = null;
+      }
+    }
+
     final seg = manifest.segmentAt(posSec);
     _activeSegment = seg;
 
@@ -465,9 +674,26 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
     double? pageRelX,
     bool isSinglePage = true,
     bool isLeftPage = false,
+    SpineItem? page,
+    List<String>? candidateFragmentIds,
   }) async {
     final manifest = _readalongManifest;
-    if (manifest == null || manifest.segments.isEmpty || fragmentId.isEmpty) {
+    final candidates = <String>[];
+    final seen = <String>{};
+    if (candidateFragmentIds != null) {
+      for (final raw in candidateFragmentIds) {
+        final trimmed = raw.trim();
+        if (trimmed.isNotEmpty && seen.add(trimmed)) {
+          candidates.add(trimmed);
+        }
+      }
+    }
+    final primaryTrimmed = fragmentId.trim();
+    if (primaryTrimmed.isNotEmpty && seen.add(primaryTrimmed)) {
+      candidates.add(primaryTrimmed);
+    }
+
+    if (manifest == null || manifest.segments.isEmpty || candidates.isEmpty) {
       if (pageRelX != null) {
         _handlePageTap(pageRelX, isSinglePage: isSinglePage, isLeftPage: isLeftPage);
       } else {
@@ -475,20 +701,46 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
       }
       return;
     }
+
     ReadalongSegment? matched;
-    if (_currentSpreads.isNotEmpty && _currentSpreadIndex < _currentSpreads.length) {
-      final curSpread = _currentSpreads[_currentSpreadIndex];
-      for (final seg in manifest.segments) {
-        if (seg.fragmentId == fragmentId &&
-            curSpread.containsChapterIndex(seg.chapterIndex, widget.book.spine)) {
-          matched = seg;
-          break;
+    if (page != null) {
+      for (final cid in candidates) {
+        for (final seg in manifest.segments) {
+          if (seg.fragmentId == cid && _segmentMatchesPage(seg, page)) {
+            matched = seg;
+            break;
+          }
         }
+        if (matched != null) break;
+      }
+    } else if (_currentSpreads.isNotEmpty &&
+        _currentSpreadIndex < _currentSpreads.length) {
+      final curSpread = _currentSpreads[_currentSpreadIndex];
+      for (final cid in candidates) {
+        for (final seg in manifest.segments) {
+          if (seg.fragmentId == cid &&
+              (curSpread.leftPage != null &&
+                      _segmentMatchesPage(seg, curSpread.leftPage!) ||
+                  _segmentMatchesPage(seg, curSpread.rightPage))) {
+            matched = seg;
+            break;
+          }
+        }
+        if (matched != null) break;
       }
     }
-    matched ??= manifest.segments
-        .where((seg) => seg.fragmentId == fragmentId)
-        .firstOrNull;
+    if (matched == null && widget.book.spine.isEmpty) {
+      for (final cid in candidates) {
+        for (final seg in manifest.segments) {
+          if (seg.fragmentId == cid) {
+            matched = seg;
+            break;
+          }
+        }
+        if (matched != null) break;
+      }
+    }
+
     if (matched == null) {
       if (pageRelX != null) {
         _handlePageTap(pageRelX, isSinglePage: isSinglePage, isLeftPage: isLeftPage);
@@ -498,27 +750,12 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
       return;
     }
 
-    final audioState = ref.read(audioPlayerProvider);
-    final notifier = ref.read(audioPlayerProvider.notifier);
-    notifier.setPlaybackMode(AudioPlaybackMode.readalong);
-    notifier.syncBookMetadata(widget.book);
-    if (audioState.book?.id != widget.book.id ||
-        audioState.status == AudioPlaybackStatus.idle ||
-        audioState.status == AudioPlaybackStatus.error) {
-      await notifier.loadBook(
-        widget.book,
-        initialPosition: matched.globalBegin,
-        autoPlay: true,
-        audioTracks: _readalongManifest?.audioTracks,
-      );
-    } else {
-      await notifier.seek(
-        Duration(milliseconds: (matched.globalBegin * 1000).round()),
-      );
-      if (!audioState.isPlaying) {
-        await notifier.play(restartIfAtEnd: false);
-      }
-    }
+    await _seekAudioToPosition(
+      targetPosition: _segmentStartDuration(matched),
+      targetSegment: matched,
+      autoPlayIfPaused: true,
+      loadIfIdle: true,
+    );
   }
 
   void _switchToAudiobook(BuildContext context) {
@@ -542,20 +779,19 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
       double? initialPos;
       if (_currentSpreads.isNotEmpty && _currentSpreadIndex < _currentSpreads.length) {
         final curSpread = _currentSpreads[_currentSpreadIndex];
-        final firstPage = curSpread.leftPage ?? curSpread.rightPage;
-        final firstChIdx = firstPage.chapterIndex > 0 ? firstPage.chapterIndex : (_currentSpreadIndex + 1);
-        var firstSeg = _readalongManifest?.firstSegmentForChapter(firstChIdx);
-        if (firstSeg == null && curSpread.leftPage != null) {
-          final rightChIdx = curSpread.rightPage.chapterIndex;
-          if (rightChIdx > 0) {
-            firstSeg = _readalongManifest?.firstSegmentForChapter(rightChIdx);
+        final firstSeg = _firstSegmentForSpread(curSpread);
+        if (firstSeg != null && (firstSeg.globalBegin > 0 || _userSelectedSpread)) {
+          initialPos = _segmentStartDuration(firstSeg).inMilliseconds / 1000.0;
+        } else if (firstSeg == null && _userSelectedSpread) {
+          final target =
+              _resolveSeekTargetForSpread(_currentSpreadIndex, _currentSpreads);
+          if (target.position != null) {
+            initialPos = target.position!.inMilliseconds / 1000.0;
           }
-        }
-        if (firstSeg != null && firstSeg.globalBegin > 0) {
-          initialPos = firstSeg.globalBegin;
         }
       }
       if (initialPos != null &&
+          !_userSelectedSpread &&
           _currentSpreads.isNotEmpty &&
           _currentSpreadIndex == _currentSpreads.length - 1) {
         final durSec = _readalongManifest?.durationSeconds ?? widget.book.durationSeconds;
@@ -591,13 +827,23 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
 
   void _goToNextSpread() {
     if (_currentSpreadIndex < _currentSpreads.length - 1) {
-      _goToSpread(_currentSpreadIndex + 1, _currentSpreads.length);
+      _goToSpread(
+        _currentSpreadIndex + 1,
+        _currentSpreads.length,
+        syncAudio: _autoTurnPages,
+        userInitiated: true,
+      );
     }
   }
 
   void _goToPrevSpread() {
     if (_currentSpreadIndex > 0) {
-      _goToSpread(_currentSpreadIndex - 1, _currentSpreads.length);
+      _goToSpread(
+        _currentSpreadIndex - 1,
+        _currentSpreads.length,
+        syncAudio: _autoTurnPages,
+        userInitiated: true,
+      );
     }
   }
 
@@ -734,12 +980,38 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
     return spreads;
   }
 
-  void _goToSpread(int index, int totalSpreads) {
-    if (index >= 0 && index < totalSpreads) {
+  void _goToSpread(
+    int index,
+    int totalSpreads, {
+    bool syncAudio = false,
+    bool userInitiated = false,
+  }) {
+    if (index < 0 || index >= totalSpreads) return;
+    if (userInitiated) {
+      _userSelectedSpread = true;
+    }
+    if (index != _currentSpreadIndex) {
       setState(() {
         _currentSpreadIndex = index;
       });
       _saveProgress(index, totalSpreads);
+    }
+    if (syncAudio &&
+        _hasReadalong &&
+        _readalongManifest != null &&
+        _readalongManifest!.segments.isNotEmpty &&
+        index < _currentSpreads.length) {
+      final target = _resolveSeekTargetForSpread(index, _currentSpreads);
+      if (target.position != null) {
+        unawaited(
+          _seekAudioToPosition(
+            targetPosition: target.position!,
+            targetSegment: target.segment,
+            autoPlayIfPaused: false,
+            loadIfIdle: false,
+          ),
+        );
+      }
     }
   }
 
@@ -778,13 +1050,23 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
     final spreads = _currentSpreads;
     if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
       if (_currentSpreadIndex > 0) {
-        _goToSpread(_currentSpreadIndex - 1, spreads.length);
+        _goToSpread(
+          _currentSpreadIndex - 1,
+          spreads.length,
+          syncAudio: _autoTurnPages,
+          userInitiated: true,
+        );
         return KeyEventResult.handled;
       }
     } else if (event.logicalKey == LogicalKeyboardKey.arrowRight ||
         event.logicalKey == LogicalKeyboardKey.space) {
       if (_currentSpreadIndex < spreads.length - 1) {
-        _goToSpread(_currentSpreadIndex + 1, spreads.length);
+        _goToSpread(
+          _currentSpreadIndex + 1,
+          spreads.length,
+          syncAudio: _autoTurnPages,
+          userInitiated: true,
+        );
         return KeyEventResult.handled;
       }
     }
@@ -1236,7 +1518,14 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
           IconButton(
             icon: Icon(Icons.chevron_left_rounded, color: colors.ink),
             tooltip: 'Previous',
-            onPressed: canPrev ? () => _goToSpread(_currentSpreadIndex - 1, totalSpreads) : null,
+            onPressed: canPrev
+                ? () => _goToSpread(
+                      _currentSpreadIndex - 1,
+                      totalSpreads,
+                      syncAudio: true,
+                      userInitiated: true,
+                    )
+                : null,
           ),
           Expanded(
             child: SliderTheme(
@@ -1248,18 +1537,47 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
                 thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
               ),
               child: Slider(
+                key: const Key('fixed-layout-page-slider'),
                 value: _currentSpreadIndex.toDouble(),
                 min: 0,
                 max: max(0, totalSpreads - 1).toDouble(),
                 divisions: totalSpreads > 1 ? totalSpreads - 1 : 1,
-                onChanged: (val) => _goToSpread(val.round(), totalSpreads),
+                onChangeStart: (_) {
+                  _isScrubbingSlider = true;
+                },
+                onChanged: (val) {
+                  final targetIdx = val.round().clamp(0, max(0, totalSpreads - 1)).toInt();
+                  _goToSpread(
+                    targetIdx,
+                    totalSpreads,
+                    syncAudio: !_isScrubbingSlider,
+                    userInitiated: true,
+                  );
+                },
+                onChangeEnd: (val) {
+                  _isScrubbingSlider = false;
+                  final targetIdx = val.round().clamp(0, max(0, totalSpreads - 1)).toInt();
+                  _goToSpread(
+                    targetIdx,
+                    totalSpreads,
+                    syncAudio: true,
+                    userInitiated: true,
+                  );
+                },
               ),
             ),
           ),
           IconButton(
             icon: Icon(Icons.chevron_right_rounded, color: colors.ink),
             tooltip: 'Next',
-            onPressed: canNext ? () => _goToSpread(_currentSpreadIndex + 1, totalSpreads) : null,
+            onPressed: canNext
+                ? () => _goToSpread(
+                      _currentSpreadIndex + 1,
+                      totalSpreads,
+                      syncAudio: true,
+                      userInitiated: true,
+                    )
+                : null,
           ),
           const SizedBox(width: 8),
           Text(
@@ -1399,10 +1717,13 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
               url: url,
               width: renderW,
               height: renderH,
-              onReadalongClick: (fid, [relX]) => _handleReadalongClick(
+              onReadalongClick: (fid, [relX, candidateIds]) =>
+                  _handleReadalongClick(
                 fid,
                 pageRelX: relX,
                 isSinglePage: true,
+                page: page,
+                candidateFragmentIds: candidateIds,
               ),
               onToggleControls: _toggleControls,
               onPageTap: (relX) => _handlePageTap(
@@ -1475,11 +1796,14 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
                     url: leftUrl,
                     width: leftRenderW,
                     height: leftRenderH,
-                    onReadalongClick: (fid, [relX]) => _handleReadalongClick(
+                    onReadalongClick: (fid, [relX, candidateIds]) =>
+                        _handleReadalongClick(
                       fid,
                       pageRelX: relX,
                       isSinglePage: false,
                       isLeftPage: true,
+                      page: leftPage,
+                      candidateFragmentIds: candidateIds,
                     ),
                     onToggleControls: _toggleControls,
                     onPageTap: (relX) => _handlePageTap(
@@ -1510,11 +1834,14 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
                     url: rightUrl,
                     width: rightRenderW,
                     height: rightRenderH,
-                    onReadalongClick: (fid, [relX]) => _handleReadalongClick(
+                    onReadalongClick: (fid, [relX, candidateIds]) =>
+                        _handleReadalongClick(
                       fid,
                       pageRelX: relX,
                       isSinglePage: false,
                       isLeftPage: false,
+                      page: rightPage,
+                      candidateFragmentIds: candidateIds,
                     ),
                     onToggleControls: _toggleControls,
                     onPageTap: (relX) => _handlePageTap(
@@ -1625,7 +1952,12 @@ class _FixedLayoutReaderState extends ConsumerState<FixedLayoutReader>
                     onTap: () {
                       Navigator.of(context).pop();
                       if (matchingSpreadIdx >= 0) {
-                        _goToSpread(matchingSpreadIdx, spreads.length);
+                        _goToSpread(
+                          matchingSpreadIdx,
+                          spreads.length,
+                          syncAudio: true,
+                          userInitiated: true,
+                        );
                       }
                     },
                   );

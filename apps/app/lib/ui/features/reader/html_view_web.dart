@@ -31,6 +31,20 @@ String activeFragmentForViewKey(String viewKey) {
 
 void resetHtmlFrameHighlightsForTest() {
   _lastHighlight = null;
+  _readalongClickCallbacks.clear();
+}
+
+void simulateHtmlFrameReadalongClickForTest(
+  String viewKey,
+  String fragmentId, {
+  double? relX,
+  List<String>? candidateFragmentIds,
+}) {
+  _readalongClickCallbacks[viewKey]?.call(
+    fragmentId,
+    relX,
+    candidateFragmentIds,
+  );
 }
 
 Future<void> seedHtmlAuthCookie({
@@ -60,9 +74,17 @@ void _ensureWindowMessageListener() {
         final sourceWin = event.source;
         if (sourceWin != null) {
           for (final entry in _activeIframes.entries) {
-            if (entry.value.contentWindow == sourceWin) {
+            if (entry.value.isConnected && entry.value.contentWindow == sourceWin) {
               matchedViewKey = _iframeViewKeys[entry.key];
               break;
+            }
+          }
+          if (matchedViewKey == null) {
+            for (final entry in _activeIframes.entries) {
+              if (entry.value.contentWindow == sourceWin) {
+                matchedViewKey = _iframeViewKeys[entry.key];
+                break;
+              }
             }
           }
         }
@@ -78,11 +100,37 @@ void _ensureWindowMessageListener() {
 
         if (type == 'shelfd:readalong-click') {
           final fragAny = obj.getProperty<JSAny?>('fragmentId'.toJS);
+          final idsAny = obj.getProperty<JSAny?>('fragmentIds'.toJS);
           final relX = parseRelX();
+          final candidateIds = <String>[];
+          final seenIds = <String>{};
+          void addId(String raw) {
+            final trimmed = raw.trim();
+            if (trimmed.isNotEmpty && seenIds.add(trimmed)) {
+              candidateIds.add(trimmed);
+            }
+          }
           if (fragAny != null && fragAny.isA<JSString>()) {
-            final frag = (fragAny as JSString).toDart.trim();
-            if (frag.isNotEmpty) {
-              _readalongClickCallbacks[matchedViewKey]?.call(frag, relX);
+            addId((fragAny as JSString).toDart);
+          }
+          if (idsAny != null && !idsAny.isUndefinedOrNull) {
+            final dartified = idsAny.dartify();
+            if (dartified is List) {
+              for (final item in dartified) {
+                if (item != null) addId(item.toString());
+              }
+            }
+          }
+          final primaryId = candidateIds.isNotEmpty ? candidateIds.first : '';
+          final clickCb = _readalongClickCallbacks[matchedViewKey];
+          if (primaryId.isNotEmpty && clickCb != null) {
+            clickCb(primaryId, relX, candidateIds);
+          } else {
+            final pageTap = _pageTapCallbacks[matchedViewKey];
+            if (relX != null && pageTap != null) {
+              pageTap(relX);
+            } else {
+              _toggleControlsCallbacks[matchedViewKey]?.call();
             }
           }
         } else if (type == 'shelfd:toggle-controls') {

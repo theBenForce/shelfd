@@ -419,8 +419,8 @@ if ffmpeg:
         check=True,
     )
 else:
-    # Pure-Python valid CBR 64kbps 44.1kHz mono MPEG-1 Layer 3 silent frames (~9.0s = 345 frames * 209 bytes)
-    frame = bytes([0xFF, 0xFB, 0x50, 0xC4]) + b"\x00" * 205
+    # Pure-Python valid CBR 64kbps 44.1kHz mono MPEG-1 Layer 3 silent frames (~9.0s = 345 frames * 208 bytes)
+    frame = bytes([0xFF, 0xFB, 0x50, 0xC4]) + b"\x00" * 204
     with open(mp3_path, "wb") as mf:
         mf.write(frame * 345)
 
