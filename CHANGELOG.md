@@ -1,3 +1,10 @@
+## [1.44.3](https://github.com/theBenForce/shelfd/compare/v1.44.2...v1.44.3) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cast:** wait for media namespace before virtual connect and chunk large queues ([#136](https://github.com/theBenForce/shelfd/issues/136)) ([e4d3e98](https://github.com/theBenForce/shelfd/commit/e4d3e987d46440d0f3241e32f89318a0807de593))
+
 ## [1.44.2](https://github.com/theBenForce/shelfd/compare/v1.44.1...v1.44.2) (2026-12-31)
 
 
