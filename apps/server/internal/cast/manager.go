@@ -234,6 +234,11 @@ func (s *Service) StartSession(ctx context.Context, req StartSessionRequest) (*S
 		Title:        book.Title,
 		Artist:       artist,
 	}
+	compactMeta := MediaMetadata{
+		MetadataType: 3,
+		Title:        book.Title,
+		Artist:       artist,
+	}
 	if book.CoverPath != nil && *book.CoverPath != "" {
 		meta.Images = []MediaImage{{URL: appendToken(baseURL+"/api/v1/books/"+book.ID+"/cover", token)}}
 	}
@@ -255,6 +260,15 @@ func (s *Service) StartSession(ctx context.Context, req StartSessionRequest) (*S
 		}
 		return map[string]any{"shelfd": shelfdData}
 	}
+	buildCompactCustomData := func(trackGlobalBegin, trackGlobalEnd float64) map[string]any {
+		return map[string]any{
+			"shelfd": map[string]any{
+				"bookId":           book.ID,
+				"trackGlobalBegin": trackGlobalBegin,
+				"trackGlobalEnd":   trackGlobalEnd,
+			},
+		}
+	}
 
 	tracks, totalDur := s.resolveMultiTrackSMIL(book)
 	var ms MediaStatus
@@ -270,17 +284,26 @@ func (s *Service) StartSession(ctx context.Context, req StartSessionRequest) (*S
 			if req.PositionSeconds >= tr.GlobalBegin && req.PositionSeconds < tr.GlobalEnd {
 				startIdx = i
 			}
+		}
+		for i, tr := range tracks {
 			itemStart := 0.0
 			if i == startIdx && req.PositionSeconds > tr.GlobalBegin {
 				itemStart = req.PositionSeconds - tr.GlobalBegin
+			}
+			isPrimaryItem := i == 0 || i == startIdx
+			itemMeta := compactMeta
+			itemCustomData := buildCompactCustomData(tr.GlobalBegin, tr.GlobalEnd)
+			if isPrimaryItem {
+				itemMeta = meta
+				itemCustomData = buildCustomData(tr.GlobalBegin, tr.GlobalEnd, tr.AudioSrc)
 			}
 			media := MediaInformation{
 				ContentID:   appendToken(baseURL+"/api/v1/books/"+book.ID+"/assets/"+strings.TrimPrefix(tr.AudioSrc, "/"), token),
 				ContentType: detectAudioMIME(tr.AudioSrc),
 				StreamType:  "BUFFERED",
 				Duration:    tr.GlobalEnd - tr.GlobalBegin,
-				Metadata:    meta,
-				CustomData:  buildCustomData(tr.GlobalBegin, tr.GlobalEnd, tr.AudioSrc),
+				Metadata:    itemMeta,
+				CustomData:  itemCustomData,
 			}
 			var activeIDs []int
 			if device.HasVideo {
@@ -305,15 +328,12 @@ func (s *Service) StartSession(ctx context.Context, req StartSessionRequest) (*S
 				ActiveTrackIDs: activeIDs,
 			})
 		}
-		ms, err = client.QueueLoad(ctx, items, startIdx)
+		var assignedIDs []int
+		ms, assignedIDs, err = client.QueueLoadAssigned(ctx, items, startIdx)
 		if err == nil {
-			assignedStartID := ms.CurrentItemID
-			if assignedStartID <= 0 {
-				assignedStartID = ms.LoadingItemID
-			}
-			if assignedStartID > 0 {
-				for i := range tracks {
-					tracks[i].ItemID = (assignedStartID - startIdx) + i
+			for i := range tracks {
+				if i < len(assignedIDs) && assignedIDs[i] > 0 {
+					tracks[i].ItemID = assignedIDs[i]
 				}
 			}
 		}

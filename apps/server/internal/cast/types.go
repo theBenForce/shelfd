@@ -14,7 +14,7 @@ const (
 	NamespaceMedia      = "urn:x-cast:com.google.cast.media"
 
 	PlatformReceiverID = "receiver-0"
-	DefaultSenderID    = "sender-shelfd"
+	DefaultSenderID    = "sender-0"
 )
 
 type SessionPhase string

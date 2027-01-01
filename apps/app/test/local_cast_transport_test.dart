@@ -24,6 +24,9 @@ class _LoopbackCastReceiver {
   final List<Socket> _sockets = [];
   int _currentItemId = 1;
   int _loadingItemId = 0;
+  int _nextItemId = 1;
+  final List<int> _queueItemIds = [];
+  final Map<int, String> queueItemContentById = {};
   double _currentTime = 0.0;
   double _playbackRate = 1.0;
   String _playerState = 'PLAYING';
@@ -32,12 +35,31 @@ class _LoopbackCastReceiver {
   String _launchedAppId = '';
   double _volume = 0.8;
   int coldLaunchMediaDrops = 0;
+  int delayedMediaNamespacePolls = 0;
   bool simulateCafLoadingStatus = false;
   bool simulateLaunchStatus = false;
   bool broadcastReceiverStatusOnLaunch = true;
   String? rejectLaunchStatusReason;
   bool simulateUnsolicitedLoadMediaStatus = false;
   String? rejectAppId;
+  bool sawQueueItemId = false;
+  int maxPayloadBytes = 0;
+  final Map<String, int> connectsByDest = {};
+  final Map<String, Map<String, dynamic>> lastConnectPayload = {};
+  List<String> _namespacesForApp() {
+    if (delayedMediaNamespacePolls > 0) {
+      delayedMediaNamespacePolls--;
+      return const [];
+    }
+    return const ['urn:x-cast:com.google.cast.media'];
+  }
+
+  List<Map<String, dynamic>> _namespaceObjects() => [
+    for (final ns in _namespacesForApp()) {'name': ns},
+  ];
+
+  List<int> get queueItemIds => List<int>.unmodifiable(_queueItemIds);
+  int get currentItemId => _currentItemId;
 
   _LoopbackCastReceiver._(this.server, this.tempDir) {
     server.listen(_handleClient);
@@ -94,10 +116,15 @@ class _LoopbackCastReceiver {
               msg.payloadUtf8.isEmpty) {
             continue;
           }
+          final payloadLen = utf8.encode(msg.payloadUtf8).length;
+          if (payloadLen > maxPayloadBytes) {
+            maxPayloadBytes = payloadLen;
+          }
           final body = Map<String, dynamic>.from(
             jsonDecode(msg.payloadUtf8) as Map,
           );
           received.add({
+            'source': msg.sourceId,
             'namespace': msg.namespace,
             'destination': msg.destinationId,
             'body': body,
@@ -128,6 +155,15 @@ class _LoopbackCastReceiver {
         ),
       );
       socket.add(frame);
+    }
+
+    if (msg.namespace == 'urn:x-cast:com.google.cast.tp.connection') {
+      if (type == 'CONNECT') {
+        connectsByDest[msg.destinationId] =
+            (connectsByDest[msg.destinationId] ?? 0) + 1;
+        lastConnectPayload[msg.destinationId] = Map<String, dynamic>.from(body);
+      }
+      return;
     }
 
     if (msg.namespace == 'urn:x-cast:com.google.cast.tp.heartbeat' &&
@@ -163,6 +199,7 @@ class _LoopbackCastReceiver {
           });
           if (broadcastReceiverStatusOnLaunch) {
             final appId = _launchedAppId;
+            final nsList = _namespaceObjects();
             Future<void>.delayed(const Duration(milliseconds: 40), () {
               if (!socket.remotePort.isNegative) {
                 try {
@@ -182,6 +219,7 @@ class _LoopbackCastReceiver {
                               'appId': appId,
                               'sessionId': 'sess-cast-1',
                               'transportId': 'transport-1',
+                              'namespaces': nsList,
                             },
                           ],
                         },
@@ -205,6 +243,7 @@ class _LoopbackCastReceiver {
                 'appId': _launchedAppId,
                 'sessionId': 'sess-cast-1',
                 'transportId': 'transport-1',
+                'namespaces': _namespaceObjects(),
               },
             ],
           },
@@ -222,6 +261,7 @@ class _LoopbackCastReceiver {
                       'appId': _launchedAppId,
                       'sessionId': 'sess-cast-1',
                       'transportId': 'transport-1',
+                      'namespaces': _namespaceObjects(),
                     },
                   ],
           },
@@ -285,6 +325,7 @@ class _LoopbackCastReceiver {
           final items = (body['items'] as List?) ?? const [];
           for (final raw in items) {
             if (raw is Map && raw.containsKey('itemId')) {
+              sawQueueItemId = true;
               send(msg.destinationId, msg.namespace, {
                 'type': 'INVALID_REQUEST',
                 'reason': 'INVALID_PARAMS',
@@ -293,9 +334,21 @@ class _LoopbackCastReceiver {
               return;
             }
           }
+          _queueItemIds.clear();
+          queueItemContentById.clear();
+          for (final raw in items) {
+            final assigned = _nextItemId++;
+            _queueItemIds.add(assigned);
+            if (raw is Map) {
+              final media = raw['media'];
+              if (media is Map && media['contentId'] != null) {
+                queueItemContentById[assigned] = media['contentId'].toString();
+              }
+            }
+          }
           if (items.isNotEmpty && startIdx < items.length) {
             final item = items[startIdx] as Map;
-            _currentItemId = startIdx + 1;
+            _currentItemId = _queueItemIds[startIdx];
             _currentTime = (item['startTime'] as num?)?.toDouble() ?? 0.0;
             _activeTrackIds = ((item['activeTrackIds'] as List?) ?? const [])
                 .whereType<num>()
@@ -308,6 +361,40 @@ class _LoopbackCastReceiver {
           } else {
             _playerState = 'PLAYING';
             _loadingItemId = 0;
+          }
+          break;
+        case 'QUEUE_INSERT':
+          final items = (body['items'] as List?) ?? const [];
+          for (final raw in items) {
+            if (raw is Map && raw.containsKey('itemId')) {
+              sawQueueItemId = true;
+              send(msg.destinationId, msg.namespace, {
+                'type': 'INVALID_REQUEST',
+                'reason': 'INVALID_PARAMS',
+                'requestId': reqId,
+              });
+              return;
+            }
+          }
+          final insertedIds = <int>[];
+          for (final raw in items) {
+            final assigned = _nextItemId++;
+            insertedIds.add(assigned);
+            if (raw is Map) {
+              final media = raw['media'];
+              if (media is Map && media['contentId'] != null) {
+                queueItemContentById[assigned] = media['contentId'].toString();
+              }
+            }
+          }
+          final insertBefore = (body['insertBefore'] as num?)?.toInt();
+          final insertIdx = insertBefore != null
+              ? _queueItemIds.indexOf(insertBefore)
+              : -1;
+          if (insertIdx >= 0) {
+            _queueItemIds.insertAll(insertIdx, insertedIds);
+          } else {
+            _queueItemIds.addAll(insertedIds);
           }
           break;
         case 'QUEUE_UPDATE':
@@ -1191,6 +1278,215 @@ void main() {
           ),
         ),
       );
+    });
+
+    test('DartCastV2Client waits for media namespace before CONNECT and sends standard sender-0 payload', () async {
+      final receiver = await _LoopbackCastReceiver.start()
+        ..delayedMediaNamespacePolls = 3;
+      addTearDown(receiver.close);
+
+      final client = await DartCastV2Client.connect('127.0.0.1', receiver.port);
+      addTearDown(client.close);
+
+      final rs = await client.launch(
+        '3400ADE1',
+        readyTimeout: const Duration(seconds: 15),
+      );
+      expect(rs.transportId, 'transport-1');
+      expect(receiver.connectsByDest['transport-1'], 1);
+
+      final connPayload = receiver.lastConnectPayload['transport-1']!;
+      expect(connPayload['type'], 'CONNECT');
+      expect(connPayload['origin'], isA<Map>());
+      expect(connPayload['userAgent'], isNotEmpty);
+      expect(connPayload['senderInfo'], isA<Map>());
+
+      final transportConnect = receiver.received.firstWhere(
+        (m) =>
+            m['namespace'] == 'urn:x-cast:com.google.cast.tp.connection' &&
+            m['destination'] == 'transport-1' &&
+            (m['body'] as Map)['type'] == 'CONNECT',
+      );
+      expect(transportConnect['source'], 'sender-0');
+
+      final getStatusCount = receiver.received.where(
+        (m) =>
+            m['namespace'] == 'urn:x-cast:com.google.cast.receiver' &&
+            (m['body'] as Map)['type'] == 'GET_STATUS',
+      ).length;
+      expect(getStatusCount, greaterThanOrEqualTo(2));
+    });
+
+    test('IoLocalCastTransport chunks 40-track and 95-track read-along queues under 64KB and seeks accurately across chunks', () async {
+      for (final tc in [
+        (tracks: 40, startTrack: 0, startPos: 0.0),
+        (tracks: 95, startTrack: 55, startPos: 221.5),
+      ]) {
+        final receiver = await _LoopbackCastReceiver.start();
+        addTearDown(receiver.close);
+
+        SharedPreferences.setMockInitialValues({
+          'shelfd_server_url': 'https://shelfd.thebenforce.com',
+          'shelfd_auth_token': 'user-auth-tok',
+        });
+        final prefs = await SharedPreferences.getInstance();
+        final storage = StorageService(prefs);
+
+        final audioTracks = List.generate(tc.tracks, (i) {
+          final numStr = (i + 1).toString().padLeft(3, '0');
+          return {
+            'audio_src': 'OEBPS/audio/t$numStr.mp3',
+            'stream_url': '/api/v1/books/book-big/assets/OEBPS/audio/t$numStr.mp3',
+            'global_begin': i * 4.0,
+            'global_end': (i + 1) * 4.0,
+            'duration_seconds': 4.0,
+          };
+        });
+
+        final mockClient = MockClient((req) async {
+          if (req.url.path == '/api/v1/cast/config') {
+            return http.Response(
+              jsonEncode({
+                'receiver_app_id': '3400ADE1',
+                'env_receiver_app_id': '',
+                'effective_app_id': '3400ADE1',
+                'default_app_id': 'CC1AD845',
+                'custom_receiver_configured': true,
+                'receiver_url': 'https://shelfd.thebenforce.com/cast/receiver',
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/api/v1/cast/devices') {
+            return http.Response(jsonEncode({'devices': []}), 200);
+          }
+          if (req.url.path == '/api/v1/cast/session') {
+            return http.Response(jsonEncode({'session': null}), 200);
+          }
+          if (req.url.path == '/api/v1/books/book-big/media-token') {
+            return http.Response(
+              jsonEncode({
+                'token': 'tv-cast-jwt-big',
+                'expires_at': DateTime.now()
+                    .toUtc()
+                    .add(const Duration(hours: 12))
+                    .toIso8601String(),
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/api/v1/books/book-big/readalong') {
+            return http.Response(
+              jsonEncode({
+                'book_id': 'book-big',
+                'has_readalong': true,
+                'audio_tracks': audioTracks,
+                'segments': [],
+              }),
+              200,
+            );
+          }
+          return http.Response('{}', 200);
+        });
+
+        final api = ApiService(
+          baseUrl: 'https://shelfd.thebenforce.com',
+          token: 'user-auth-tok',
+          client: mockClient,
+        );
+        final tvDevice = CastDevice(
+          id: 'tv-big-${tc.tracks}',
+          name: 'Living Room TV',
+          host: '127.0.0.1',
+          port: receiver.port,
+          hasVideo: true,
+          isLocal: true,
+        );
+
+        final container = ProviderContainer(
+          overrides: [
+            storageServiceProvider.overrideWithValue(storage),
+            apiServiceProvider.overrideWithValue(api),
+            audioPlayerEngineProvider.overrideWithValue(SimulatedAudioPlayerEngine()),
+            localCastTransportProvider.overrideWith(
+              (ref) {
+                final transport = IoLocalCastTransport(
+                  () => ref.read(apiServiceProvider),
+                  () => ref.read(audioRepositoryProvider),
+                  isAndroidOverride: false,
+                  udpDiscovererOverride: (_) async => [tvDevice],
+                  pollInterval: const Duration(seconds: 60),
+                );
+                ref.onDispose(() => unawaited(transport.dispose()));
+                return transport;
+              },
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        final castNotifier = container.read(castProvider.notifier);
+        await castNotifier.refreshCastConfig();
+        final audioNotifier = container.read(audioPlayerProvider.notifier);
+        final book = Book(
+          id: 'book-big',
+          title: 'The Good, the Bad, and the Spooky',
+          coverUrl: '/api/v1/books/book-big/cover',
+          hasReadalong: true,
+          durationSeconds: tc.tracks * 4.0,
+        );
+        await audioNotifier.loadBook(
+          book,
+          initialPosition: tc.startPos,
+          autoPlay: false,
+        );
+        audioNotifier.setPlaybackMode(AudioPlaybackMode.readalong);
+
+        await castNotifier.connectToDevice(tvDevice);
+        expect(container.read(castProvider).errorMessage, isNull);
+        expect(receiver.sawQueueItemId, isFalse);
+        expect(receiver.maxPayloadBytes, lessThan(60 * 1024));
+        expect(receiver.queueItemIds, hasLength(tc.tracks));
+
+        final expectedStartTrack =
+            't${(tc.startTrack + 1).toString().padLeft(3, '0')}.mp3';
+        expect(
+          receiver.queueItemContentById[receiver.currentItemId],
+          contains(expectedStartTrack),
+        );
+
+        final allQueuedItems = <Map>[];
+        for (final m in receiver.received) {
+          final b = m['body'] as Map;
+          if (b['type'] == 'QUEUE_LOAD' || b['type'] == 'QUEUE_INSERT') {
+            allQueuedItems.addAll((b['items'] as List).cast<Map>());
+          }
+        }
+        final fullItems = allQueuedItems.where((it) {
+          final shelfd = ((it['media'] as Map)['customData'] as Map)['shelfd'] as Map;
+          return shelfd.containsKey('apiBase');
+        }).length;
+        expect(fullItems, tc.startTrack == 0 ? 1 : 2);
+
+        if (tc.tracks == 95) {
+          final queueInserts = receiver.received.where(
+            (m) => (m['body'] as Map)['type'] == 'QUEUE_INSERT',
+          );
+          expect(queueInserts.length, greaterThanOrEqualTo(2));
+
+          await audioNotifier.seek(const Duration(seconds: 41));
+          expect(
+            receiver.queueItemContentById[receiver.currentItemId],
+            contains('t011.mp3'),
+          );
+
+          await audioNotifier.seek(const Duration(seconds: 321));
+          expect(
+            receiver.queueItemContentById[receiver.currentItemId],
+            contains('t081.mp3'),
+          );
+        }
+      }
     });
   });
 }

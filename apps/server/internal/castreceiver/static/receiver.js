@@ -932,6 +932,11 @@
       queryApiBase = (new URLSearchParams(window.location.search).get('api_base') || '').trim();
     } catch (_) {}
 
+    if (bookId && bookId === state.bookId) {
+      if (!apiBase && state.apiBase) apiBase = state.apiBase;
+      if (!token && state.token) token = state.token;
+    }
+
     return {
       apiBase: trimTrailingSlash(apiBase || queryApiBase || window.location.origin),
       bookId: bookId,
@@ -1089,7 +1094,7 @@
       })
       .catch(function (err) {
         if (state.bookLoadKey !== key) return;
-        setError(err && err.message ? err.message : 'Unable to load book metadata');
+        setError('Unable to load book from ' + info.apiBase + ': ' + (err && err.message ? err.message : 'request failed'));
         els.idleStatus.textContent = 'Failed to load book pages.';
       });
   }
@@ -1366,6 +1371,7 @@
 
     var options = new window.cast.framework.CastReceiverOptions();
     options.disableIdleTimeout = true;
+    options.skipPlayersLoad = true;
     context.start(options);
   }
 

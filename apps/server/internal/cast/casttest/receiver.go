@@ -37,21 +37,28 @@ type Receiver struct {
 	playbackRate      float64
 	volume            float64
 	muted             bool
-	activeTrackIDs           []int
-	currentItemID            int
-	loadingItemID            int
-	coldLaunchMediaDrops     int
-	simulateCafLoadingStatus bool
-	simulateLaunchStatus     bool
-	broadcastReceiverStatus  bool
-	simulateWarmLoad         bool
-	sawQueueItemID           bool
-	loadedContentIDs         []string
-	loadedCustomData         []map[string]any
-	fetchedURLs              map[string]int
-	receivedCommands         []string
-	lastUpdate               time.Time
-	verifyHTTPFetches        bool
+	activeTrackIDs             []int
+	currentItemID              int
+	loadingItemID              int
+	nextItemID                 int
+	queueItemIDs               []int
+	queueItemContentIDs        map[int]string
+	coldLaunchMediaDrops       int
+	delayedMediaNamespacePolls int
+	simulateCafLoadingStatus   bool
+	simulateLaunchStatus       bool
+	broadcastReceiverStatus    bool
+	simulateWarmLoad           bool
+	sawQueueItemID             bool
+	connectCountByDest         map[string]int
+	lastConnectPayload         map[string]map[string]any
+	maxPayloadBytes            int
+	loadedContentIDs           []string
+	loadedCustomData           []map[string]any
+	fetchedURLs                map[string]int
+	receivedCommands           []string
+	lastUpdate                 time.Time
+	verifyHTTPFetches          bool
 }
 
 func StartReceiver(verifyHTTPFetches bool) (*Receiver, error) {
@@ -69,18 +76,22 @@ func StartReceiver(verifyHTTPFetches bool) (*Receiver, error) {
 
 	addr := ln.Addr().(*net.TCPAddr)
 	r := &Receiver{
-		listener:          ln,
-		Host:              "127.0.0.1",
-		Port:              addr.Port,
-		transportID:       "web-casttest-1",
-		sessionID:         "sess-casttest-1",
-		mediaSessionID:    1,
-		playerState:       "IDLE",
-		playbackRate:      1.0,
-		volume:            1.0,
-		fetchedURLs:       make(map[string]int),
-		lastUpdate:        time.Now(),
-		verifyHTTPFetches: verifyHTTPFetches,
+		listener:            ln,
+		Host:                "127.0.0.1",
+		Port:                addr.Port,
+		transportID:         "web-casttest-1",
+		sessionID:           "sess-casttest-1",
+		mediaSessionID:      1,
+		nextItemID:          1,
+		queueItemContentIDs: make(map[int]string),
+		connectCountByDest:  make(map[string]int),
+		lastConnectPayload:  make(map[string]map[string]any),
+		playerState:         "IDLE",
+		playbackRate:        1.0,
+		volume:              1.0,
+		fetchedURLs:         make(map[string]int),
+		lastUpdate:          time.Now(),
+		verifyHTTPFetches:   verifyHTTPFetches,
 	}
 
 	go r.acceptLoop()
@@ -100,6 +111,12 @@ func (r *Receiver) SetRejectAppID(badAppID string) {
 func (r *Receiver) SetColdLaunchDrops(n int) {
 	r.mu.Lock()
 	r.coldLaunchMediaDrops = n
+	r.mu.Unlock()
+}
+
+func (r *Receiver) SetDelayedMediaNamespacePolls(n int) {
+	r.mu.Lock()
+	r.delayedMediaNamespacePolls = n
 	r.mu.Unlock()
 }
 
@@ -126,6 +143,43 @@ func (r *Receiver) SawQueueItemID() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.sawQueueItemID
+}
+
+func (r *Receiver) ConnectInfo() (map[string]int, map[string]map[string]any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	counts := make(map[string]int, len(r.connectCountByDest))
+	for k, v := range r.connectCountByDest {
+		counts[k] = v
+	}
+	payloads := make(map[string]map[string]any, len(r.lastConnectPayload))
+	for dest, p := range r.lastConnectPayload {
+		cp := make(map[string]any, len(p))
+		for k, v := range p {
+			cp[k] = v
+		}
+		payloads[dest] = cp
+	}
+	return counts, payloads
+}
+
+func (r *Receiver) QueueState() (itemIDs []int, contentByID map[int]string, currentItemID int, maxPayloadBytes int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	itemIDs = append([]int(nil), r.queueItemIDs...)
+	contentByID = make(map[int]string, len(r.queueItemContentIDs))
+	for k, v := range r.queueItemContentIDs {
+		contentByID[k] = v
+	}
+	return itemIDs, contentByID, r.currentItemID, r.maxPayloadBytes
+}
+
+func (r *Receiver) namespacesForAppLocked() []map[string]any {
+	if r.delayedMediaNamespacePolls > 0 {
+		r.delayedMediaNamespacePolls--
+		return []map[string]any{}
+	}
+	return []map[string]any{{"name": cast.NamespaceMedia}}
 }
 
 func (r *Receiver) LaunchedAppAndCustomData() (string, []map[string]any) {
@@ -184,6 +238,9 @@ func (r *Receiver) handleConn(conn net.Conn) {
 
 		r.mu.Lock()
 		r.receivedCommands = append(r.receivedCommands, reqType)
+		if n := len(msg.PayloadUTF8); n > r.maxPayloadBytes {
+			r.maxPayloadBytes = n
+		}
 		r.mu.Unlock()
 
 		switch msg.Namespace {
@@ -192,6 +249,17 @@ func (r *Receiver) handleConn(conn net.Conn) {
 				r.send(conn, msg.DestinationID, msg.SourceID, cast.NamespaceHeartbeat, map[string]any{"type": "PONG"})
 			}
 		case cast.NamespaceConnection:
+			if reqType == "CONNECT" {
+				r.mu.Lock()
+				r.connectCountByDest[msg.DestinationID]++
+				cp := make(map[string]any, len(req))
+				for k, v := range req {
+					cp[k] = v
+				}
+				r.lastConnectPayload[msg.DestinationID] = cp
+				r.mu.Unlock()
+				continue
+			}
 			if reqType == "CLOSE" {
 				return
 			}
@@ -220,6 +288,7 @@ func (r *Receiver) handleReceiverCmd(conn net.Conn, msg *cast.CastMessage, req m
 		r.appID = requestedApp
 		if r.simulateLaunchStatus {
 			broadcast := r.broadcastReceiverStatus
+			namespaces := r.namespacesForAppLocked()
 			statusCopy := map[string]any{
 				"type":      "RECEIVER_STATUS",
 				"requestId": 0,
@@ -229,6 +298,7 @@ func (r *Receiver) handleReceiverCmd(conn net.Conn, msg *cast.CastMessage, req m
 						"appId":       r.appID,
 						"sessionId":   r.sessionID,
 						"transportId": r.transportID,
+						"namespaces":  namespaces,
 					}},
 				},
 			}
@@ -264,6 +334,7 @@ func (r *Receiver) handleReceiverCmd(conn net.Conn, msg *cast.CastMessage, req m
 			"appId":       r.appID,
 			"sessionId":   r.sessionID,
 			"transportId": r.transportID,
+			"namespaces":  r.namespacesForAppLocked(),
 		})
 	}
 	status := map[string]any{
@@ -363,7 +434,12 @@ func (r *Receiver) handleMediaCmd(conn net.Conn, msg *cast.CastMessage, req map[
 			if startIdx >= len(items) {
 				startIdx = 0
 			}
+			r.queueItemIDs = r.queueItemIDs[:0]
+			r.queueItemContentIDs = make(map[int]string, len(items))
 			for _, raw := range items {
+				assigned := r.nextItemID
+				r.nextItemID++
+				r.queueItemIDs = append(r.queueItemIDs, assigned)
 				if item, _ := raw.(map[string]any); item != nil {
 					if media, _ := item["media"].(map[string]any); media != nil {
 						if cd, _ := media["customData"].(map[string]any); cd != nil {
@@ -371,12 +447,13 @@ func (r *Receiver) handleMediaCmd(conn net.Conn, msg *cast.CastMessage, req map[
 						}
 						if cid, _ := media["contentId"].(string); cid != "" {
 							r.loadedContentIDs = append(r.loadedContentIDs, cid)
+							r.queueItemContentIDs[assigned] = cid
 						}
 					}
 				}
 			}
 			if activeItem, _ := items[startIdx].(map[string]any); activeItem != nil {
-				r.currentItemID = startIdx + 1
+				r.currentItemID = r.queueItemIDs[startIdx]
 				r.currentTime, _ = activeItem["startTime"].(float64)
 				r.activeTrackIDs = parseIntSlice(activeItem["activeTrackIds"])
 				if media, _ := activeItem["media"].(map[string]any); media != nil {
@@ -392,6 +469,59 @@ func (r *Receiver) handleMediaCmd(conn net.Conn, msg *cast.CastMessage, req map[
 		} else {
 			r.playerState = "PLAYING"
 			r.loadingItemID = 0
+		}
+	case "QUEUE_INSERT":
+		if items, _ := req["items"].([]any); len(items) > 0 {
+			for _, raw := range items {
+				if item, _ := raw.(map[string]any); item != nil {
+					if _, hasID := item["itemId"]; hasID {
+						r.sawQueueItemID = true
+						r.mu.Unlock()
+						r.send(conn, r.transportID, msg.SourceID, cast.NamespaceMedia, map[string]any{
+							"type":      "INVALID_REQUEST",
+							"reason":    "INVALID_PARAMS",
+							"requestId": reqID,
+						})
+						return
+					}
+				}
+			}
+			insertedIDs := make([]int, 0, len(items))
+			for _, raw := range items {
+				assigned := r.nextItemID
+				r.nextItemID++
+				insertedIDs = append(insertedIDs, assigned)
+				if item, _ := raw.(map[string]any); item != nil {
+					if media, _ := item["media"].(map[string]any); media != nil {
+						if cd, _ := media["customData"].(map[string]any); cd != nil {
+							r.loadedCustomData = append(r.loadedCustomData, cd)
+						}
+						if cid, _ := media["contentId"].(string); cid != "" {
+							r.loadedContentIDs = append(r.loadedContentIDs, cid)
+							r.queueItemContentIDs[assigned] = cid
+						}
+					}
+				}
+			}
+			insertIdx := -1
+			if ib, ok := req["insertBefore"].(float64); ok {
+				target := int(ib)
+				for idx, id := range r.queueItemIDs {
+					if id == target {
+						insertIdx = idx
+						break
+					}
+				}
+			}
+			if insertIdx >= 0 {
+				next := make([]int, 0, len(r.queueItemIDs)+len(insertedIDs))
+				next = append(next, r.queueItemIDs[:insertIdx]...)
+				next = append(next, insertedIDs...)
+				next = append(next, r.queueItemIDs[insertIdx:]...)
+				r.queueItemIDs = next
+			} else {
+				r.queueItemIDs = append(r.queueItemIDs, insertedIDs...)
+			}
 		}
 	case "QUEUE_UPDATE":
 		if iid, ok := req["currentItemId"].(float64); ok {

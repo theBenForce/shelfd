@@ -9,7 +9,8 @@ import (
 )
 
 const (
-	MaxPacketSize = 64 * 1024
+	MaxPacketSize         = 64 * 1024
+	MaxIncomingPacketSize = 512 * 1024
 
 	ProtocolVersionCastV2 uint32 = 0
 	PayloadTypeString     uint32 = 0
@@ -56,8 +57,8 @@ func MarshalCastMessage(m *CastMessage) ([]byte, error) {
 
 // UnmarshalCastMessage decodes a protobuf-encoded CastMessage.
 func UnmarshalCastMessage(data []byte) (*CastMessage, error) {
-	if len(data) > MaxPacketSize {
-		return nil, fmt.Errorf("cast packet size %d exceeds %d byte limit", len(data), MaxPacketSize)
+	if len(data) > MaxIncomingPacketSize {
+		return nil, fmt.Errorf("cast packet size %d exceeds %d byte limit", len(data), MaxIncomingPacketSize)
 	}
 
 	msg := &CastMessage{}
@@ -153,7 +154,7 @@ func ReadFrame(r io.Reader) (*CastMessage, error) {
 		return nil, err
 	}
 	size := binary.BigEndian.Uint32(hdr[:])
-	if size == 0 || size > MaxPacketSize {
+	if size == 0 || size > MaxIncomingPacketSize {
 		return nil, fmt.Errorf("invalid cast frame length %d", size)
 	}
 	buf := make([]byte, size)
