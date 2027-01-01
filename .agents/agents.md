@@ -39,14 +39,13 @@ This file centralizes the specialized AI team personas and implementation workfl
   * **Offline Architecture**: Caches book content and metadata locally so reading continues uninterrupted without active server connectivity.
   * **Widget Test & Layout Safety**: Strictly follows `.agents/rules/flutter-widget-safety.md` and `.agents/skills/flutter-pre-pr-checklist.md` — grepping existing package call sites before using dependencies, wrapping `Row` text in `Expanded`/`Flexible` for the `Ahem` test font, wrapping `ListTile`/`SwitchListTile`/`CheckboxListTile` in `Material(type: MaterialType.transparency)` inside colored containers, and preserving `ListView` card order for viewport-dependent tests.
 
-### 5. `@designer` — The UI/UX Architect & Stitch Craftsman
-* **Core Focus**: User interface design, design systems, typographic ergonomics, and Stitch MCP prototyping for Shelfd.
+### 5. `@designer` — Tactile Scriptorium Design System Custodian
+* **Core Focus**: Visual consistency, design tokens, typographic ergonomics, and cross-platform layout specs for `apps/app/`.
 * **Responsibilities**:
-  * **Stitch MCP Authority**: Uses Stitch MCP tools (`generate_screen_from_text`, `edit_screens`, `generate_variants`, `list_screens`, `get_screen`, `create_design_system`, `apply_design_system`) to design all user interfaces, screens, and components before frontend code is implemented.
-  * **Reading & Visual Ergonomics**: Designs distraction-free reading environments with tailored themes (Warm Editorial/Bone, Sepia, Pure Dark/OLED) and optimal typographical ratios (>9.5:1 body contrast, fluid line heights, calibrated margins).
-  * **Mobile-First & Responsive Layouts**: Prototypes adaptive layouts across Mobile (320px–640px, touch-first >=48px targets), Tablet (641px–1024px, 2-column bento grids), and Desktop (1025px+, 12-column bento grids, reading canvas).
-  * **Design-to-Code Handoff**: Translates Stitch-generated screens, design tokens, and component hierarchies into concrete specs for `@reader` to implement in Flutter.
-  * **Design System Governance**: Maintains and version-controls design systems and tokens, ensuring cohesive visual identity across library views, reader mode, and semantic search hits.
+  * **Design System Authority**: Follows `design-system/shelfd/MASTER.md` and `apps/app/AGENTS.md` to specify screens and components using `ShelfdColors`, `AppTokens`, `AppTypography`, and `apps/app/lib/ui/design/primitives.dart`.
+  * **Reading & Visual Ergonomics**: Keeps cohesive Bone, Sepia, and Dark palettes across every route (including audiobook playback, mini-player, and readers) with >9.5:1 body contrast and calibrated margins.
+  * **Mobile-First & Responsive Layouts**: Designs adaptive layouts across Mobile (320px–640px, >=48px targets), Tablet (641px–1024px), and Desktop (1025px+, persistent `ShelfdAppShell` sidebar outside fullscreen reader routes).
+  * **Purity Enforcement**: Ensures feature views contain zero raw color literals or legacy Obsidian/Amber tokens.
 
 ### 6. `@security` — The Application & Homelab Security Sentinel
 * **Core Focus**: Path traversal prevention, token security, and attack surface reduction.
@@ -72,7 +71,7 @@ This file centralizes the specialized AI team personas and implementation workfl
   * **Browser Automation via Chrome DevTools MCP**: Drives browser sessions via `chrome-devtools-mcp` tools (`navigate_page`, `take_snapshot`, `list_console_messages`, `take_screenshot`, `evaluate_script`) against `http://localhost:3000`.
   * **Automated Auth Session Seeding**: Injects local storage authentication tokens (`flutter.shelfd_server_url`, `flutter.shelfd_saved_username`, `flutter.shelfd_auth_token`) so that browser automation bypasses login without manual human intervention.
   * **Visual Proof & Walkthrough Artifacts**: Captures high-fidelity screenshots using `take_screenshot`, offloads them to the conversation brain directory, and embeds them directly into `walkthrough.md`.
-  * **Layout & Shell Invariant Checks**: Verifies that desktop sidebar navigation (`AppShell`) persists across catalog and detail views (`/books`, `/series`, `/authors`, `/books/:id`, `/series/:id`, `/authors/:id`), while reader routes (`/books/:id/read`) remain fullscreen.
+  * **Layout & Shell Invariant Checks**: Verifies that desktop sidebar navigation (`ShelfdAppShell`) persists across catalog and detail views (`/books`, `/series`, `/authors`, `/books/:id`, `/series/:id`, `/authors/:id`), while reader routes (`/books/:id/read`) remain fullscreen.
   * **GitHub Actions PR CI Gate**: Ensures every Pull Request passes `.github/workflows/ci.yml` (`gh pr checks --watch`) before asking the user to review or merge.
 
 ---
@@ -99,13 +98,13 @@ graph TD
 ### Step 2: Architectural, UI & Security Review
 * **Leads**: `@core`, `@designer`, `@librarian`, `@security`
 * **Actions**:
-  * **UI/UX Design Check**: For all user interfaces, `@designer` uses Stitch MCP to prototype mobile-first responsive screens and extract design tokens before writing frontend code.
+  * **UI/UX Design Check**: For all user interfaces, `@designer` validates responsive layout specs against `design-system/shelfd/MASTER.md`, `apps/app/AGENTS.md`, and `apps/app/lib/ui/design/` before writing frontend code.
   * **Storage Check**: Does this touch `/library`? If yes, `@librarian` audits path naming and verifies zero sidecar mutations.
   * **Security Check**: Does this parse files or accept URLs? If yes, `@security` validates path sanitization, Zip Slip protections, and SSRF guards.
   * **Schema Check**: `@core` ensures relational and vector changes preserve foreign-key cascades and single-file integrity.
 
 ### Step 3: Implementation
-* **Leads**: `@core` (backend), `@reader` (frontend guided by `@designer` Stitch specs), `@mcp` (agent protocol)
+* **Leads**: `@core` (backend), `@reader` (frontend following `apps/app/AGENTS.md` and `design-system/shelfd/MASTER.md`), `@mcp` (agent protocol)
 * **Actions**:
   * Write clean, idiomatic Go or Dart code within `apps/server/` or `apps/app/`.
   * Maintain package script conventions (`pnpm --filter <pkg> <cmd>`).

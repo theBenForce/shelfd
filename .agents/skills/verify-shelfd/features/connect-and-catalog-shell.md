@@ -1,12 +1,12 @@
 # Connect, Auth & Catalog Shell
 
-Connect pairs the Shelf client with a self-hosted Shelfd server using manual credentials or QR discovery, lands on the persistent `AppShell` library catalog (`/books`), and lets the user browse Series, Authors, Genres, Topics, and Book Detail views without losing desktop navigation.
+Connect pairs the Shelf client with a self-hosted Shelfd server using manual credentials or QR discovery, lands on the persistent `ShelfdAppShell` library catalog (`/books`), and lets the user browse Series, Authors, Genres, Topics, and Book Detail views without losing desktop navigation.
 
 ## Sub-features
 
 - `connect-login` authenticates against `POST /api/v1/auth/login` from `/connect`, persists session state, and redirects to `/books`.
-- `catalog-browse` displays book cards and collapsed series stacks on `/books`, and switches between `Series`, `Authors`, `Genres`, and `Topics` views inside `AppShell`.
-- `book-detail` opens `/books/:bookId` showing metadata, reading progress, format badges, and `Listen Audiobook` / `Read EPUB` / `Start Reading` actions while keeping `AppShell` active.
+- `catalog-browse` displays book cards and collapsed series stacks on `/books`, and switches between `Series`, `Authors`, `Genres`, and `Topics` views inside `ShelfdAppShell`.
+- `book-detail` opens `/books/:bookId` showing metadata, reading progress, format badges, and `Listen Audiobook` / `Read EPUB` / `Start Reading` actions while keeping `ShelfdAppShell` active.
 - `disconnect-logout` signs out from Settings (`Disconnect / Sign Out`) and returns unauthenticated sessions to `/connect`.
 
 ## How to get to it (user POV)
@@ -25,7 +25,7 @@ Preconditions:
 
 - **Fill server credentials.** Enter the isolated API URL, username, and password. Run `.agents/skills/verify-shelfd/scripts/control-shelfd browser fill --role textbox --name "Server URL" --value "http://127.0.0.1:18080"`, `.agents/skills/verify-shelfd/scripts/control-shelfd browser fill --role textbox --name "Username" --value "admin"`, and `.agents/skills/verify-shelfd/scripts/control-shelfd browser fill --role textbox --name "Password" --value "shelfd-verify-pass-123"`. Each command reports `ok: true` on `/connect`.
 - **Submit pairing form.** Choose `Connect & Sync Library`. Run `.agents/skills/verify-shelfd/scripts/control-shelfd browser click --role button --name "Connect & Sync Library" --wait-ms 2000`. The browser navigates to `http://127.0.0.1:18080/books` and renders `2 Books`, `1 Book Dune Chronicles Series`, and `The Tale of Peter Rabbit Beatrix Potter`.
-- **Inspect Series & Book Detail inside AppShell.** Open the `Dune Chronicles` series card, then open `Dune`. Run `.agents/skills/verify-shelfd/scripts/control-shelfd browser click --role button --name "Dune Chronicles" --wait-ms 1200` and `.agents/skills/verify-shelfd/scripts/control-shelfd browser click --role button --name "Dune" --wait-ms 1200`. The URL updates to `/books/<duneBookId>` with heading `Dune`, author link `Frank Herbert`, series pill `Dune Chronicles #1`, and `Start Reading`.
+- **Inspect Series & Book Detail inside ShelfdAppShell.** Open the `Dune Chronicles` series card, then open `Dune`. Run `.agents/skills/verify-shelfd/scripts/control-shelfd browser click --role button --name "Dune Chronicles" --wait-ms 1200` and `.agents/skills/verify-shelfd/scripts/control-shelfd browser click --role button --name "Dune" --wait-ms 1200`. The URL updates to `/books/<duneBookId>` with heading `Dune`, author link `Frank Herbert`, series pill `Dune Chronicles #1`, and `Start Reading`.
 - **Capture proof.** Save ARIA, screenshot, and console audit. Run `.agents/skills/verify-shelfd/scripts/control-shelfd browser snapshot --path /tmp/shelfd-verify-evidence/connect-and-catalog-shell/book-detail.aria.txt`, `.agents/skills/verify-shelfd/scripts/control-shelfd browser screenshot --path /tmp/shelfd-verify-evidence/connect-and-catalog-shell/book-detail.png`, and `.agents/skills/verify-shelfd/scripts/control-shelfd browser console --assert-clean --path /tmp/shelfd-verify-evidence/connect-and-catalog-shell/console.json`.
 
 ## Gotchas

@@ -16,7 +16,7 @@ Use this checklist whenever modifying Dart/Flutter files under `apps/app/` befor
 - [ ] **Every `Row` with text**: Wrap `Text` children in `Expanded` or `Flexible` so Flutter's wide `Ahem` test font does not trigger `RenderFlex overflowed` assertions.
 - [ ] **Every `ListTile` / `SwitchListTile` / `CheckboxListTile` inside a colored `Container`**: Wrap the tile in `Material(type: MaterialType.transparency, child: ...)` so Flutter's debug `DecoratedBox` assertion does not fire.
 - [ ] **Scrollable views (`ListView` / `SingleChildScrollView`)**:
-  - Do not insert tall new cards above existing cards in `SettingsView` or `BookDetailView` if existing tests expect those cards in the initial `1200×900` viewport without scrolling.
+  - Do not insert tall new cards above existing cards in `SettingsScreen` or `BookDetailScreen` if existing tests expect those cards in the initial `1200×900` viewport without scrolling.
   - In widget tests, always call `await tester.ensureVisible(finder); await tester.pumpAndSettle();` before `await tester.tap(finder);` on items inside scrollable containers.
 
 ## 3. Riverpod & Async Safety
@@ -29,5 +29,6 @@ Use this checklist whenever modifying Dart/Flutter files under `apps/app/` befor
 
 ## 5. Test Execution & CI Gate
 - [ ] Run backend tests: `cd apps/server && go test -tags fts5 ./...`
+- [ ] Run architecture and design purity test: `flutter test test/architecture_and_design_purity_test.dart`
 - [ ] Run Flutter analyzer and tests locally if `flutter` is installed (`flutter analyze && flutter test && flutter build web`).
 - [ ] After pushing the branch and opening/updating a PR, ALWAYS verify GitHub Actions CI passes (`gh pr checks --watch` or `gh run watch --exit-status`) before asking the user to merge.
