@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../data/http/media_auth.dart';
 import '../../domain/book.dart';
@@ -494,6 +495,30 @@ class FilterPillOption<T> {
   const FilterPillOption({required this.value, required this.label, this.count});
 }
 
+// RenderParagraph.systemFontsDidChange omits _textIntrinsicsCache invalidation, leaving RawChip dry-layout widths stale after FontLoader completes.
+class _ChipLabelDryLayoutGuard extends SingleChildRenderObjectWidget {
+  const _ChipLabelDryLayoutGuard({required super.child});
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderChipLabelDryLayoutGuard();
+}
+
+class _RenderChipLabelDryLayoutGuard extends RenderProxyBox
+    with RelayoutWhenSystemFontsChangeMixin {
+  @override
+  void systemFontsDidChange() {
+    final c = child;
+    if (c is RenderParagraph) {
+      final originalMaxLines = c.maxLines;
+      c.maxLines = (originalMaxLines ?? 0) + 1;
+      c.getMinIntrinsicWidth(double.infinity);
+      c.maxLines = originalMaxLines;
+    }
+    super.systemFontsDidChange();
+  }
+}
+
 /// Uses [ChoiceChip] so Flutter Web exposes accessible `role="checkbox"` states.
 class FilterPillsRow<T> extends StatelessWidget {
   final List<FilterPillOption<T>> options;
@@ -517,10 +542,12 @@ class FilterPillsRow<T> extends StatelessWidget {
           for (var i = 0; i < options.length; i++) ...[
             if (i > 0) const SizedBox(width: AppTokens.space2),
             ChoiceChip(
-              label: Text(
-                options[i].count != null
-                    ? '${options[i].label} (${options[i].count})'
-                    : options[i].label,
+              label: _ChipLabelDryLayoutGuard(
+                child: Text(
+                  options[i].count != null
+                      ? '${options[i].label} (${options[i].count})'
+                      : options[i].label,
+                ),
               ),
               selected: options[i].value == selected,
               showCheckmark: false,
@@ -545,6 +572,77 @@ class FilterPillsRow<T> extends StatelessWidget {
           ],
         ],
       ),
+    );
+  }
+}
+
+class ShelfdFilterChip extends StatelessWidget {
+  final String label;
+  final bool selected;
+  final ValueChanged<bool> onSelected;
+  final double fontSize;
+
+  const ShelfdFilterChip({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.onSelected,
+    this.fontSize = 12,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    return FilterChip(
+      label: _ChipLabelDryLayoutGuard(
+        child: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+      ),
+      selected: selected,
+      showCheckmark: false,
+      selectedColor: c.accentContainer,
+      backgroundColor: c.containerLow,
+      side: BorderSide(color: selected ? c.accentPrimary : c.border),
+      labelStyle: ShelfdTypography.sans(
+        fontSize,
+        color: selected ? c.accentPrimary : c.secondaryInk,
+        weight: selected ? FontWeight.w600 : FontWeight.w500,
+      ),
+      onSelected: onSelected,
+    );
+  }
+}
+
+class ShelfdActionChip extends StatelessWidget {
+  final String label;
+  final VoidCallback? onPressed;
+  final Widget? avatar;
+  final TextStyle? labelStyle;
+  final Color? backgroundColor;
+  final BorderSide? side;
+
+  const ShelfdActionChip({
+    super.key,
+    required this.label,
+    required this.onPressed,
+    this.avatar,
+    this.labelStyle,
+    this.backgroundColor,
+    this.side,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return ActionChip(
+      avatar: avatar,
+      label: _ChipLabelDryLayoutGuard(child: Text(label)),
+      labelStyle: labelStyle,
+      backgroundColor: backgroundColor,
+      side: side,
+      onPressed: onPressed,
     );
   }
 }

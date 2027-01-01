@@ -1,7 +1,11 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:google_fonts/google_fonts.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -12,6 +16,7 @@ import 'package:shelf/state/activity_controller.dart';
 import 'package:shelf/state/session_controller.dart';
 import 'package:shelf/ui/design/primitives.dart';
 import 'package:shelf/ui/design/theme.dart';
+import 'package:shelf/ui/design/typography.dart';
 import 'package:shelf/ui/features/book_detail/book_detail_screen.dart';
 import 'package:shelf/ui/features/plugins/schema_form.dart';
 import 'package:shelf/ui/features/reader/reflowable/markdown_ast.dart';
@@ -392,4 +397,121 @@ void main() {
     expect(deleteCalls, 0);
     expect(find.byType(AlertDialog), findsOneWidget);
   });
+
+  testWidgets('chip primitives invalidate dry-layout cache and prevent fade clipping when dynamic fonts load', (tester) async {
+    GoogleFonts.config.allowRuntimeFetching = false;
+    addTearDown(() => GoogleFonts.config.allowRuntimeFetching = true);
+
+    final familiesToLoad = <String>{
+      ShelfdTypography.sans(13, weight: FontWeight.w600).fontFamily!,
+      ShelfdTypography.sans(13, weight: FontWeight.w500).fontFamily!,
+      ShelfdTypography.sans(12, weight: FontWeight.w600).fontFamily!,
+      ShelfdTypography.sans(12, weight: FontWeight.w500).fontFamily!,
+    };
+
+    final narrowBytes = _loadBundledFontBytes('Roboto-Thin.ttf');
+    final mediumBytes = _loadBundledFontBytes('Roboto-Medium.ttf');
+    final boldBytes = _loadBundledFontBytes('Roboto-Bold.ttf');
+
+    await tester.runAsync(() async {
+      for (final family in familiesToLoad) {
+        final loader = FontLoader(family)..addFont(Future.value(narrowBytes));
+        await loader.load();
+      }
+    });
+
+    const pillLabels = [
+      'All Books',
+      'Unread',
+      'Series',
+      'Authors',
+      'Genres',
+      'Topics',
+    ];
+    const allLabels = [
+      ...pillLabels,
+      'Earthsea Cycle',
+      'Science Fiction',
+    ];
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildShelfdTheme(ReadingPaletteMode.bone),
+        home: Scaffold(
+          body: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              FilterPillsRow<String>(
+                options: [
+                  for (final label in pillLabels)
+                    FilterPillOption(value: label, label: label),
+                ],
+                selected: pillLabels.first,
+                onSelected: (_) {},
+              ),
+              ShelfdFilterChip(
+                label: 'Earthsea Cycle',
+                selected: true,
+                onSelected: (_) {},
+              ),
+              ShelfdActionChip(
+                label: 'Science Fiction',
+                onPressed: () {},
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final initialWidths = <String, double>{};
+    for (final label in allLabels) {
+      final paragraph = tester.renderObject<RenderParagraph>(find.text(label));
+      expect(
+        paragraph.debugHasOverflowShader,
+        isFalse,
+        reason: 'Initial fallback render for "$label" should not overflow.',
+      );
+      initialWidths[label] = paragraph.size.width;
+    }
+    expect(
+      initialWidths['All Books']!,
+      lessThan(60.0),
+      reason: 'Expected Roboto-Thin to render before frame 0 instead of Ahem.',
+    );
+
+    await tester.runAsync(() async {
+      for (final family in familiesToLoad) {
+        final loader = FontLoader(family)
+          ..addFont(Future.value(mediumBytes))
+          ..addFont(Future.value(boldBytes));
+        await loader.load();
+      }
+    });
+    await tester.pumpAndSettle();
+
+    for (final label in allLabels) {
+      final paragraph = tester.renderObject<RenderParagraph>(find.text(label));
+      expect(
+        paragraph.debugHasOverflowShader,
+        isFalse,
+        reason: 'Loaded font render for "$label" clipped with overflow fade shader.',
+      );
+      expect(
+        paragraph.size.width,
+        greaterThan(initialWidths[label]!),
+        reason: 'Loaded font render for "$label" kept stale narrow fallback width.',
+      );
+    }
+  });
+}
+
+ByteData _loadBundledFontBytes(String fileName) {
+  final cwd = Directory.current;
+  final direct = File('${cwd.path}${Platform.pathSeparator}fonts${Platform.pathSeparator}$fileName');
+  final file = direct.existsSync()
+      ? direct
+      : File('${cwd.path}${Platform.pathSeparator}apps${Platform.pathSeparator}app${Platform.pathSeparator}fonts${Platform.pathSeparator}$fileName');
+  final bytes = file.readAsBytesSync();
+  return ByteData.sublistView(bytes);
 }

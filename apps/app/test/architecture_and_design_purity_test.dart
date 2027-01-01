@@ -101,6 +101,9 @@ void main() {
     final hexColorRe = RegExp(r'\bColor\s*\(\s*0x');
     final rgbColorRe = RegExp(r'\bColor\.(fromARGB|fromRGBO)\b');
     final swatchRe = RegExp(r'\bColors\.([A-Za-z0-9_]+)');
+    final rawChipRe = RegExp(
+      "\\b(ChoiceChip|FilterChip|ActionChip|InputChip|Chip)\\s*\\(",
+    );
 
     final violations = <String>[];
     for (final file in _dartFiles(libDir)) {
@@ -136,6 +139,11 @@ void main() {
             '$rel uses Colors.$name. Use context.shelfdColors from lib/ui/design/tokens.dart.',
           );
         }
+      }
+      if (rawChipRe.hasMatch(src)) {
+        violations.add(
+          '$rel uses a raw Material chip widget. Use FilterPillsRow, ShelfdFilterChip, or ShelfdActionChip from lib/ui/design/primitives.dart.',
+        );
       }
     }
 
