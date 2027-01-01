@@ -296,19 +296,39 @@ class WebReadalongPipBridge implements ReadalongPipBridge {
       if (type == null || !type.isA<JSString>()) return;
       if ((type as JSString).toDart != 'shelfd:readalong-click') return;
 
+      final candidateIds = <String>[];
+      final seenIds = <String>{};
+      void addId(String raw) {
+        final trimmed = raw.trim();
+        if (trimmed.isNotEmpty && seenIds.add(trimmed)) {
+          candidateIds.add(trimmed);
+        }
+      }
       final fragVal = obj.getProperty<JSAny?>('fragmentId'.toJS);
-      if (fragVal == null || !fragVal.isA<JSString>()) return;
-      final fragmentId = (fragVal as JSString).toDart.trim();
-      if (fragmentId.isEmpty) return;
+      if (fragVal != null && fragVal.isA<JSString>()) {
+        addId((fragVal as JSString).toDart);
+      }
+      final idsVal = obj.getProperty<JSAny?>('fragmentIds'.toJS);
+      if (idsVal != null && !idsVal.isUndefinedOrNull) {
+        final dartified = idsVal.dartify();
+        if (dartified is List) {
+          for (final item in dartified) {
+            if (item != null) addId(item.toString());
+          }
+        }
+      }
+      if (candidateIds.isEmpty) return;
 
       final snap = _currentSnapshot;
       if (snap == null) return;
-      for (final seg in snap.segments) {
-        if (seg.fragmentId == fragmentId) {
-          _callbacks?.onSeek(
-            Duration(milliseconds: (seg.globalBegin * 1000).round()),
-          );
-          return;
+      for (final cid in candidateIds) {
+        for (final seg in snap.segments) {
+          if (seg.fragmentId == cid) {
+            final beginMs = (seg.globalBegin * 1000.0).ceil();
+            final targetMs = beginMs < 0 ? 0 : beginMs;
+            _callbacks?.onSeek(Duration(milliseconds: targetMs));
+            return;
+          }
         }
       }
     } catch (_) {}

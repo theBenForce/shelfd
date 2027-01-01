@@ -1,10 +1,13 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shelf/data/models/author.dart';
 import 'package:shelf/data/models/book.dart';
+import 'package:shelf/data/models/chapter.dart';
+import 'package:shelf/data/models/highlight.dart';
 import 'package:shelf/data/services/api_service.dart';
 import 'package:shelf/platform/wake_lock.dart';
 import 'package:shelf/ui/core/theme.dart';
@@ -12,6 +15,7 @@ import 'package:shelf/ui/features/audiobook/audiobook_player_view.dart';
 import 'package:shelf/ui/features/audiobook/widgets/mini_player_bar.dart';
 import 'package:shelf/ui/features/reader/fixed_layout_reader.dart';
 import 'package:shelf/ui/features/reader/html_view.dart';
+import 'package:shelf/ui/features/reader/reader_markdown.dart';
 import 'package:shelf/ui/features/reader/reader_view.dart';
 import 'package:shelf/ui/state/providers.dart';
 
@@ -997,5 +1001,639 @@ void main() {
         await tester.pump();
       },
     );
+
+    testWidgets(
+      'scrubbing bottom slider forward/backward while playing and paused seeks to target page start without snapping back',
+      (tester) async {
+        tester.view.physicalSize = const Size(500, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+
+        const manifest = ReadalongManifest(
+          bookId: 'b-scrub',
+          hasReadalong: true,
+          hasMediaOverlays: true,
+          durationSeconds: 12.0,
+          segments: [
+            ReadalongSegment(
+              chapterIndex: 2,
+              chapterHref: 'OEBPS/xhtml/page02.xhtml',
+              fragmentId: 'p2_w1',
+              text: 'Once',
+              clipBegin: 0.0,
+              clipEnd: 2.0,
+              globalBegin: 0.0,
+              globalEnd: 2.0,
+            ),
+            ReadalongSegment(
+              chapterIndex: 2,
+              chapterHref: 'OEBPS/xhtml/page02.xhtml',
+              fragmentId: 'p2_w2',
+              text: 'upon',
+              clipBegin: 2.0,
+              clipEnd: 4.0,
+              globalBegin: 2.0,
+              globalEnd: 4.0,
+            ),
+            ReadalongSegment(
+              chapterIndex: 3,
+              chapterHref: 'OEBPS/xhtml/page03.xhtml',
+              fragmentId: 'p3_w1',
+              text: 'Peter',
+              clipBegin: 0.0,
+              clipEnd: 4.0,
+              globalBegin: 4.0,
+              globalEnd: 8.0,
+            ),
+            ReadalongSegment(
+              chapterIndex: 4,
+              chapterHref: 'OEBPS/xhtml/page04.xhtml',
+              fragmentId: 'p4_w1',
+              text: 'Garden',
+              clipBegin: 0.0,
+              clipEnd: 4.0,
+              globalBegin: 8.0,
+              globalEnd: 12.0,
+            ),
+          ],
+        );
+
+        const book = Book(
+          id: 'b-scrub',
+          title: 'Scrub Sync Storybook',
+          layout: 'pre-paginated',
+          bookType: 'ebook',
+          hasReadalong: true,
+          durationSeconds: 12.0,
+          spine: [
+            SpineItem(
+              id: 'p1',
+              bookId: 'b-scrub',
+              chapterIndex: 1,
+              title: 'Cover',
+              href: 'OEBPS/xhtml/cover.xhtml',
+              pageWidth: 600,
+              pageHeight: 800,
+            ),
+            SpineItem(
+              id: 'p2',
+              bookId: 'b-scrub',
+              chapterIndex: 2,
+              title: 'Page 2',
+              href: 'OEBPS/xhtml/page02.xhtml',
+              pageWidth: 600,
+              pageHeight: 800,
+            ),
+            SpineItem(
+              id: 'p3',
+              bookId: 'b-scrub',
+              chapterIndex: 3,
+              title: 'Page 3',
+              href: 'OEBPS/xhtml/page03.xhtml',
+              pageWidth: 600,
+              pageHeight: 800,
+            ),
+            SpineItem(
+              id: 'p4',
+              bookId: 'b-scrub',
+              chapterIndex: 4,
+              title: 'Page 4',
+              href: 'OEBPS/xhtml/page04.xhtml',
+              pageWidth: 600,
+              pageHeight: 800,
+            ),
+          ],
+        );
+
+        final seekHistory = <Duration>[];
+        final engine = _RecordingSimulatedAudioEngine(
+          initialDuration: const Duration(seconds: 12),
+          onSeekRecorded: seekHistory.add,
+        );
+        final api = _MockReadalongApiService(manifest);
+
+        final container = ProviderContainer(
+          overrides: [
+            sharedPreferencesProvider.overrideWithValue(prefs),
+            apiServiceProvider.overrideWithValue(api),
+            audioPlayerEngineProvider.overrideWithValue(engine),
+          ],
+        );
+        addTearDown(() => container.dispose());
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const MaterialApp(
+              home: FixedLayoutReader(
+                book: book,
+                initialReadalongManifest: manifest,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Start playback
+        await tester.tap(find.byKey(const Key('readalong-play-pause-button')));
+        await tester.pump();
+        seekHistory.clear();
+
+        final sliderFinder = find.byKey(const Key('fixed-layout-page-slider'));
+        final slider = tester.widget<Slider>(sliderFinder);
+
+        // 1. Simulate dragging across Page 2 -> Page 3 -> Page 4: should only seek on onChangeEnd
+        slider.onChangeStart?.call(0.0);
+        slider.onChanged?.call(1.0);
+        await tester.pump();
+        slider.onChanged?.call(2.0);
+        await tester.pump();
+        slider.onChanged?.call(3.0);
+        await tester.pump();
+        expect(seekHistory, isEmpty);
+        expect(find.text('Page 4 of 4'), findsOneWidget);
+
+        slider.onChangeEnd?.call(3.0);
+        await tester.pump();
+        await tester.pump();
+        expect(seekHistory, [const Duration(seconds: 8)]);
+        expect(container.read(audioPlayerProvider).position, const Duration(seconds: 8));
+        expect(container.read(audioPlayerProvider).isPlaying, isTrue);
+        expect(find.text('Page 4 of 4'), findsOneWidget);
+        expect(activeFragmentForViewKey('fixed_b-scrub_4'), 'p4_w1');
+
+        // 2. Scrub backward directly via onChanged (keyboard/accessibility) to Page 2
+        seekHistory.clear();
+        tester.widget<Slider>(sliderFinder).onChanged?.call(1.0);
+        await tester.pump();
+        await tester.pump();
+        expect(seekHistory, [Duration.zero]);
+        expect(container.read(audioPlayerProvider).position, Duration.zero);
+        expect(find.text('Page 2 of 4'), findsOneWidget);
+        expect(activeFragmentForViewKey('fixed_b-scrub_2'), 'p2_w1');
+
+        // 3. Pause and scrub forward to Page 3 -> seeks to 4.0s and stays paused
+        await tester.tap(find.byKey(const Key('readalong-play-pause-button')));
+        await tester.pump();
+        expect(container.read(audioPlayerProvider).isPlaying, isFalse);
+
+        seekHistory.clear();
+        final pausedSlider = tester.widget<Slider>(sliderFinder);
+        pausedSlider.onChangeStart?.call(1.0);
+        pausedSlider.onChanged?.call(2.0);
+        pausedSlider.onChangeEnd?.call(2.0);
+        await tester.pump();
+        await tester.pump();
+        expect(seekHistory, [const Duration(seconds: 4)]);
+        expect(container.read(audioPlayerProvider).position, const Duration(seconds: 4));
+        expect(container.read(audioPlayerProvider).isPlaying, isFalse);
+        expect(find.text('Page 3 of 4'), findsOneWidget);
+        expect(activeFragmentForViewKey('fixed_b-scrub_3'), 'p3_w1');
+
+        // 4. Scrub to wordless Cover (Page 1) -> rewinds audio to 0:00
+        seekHistory.clear();
+        final coverSlider = tester.widget<Slider>(sliderFinder);
+        coverSlider.onChangeStart?.call(2.0);
+        coverSlider.onChanged?.call(0.0);
+        coverSlider.onChangeEnd?.call(0.0);
+        await tester.pump();
+        await tester.pump();
+        expect(seekHistory, [Duration.zero]);
+        expect(container.read(audioPlayerProvider).position, Duration.zero);
+        expect(find.text('Page 1 of 4'), findsOneWidget);
+
+        await container.read(audioPlayerProvider.notifier).stop();
+        await tester.pump();
+      },
+    );
+
+    testWidgets(
+      'tapping words jumps audio accurately with sub-millisecond ceil precision, candidate IDs, and facing-spread scoping',
+      (tester) async {
+        tester.view.physicalSize = const Size(1400, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+
+        const manifest = ReadalongManifest(
+          bookId: 'b-wordtap',
+          hasReadalong: true,
+          hasMediaOverlays: true,
+          durationSeconds: 12.0,
+          segments: [
+            ReadalongSegment(
+              chapterIndex: 2,
+              chapterHref: 'OEBPS/xhtml/page02.xhtml',
+              fragmentId: 'w2',
+              text: 'LeftWord',
+              clipBegin: 0.0,
+              clipEnd: 2.3454,
+              globalBegin: 0.0,
+              globalEnd: 2.3454,
+            ),
+            ReadalongSegment(
+              chapterIndex: 2,
+              chapterHref: 'OEBPS/xhtml/page02.xhtml',
+              fragmentId: 'w9',
+              text: 'LeftNine',
+              clipBegin: 2.3454,
+              clipEnd: 5.0,
+              globalBegin: 2.3454,
+              globalEnd: 5.0,
+            ),
+            ReadalongSegment(
+              chapterIndex: 3,
+              chapterHref: 'OEBPS/xhtml/page03.xhtml',
+              fragmentId: 'w9',
+              text: 'RightNine',
+              clipBegin: 5.0,
+              clipEnd: 8.5,
+              globalBegin: 5.0,
+              globalEnd: 8.5,
+            ),
+            ReadalongSegment(
+              chapterIndex: 4,
+              chapterHref: 'OEBPS/xhtml/page04.xhtml',
+              fragmentId: 'only_p4',
+              text: 'OtherPage',
+              clipBegin: 8.5,
+              clipEnd: 12.0,
+              globalBegin: 8.5,
+              globalEnd: 12.0,
+            ),
+          ],
+        );
+
+        const book = Book(
+          id: 'b-wordtap',
+          title: 'Word Tap Storybook',
+          layout: 'pre-paginated',
+          bookType: 'ebook',
+          hasReadalong: true,
+          durationSeconds: 12.0,
+          spine: [
+            SpineItem(
+              id: 'p1',
+              bookId: 'b-wordtap',
+              chapterIndex: 1,
+              title: 'Cover',
+              href: 'OEBPS/xhtml/cover.xhtml',
+              pageWidth: 600,
+              pageHeight: 800,
+            ),
+            SpineItem(
+              id: 'p2',
+              bookId: 'b-wordtap',
+              chapterIndex: 2,
+              title: 'Page 2',
+              href: 'OEBPS/xhtml/page02.xhtml',
+              pageWidth: 600,
+              pageHeight: 800,
+            ),
+            SpineItem(
+              id: 'p3',
+              bookId: 'b-wordtap',
+              chapterIndex: 3,
+              title: 'Page 3',
+              href: 'OEBPS/xhtml/page03.xhtml',
+              pageWidth: 600,
+              pageHeight: 800,
+            ),
+            SpineItem(
+              id: 'p4',
+              bookId: 'b-wordtap',
+              chapterIndex: 4,
+              title: 'Page 4',
+              href: 'OEBPS/xhtml/page04.xhtml',
+              pageWidth: 600,
+              pageHeight: 800,
+            ),
+          ],
+        );
+
+        final engine = SimulatedAudioPlayerEngine(
+          initialDuration: const Duration(seconds: 12),
+        );
+        final api = _MockReadalongApiService(manifest);
+
+        final container = ProviderContainer(
+          overrides: [
+            sharedPreferencesProvider.overrideWithValue(prefs),
+            apiServiceProvider.overrideWithValue(api),
+            audioPlayerEngineProvider.overrideWithValue(engine),
+          ],
+        );
+        addTearDown(() => container.dispose());
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const MaterialApp(
+              home: FixedLayoutReader(
+                book: book,
+                initialChapterIdentifier: 'p2',
+                initialReadalongManifest: manifest,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.text('Pages 2–3 of 4'), findsOneWidget);
+        expect(container.read(audioPlayerProvider).isPlaying, isFalse);
+
+        // 1. Tap word while idle with nested non-SMIL candidate + sub-millisecond globalBegin 2.3454s
+        simulateHtmlFrameReadalongClickForTest(
+          'fixed_b-wordtap_2',
+          'inner_non_smil',
+          relX: 0.5,
+          candidateFragmentIds: const ['inner_non_smil', 'w9'],
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(container.read(audioPlayerProvider).isPlaying, isTrue);
+        expect(
+          container.read(audioPlayerProvider).position,
+          greaterThanOrEqualTo(const Duration(milliseconds: 2346)),
+        );
+        expect(activeFragmentForViewKey('fixed_b-wordtap_2'), 'w9');
+        expect(activeFragmentForViewKey('fixed_b-wordtap_3'), '');
+
+        // 2. Tap duplicate fragment ID 'w9' on RIGHT page -> jumps to Page 3's 'w9' (5.0s), NOT Page 2's 'w9'
+        simulateHtmlFrameReadalongClickForTest(
+          'fixed_b-wordtap_3',
+          'w9',
+          relX: 0.5,
+          candidateFragmentIds: const ['w9'],
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(
+          container.read(audioPlayerProvider).position,
+          greaterThanOrEqualTo(const Duration(seconds: 5)),
+        );
+        expect(activeFragmentForViewKey('fixed_b-wordtap_2'), '');
+        expect(activeFragmentForViewKey('fixed_b-wordtap_3'), 'w9');
+
+        // 3. Tap non-SMIL / foreign ID on Page 2 -> does NOT jump to Page 4
+        final posBefore = container.read(audioPlayerProvider).position;
+        simulateHtmlFrameReadalongClickForTest(
+          'fixed_b-wordtap_2',
+          'only_p4',
+          relX: 0.5,
+          candidateFragmentIds: const ['only_p4'],
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('Pages 2–3 of 4'), findsOneWidget);
+        expect(
+          (container.read(audioPlayerProvider).position - posBefore).abs(),
+          lessThan(const Duration(milliseconds: 500)),
+        );
+
+        await container.read(audioPlayerProvider.notifier).stop();
+        await tester.pump();
+      },
+    );
   });
+
+  group('Reflowable ReaderView Read-Along word tap & mapping', () {
+    test('mapReadalongSegmentsToBlocks handles inline markdown, word boundaries, and repeated words in order', () {
+      final blocks = parseReaderBlocks('A *cat* saw a **dog** and the cat ran.');
+      const segs = [
+        ReadalongSegment(chapterIndex: 1, text: 'A', globalBegin: 0.0, globalEnd: 0.5, clipBegin: 0.0, clipEnd: 0.5),
+        ReadalongSegment(chapterIndex: 1, text: 'cat', globalBegin: 0.5, globalEnd: 1.0, clipBegin: 0.5, clipEnd: 1.0),
+        ReadalongSegment(chapterIndex: 1, text: 'a', globalBegin: 1.5, globalEnd: 2.0, clipBegin: 1.5, clipEnd: 2.0),
+        ReadalongSegment(chapterIndex: 1, text: 'dog', globalBegin: 2.0, globalEnd: 2.5, clipBegin: 2.0, clipEnd: 2.5),
+        ReadalongSegment(chapterIndex: 1, text: 'cat', globalBegin: 3.5, globalEnd: 4.0, clipBegin: 3.5, clipEnd: 4.0),
+      ];
+
+      final mapped = mapReadalongSegmentsToBlocks(blocks, segs);
+      final ranges = mapped[0]!;
+      expect(ranges.length, 5);
+      final plain = plainTextFromInlineMarkdown(blocks[0].text);
+      expect(plain.substring(ranges[0].start, ranges[0].end), 'A');
+      expect(plain.substring(ranges[1].start, ranges[1].end), 'cat');
+      expect(plain.substring(ranges[2].start, ranges[2].end), 'a');
+      expect(plain.substring(ranges[3].start, ranges[3].end), 'dog');
+      expect(plain.substring(ranges[4].start, ranges[4].end), 'cat');
+      // Repeated 'a' and 'cat' must point to later occurrences than the first ones.
+      expect(ranges[2].start, greaterThan(ranges[1].end));
+      expect(ranges[4].start, greaterThan(ranges[3].end));
+    });
+
+    testWidgets(
+      'tapping repeated words in ReaderView jumps audio to each word timestamp while preserving highlight taps',
+      (tester) async {
+        tester.view.physicalSize = const Size(900, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+
+        const content = 'cat jump cat';
+        const chapter = Chapter(
+          id: 'ch-reflow-1',
+          bookId: 'b-reflow',
+          chapterIndex: 1,
+          title: 'Chapter 1',
+          content: content,
+        );
+        const manifest = ReadalongManifest(
+          bookId: 'b-reflow',
+          hasReadalong: true,
+          hasMediaOverlays: true,
+          durationSeconds: 6.0,
+          segments: [
+            ReadalongSegment(
+              chapterIndex: 1,
+              fragmentId: 'w1',
+              text: 'cat',
+              clipBegin: 0.0,
+              clipEnd: 2.0,
+              globalBegin: 0.0,
+              globalEnd: 2.0,
+            ),
+            ReadalongSegment(
+              chapterIndex: 1,
+              fragmentId: 'w2',
+              text: 'jump',
+              clipBegin: 2.0,
+              clipEnd: 4.0,
+              globalBegin: 2.0,
+              globalEnd: 4.0,
+            ),
+            ReadalongSegment(
+              chapterIndex: 1,
+              fragmentId: 'w3',
+              text: 'cat',
+              clipBegin: 4.0,
+              clipEnd: 6.0,
+              globalBegin: 4.0,
+              globalEnd: 6.0,
+            ),
+          ],
+        );
+
+        final book = Book(
+          id: 'b-reflow',
+          title: 'Reflow Readalong Book',
+          layout: 'reflowable',
+          hasReadalong: true,
+          durationSeconds: 6.0,
+          spine: const [
+            SpineItem(
+              id: 'ch-reflow-1',
+              bookId: 'b-reflow',
+              chapterIndex: 1,
+              title: 'Chapter 1',
+            ),
+          ],
+          highlights: [
+            Highlight(
+              id: 'hl-jump',
+              bookId: 'b-reflow',
+              chapterId: 'ch-reflow-1',
+              selectedText: 'jump',
+              note: 'Saved note',
+              color: 'pink',
+              startOffset: 4,
+              endOffset: 8,
+              startParagraph: 1,
+              endParagraph: 1,
+              createdAt: DateTime.fromMillisecondsSinceEpoch(0),
+            ),
+          ],
+        );
+
+        final engine = SimulatedAudioPlayerEngine(
+          initialDuration: const Duration(seconds: 6),
+        );
+        final api = _MockReadalongApiService(manifest);
+
+        final container = ProviderContainer(
+          overrides: [
+            sharedPreferencesProvider.overrideWithValue(prefs),
+            apiServiceProvider.overrideWithValue(api),
+            audioPlayerEngineProvider.overrideWithValue(engine),
+            bookDetailProvider('b-reflow').overrideWith(() => _StubBookDetailNotifier(book)),
+          ],
+        );
+        addTearDown(() => container.dispose());
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: AppTheme.buildTheme(ReadingThemeMode.bone),
+              home: const ReaderView(
+                bookId: 'b-reflow',
+                chapterIndex: 1,
+                initialChapter: chapter,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final textFinder = find.text('cat jump cat');
+        expect(textFinder, findsOneWidget);
+        final topLeft = tester.getTopLeft(textFinder);
+        final size = tester.getSize(textFinder);
+
+        RenderParagraph? findParagraph(RenderObject? root) {
+          if (root == null) return null;
+          if (root is RenderParagraph) return root;
+          RenderParagraph? found;
+          root.visitChildren((child) {
+            found ??= findParagraph(child);
+          });
+          return found;
+        }
+
+        final paragraph = findParagraph(tester.renderObject(textFinder))!;
+        Offset centerOf(int start, int end) => paragraph.localToGlobal(
+              paragraph
+                  .getBoxesForSelection(
+                    TextSelection(baseOffset: start, extentOffset: end),
+                  )
+                  .first
+                  .toRect()
+                  .center,
+            );
+
+        // Tap empty whitespace past the end of the line -> does NOT start or seek audio
+        await tester.tapAt(Offset(topLeft.dx + size.width * 0.85, topLeft.dy + size.height * 0.5));
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(container.read(audioPlayerProvider).isPlaying, isFalse);
+        expect(container.read(audioPlayerProvider).position, Duration.zero);
+
+        // Tap second 'cat' (9..12) -> jumps to 4.0s and starts playing
+        await tester.tapAt(centerOf(9, 12));
+        await tester.pump();
+        await tester.pump();
+        expect(container.read(audioPlayerProvider).isPlaying, isTrue);
+        expect(
+          container.read(audioPlayerProvider).position,
+          greaterThanOrEqualTo(const Duration(seconds: 4)),
+        );
+
+        // Advance past double-tap window, then tap first 'cat' (0..3) -> rewinds to 0.0s
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.tapAt(centerOf(0, 3));
+        await tester.pump();
+        await tester.pump();
+        expect(
+          container.read(audioPlayerProvider).position,
+          lessThan(const Duration(seconds: 1)),
+        );
+        expect(find.text('Highlight'), findsNothing);
+
+        // Advance past double-tap window, then tap highlighted word 'jump' (4..8)
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.tapAt(centerOf(4, 8));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text('Highlight'), findsOneWidget);
+        expect(find.text('Saved note'), findsOneWidget);
+        expect(
+          container.read(audioPlayerProvider).position,
+          lessThan(const Duration(seconds: 2)),
+        );
+
+        await container.read(audioPlayerProvider.notifier).stop();
+        await tester.pump();
+      },
+    );
+  });
+}
+
+class _RecordingSimulatedAudioEngine extends SimulatedAudioPlayerEngine {
+  _RecordingSimulatedAudioEngine({
+    super.initialDuration,
+    required this.onSeekRecorded,
+  });
+
+  final void Function(Duration position) onSeekRecorded;
+
+  @override
+  Future<void> seek(Duration position) async {
+    onSeekRecorded(position);
+    await super.seek(position);
+  }
 }

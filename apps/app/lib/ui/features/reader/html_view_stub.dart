@@ -6,6 +6,7 @@ export 'html_view_models.dart';
 bool get requiresNativeMediaCookie => false;
 
 ReadalongFrameHighlight? _lastHighlight;
+final Map<String, OnReadalongClick?> _readalongClickCallbacks = <String, OnReadalongClick?>{};
 
 ReadalongFrameHighlight? get lastReadalongHighlight => _lastHighlight;
 
@@ -18,6 +19,20 @@ String activeFragmentForViewKey(String viewKey) {
 
 void resetHtmlFrameHighlightsForTest() {
   _lastHighlight = null;
+  _readalongClickCallbacks.clear();
+}
+
+void simulateHtmlFrameReadalongClickForTest(
+  String viewKey,
+  String fragmentId, {
+  double? relX,
+  List<String>? candidateFragmentIds,
+}) {
+  _readalongClickCallbacks[viewKey]?.call(
+    fragmentId,
+    relX,
+    candidateFragmentIds,
+  );
 }
 
 Future<void> seedHtmlAuthCookie({
@@ -38,6 +53,7 @@ Widget buildHtmlFrame({
   OnSwipePage? onSwipePage,
   OnPageDimensions? onPageDimensions,
 }) {
+  _readalongClickCallbacks[viewKey] = onReadalongClick;
   return Container(
     key: Key('html-frame-$viewKey'),
     width: width,

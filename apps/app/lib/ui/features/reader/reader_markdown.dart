@@ -6,6 +6,8 @@ import 'package:shelf/ui/state/providers.dart';
 
 import 'dart:math' as math;
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
+import 'package:shelf/data/models/book.dart';
 import 'package:shelf/data/models/highlight.dart';
 
 enum ReaderBlockType {
@@ -484,7 +486,13 @@ List<InlineSpan> buildBlockSpans({
     return parseInlineSpans(block.text, baseStyle, accentColor);
   }
 
-  segments.sort((a, b) => a.start.compareTo(b.start));
+  segments.sort((a, b) {
+    final cmp = a.start.compareTo(b.start);
+    if (cmp != 0) return cmp;
+    final aSynthetic = a.highlight.id == '__readalong_active__' ? 1 : 0;
+    final bSynthetic = b.highlight.id == '__readalong_active__' ? 1 : 0;
+    return aSynthetic.compareTo(bSynthetic);
+  });
 
   final spans = <InlineSpan>[];
   int currentIndex = 0;
@@ -504,6 +512,8 @@ List<InlineSpan> buildBlockSpans({
       final hlColor = seg.highlight.highlightColor.resolve(settings.themeMode);
       final hlStyle = baseStyle.copyWith(backgroundColor: hlColor);
       final innerSpans = parseInlineSpans(chunkText, hlStyle, accentColor);
+      final isInteractiveHighlight =
+          onHighlightTap != null && seg.highlight.id != '__readalong_active__';
 
       for (final s in innerSpans) {
         if (s is TextSpan) {
@@ -511,7 +521,7 @@ List<InlineSpan> buildBlockSpans({
             text: s.text,
             children: s.children,
             style: (s.style ?? hlStyle).copyWith(backgroundColor: hlColor),
-            recognizer: onHighlightTap != null
+            recognizer: isInteractiveHighlight
                 ? (TapGestureRecognizer()..onTap = () => onHighlightTap(seg.highlight))
                 : null,
           ));
@@ -535,6 +545,311 @@ List<InlineSpan> buildBlockSpans({
   return spans;
 }
 
+class ReadalongBlockSpanRange {
+  final int start;
+  final int end;
+  final ReadalongSegment segment;
+
+  const ReadalongBlockSpanRange({
+    required this.start,
+    required this.end,
+    required this.segment,
+  });
+}
+
+/// Converts inline markdown to the exact plain-text UTF-16 code-unit stream
+/// produced by [parseInlineSpans], using `\uFFFC` for footnote [WidgetSpan]s.
+String plainTextFromInlineMarkdown(String text) {
+  final buf = StringBuffer();
+  int lastIndex = 0;
+
+  for (final match in _inlineTokenRegex.allMatches(text)) {
+    if (match.start > lastIndex) {
+      buf.write(text.substring(lastIndex, match.start));
+    }
+    final matchText = match.group(0)!;
+    if (match.group(1) != null) {
+      buf.write('\uFFFC');
+    } else if (match.group(2) != null) {
+      buf.write(matchText.substring(3, matchText.length - 3));
+    } else if (match.group(3) != null) {
+      buf.write(matchText.substring(2, matchText.length - 2));
+    } else if (match.group(4) != null) {
+      buf.write(matchText.substring(1, matchText.length - 1));
+    }
+    lastIndex = match.end;
+  }
+
+  if (lastIndex < text.length) {
+    buf.write(text.substring(lastIndex));
+  }
+  return buf.toString();
+}
+
+final _wordCharRegex = RegExp(r'[\p{L}\p{N}]', unicode: true);
+
+bool _startsWithWordChar(String s) {
+  if (s.isEmpty) return false;
+  return _wordCharRegex.hasMatch(String.fromCharCode(s.runes.first));
+}
+
+bool _endsWithWordChar(String s) {
+  if (s.isEmpty) return false;
+  return _wordCharRegex.hasMatch(String.fromCharCode(s.runes.last));
+}
+
+bool _hasWordCharBefore(String text, int index) {
+  if (index <= 0) return false;
+  var start = index - 1;
+  final unit = text.codeUnitAt(start);
+  if (unit >= 0xDC00 && unit <= 0xDFFF && start > 0) start--;
+  return _wordCharRegex.hasMatch(text.substring(start, index));
+}
+
+bool _hasWordCharAfter(String text, int index) {
+  if (index >= text.length) return false;
+  var end = index + 1;
+  final unit = text.codeUnitAt(index);
+  if (unit >= 0xD800 && unit <= 0xDBFF && end < text.length) end++;
+  return _wordCharRegex.hasMatch(text.substring(index, end));
+}
+
+/// Sequentially maps ordered chapter [ReadalongSegment]s onto plain-text UTF-16
+/// ranges inside each rendered [ReaderBlock], preserving chronological order
+/// for repeated words.
+Map<int, List<ReadalongBlockSpanRange>> mapReadalongSegmentsToBlocks(
+  List<ReaderBlock> blocks,
+  List<ReadalongSegment> chapterSegments,
+) {
+  final result = <int, List<ReadalongBlockSpanRange>>{};
+  if (blocks.isEmpty || chapterSegments.isEmpty) return result;
+
+  final plainTexts = <String>[
+    for (final b in blocks) plainTextFromInlineMarkdown(b.text),
+  ];
+
+  int cursorBlock = 0;
+  int cursorOffset = 0;
+
+  for (final seg in chapterSegments) {
+    final needle = seg.text.trim();
+    if (needle.isEmpty) continue;
+    final tokens = needle
+        .split(RegExp(r'\s+'))
+        .where((t) => t.isNotEmpty)
+        .map(RegExp.escape)
+        .toList();
+    if (tokens.isEmpty) continue;
+
+    final pattern = RegExp(tokens.join(r'\s+'), caseSensitive: false);
+    final startsWord = _startsWithWordChar(needle);
+    final endsWord = _endsWithWordChar(needle);
+
+    bool matched = false;
+    for (int bIdx = cursorBlock; bIdx < plainTexts.length; bIdx++) {
+      final blockText = plainTexts[bIdx];
+      if (blockText.isEmpty) continue;
+      int searchFrom = bIdx == cursorBlock ? cursorOffset : 0;
+      while (searchFrom <= blockText.length) {
+        final m = pattern.firstMatch(blockText.substring(searchFrom));
+        if (m == null) break;
+        final absStart = searchFrom + m.start;
+        final absEnd = searchFrom + m.end;
+        final leftOk = !startsWord || !_hasWordCharBefore(blockText, absStart);
+        final rightOk = !endsWord || !_hasWordCharAfter(blockText, absEnd);
+        if (leftOk && rightOk) {
+          result.putIfAbsent(bIdx, () => <ReadalongBlockSpanRange>[]).add(
+                ReadalongBlockSpanRange(
+                  start: absStart,
+                  end: absEnd,
+                  segment: seg,
+                ),
+              );
+          cursorBlock = bIdx;
+          cursorOffset = absEnd;
+          matched = true;
+          break;
+        }
+        searchFrom = absStart + 1;
+      }
+      if (matched) break;
+    }
+  }
+
+  return result;
+}
+
+List<(int, int)> _highlightPlainRanges(
+  ReaderBlock block,
+  List<Highlight> highlights,
+) {
+  if (highlights.isEmpty || block.text.isEmpty) return const [];
+  final rawSegments = <_HighlightSegment>[];
+  for (final hl in highlights) {
+    int? segStart;
+    int? segEnd;
+
+    if (hl.startOffset != null && hl.endOffset != null && hl.endOffset! > hl.startOffset!) {
+      if (hl.startOffset! < block.endOffset && hl.endOffset! > block.startOffset) {
+        segStart = math.max(0, hl.startOffset! - block.startOffset);
+        segEnd = math.min(block.text.length, hl.endOffset! - block.startOffset);
+      }
+    }
+
+    if (segStart == null || segEnd == null || segStart >= segEnd) {
+      if (hl.selectedText.isNotEmpty) {
+        final idx = block.text.indexOf(hl.selectedText);
+        if (idx != -1) {
+          segStart = idx;
+          segEnd = idx + hl.selectedText.length;
+        } else {
+          final lines = hl.selectedText.split(RegExp(r'\n+'));
+          for (final line in lines) {
+            final trimmedLine = line.trim();
+            if (trimmedLine.isNotEmpty && block.text.contains(trimmedLine)) {
+              final lineIdx = block.text.indexOf(trimmedLine);
+              segStart = lineIdx;
+              segEnd = lineIdx + trimmedLine.length;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (segStart != null && segEnd != null && segStart < segEnd && segStart < block.text.length) {
+      rawSegments.add(_HighlightSegment(
+        start: segStart,
+        end: math.min(block.text.length, segEnd),
+        highlight: hl,
+      ));
+    }
+  }
+  if (rawSegments.isEmpty) return const [];
+  rawSegments.sort((a, b) => a.start.compareTo(b.start));
+
+  final ranges = <(int, int)>[];
+  int currentIndex = 0;
+  int plainOffset = 0;
+  for (final seg in rawSegments) {
+    if (seg.start > currentIndex) {
+      plainOffset += plainTextFromInlineMarkdown(
+        block.text.substring(currentIndex, seg.start),
+      ).length;
+    }
+    final segActualStart = math.max(currentIndex, seg.start);
+    if (segActualStart < seg.end) {
+      final chunkLen = plainTextFromInlineMarkdown(
+        block.text.substring(segActualStart, seg.end),
+      ).length;
+      if (chunkLen > 0) {
+        ranges.add((plainOffset, plainOffset + chunkLen));
+      }
+      plainOffset += chunkLen;
+      currentIndex = seg.end;
+    }
+  }
+  return ranges;
+}
+
+class _ReadalongTappableText extends StatefulWidget {
+  final Widget child;
+  final List<ReadalongBlockSpanRange> readalongSpans;
+  final List<(int, int)> excludedRanges;
+  final void Function(ReadalongSegment segment) onSegmentTap;
+  final bool Function()? hasActiveSelection;
+
+  const _ReadalongTappableText({
+    required this.child,
+    required this.readalongSpans,
+    required this.excludedRanges,
+    required this.onSegmentTap,
+    this.hasActiveSelection,
+  });
+
+  @override
+  State<_ReadalongTappableText> createState() => _ReadalongTappableTextState();
+}
+
+class _ReadalongTappableTextState extends State<_ReadalongTappableText> {
+  int? _downPointer;
+  Offset? _downPos;
+  DateTime? _downAt;
+
+  RenderParagraph? _findRenderParagraph(RenderObject? root) {
+    if (root == null) return null;
+    if (root is RenderParagraph) return root;
+    RenderParagraph? found;
+    root.visitChildren((child) {
+      found ??= _findRenderParagraph(child);
+    });
+    return found;
+  }
+
+  void _handlePointerUp(PointerUpEvent event) {
+    if (_downPointer != event.pointer || _downPos == null || _downAt == null) {
+      return;
+    }
+    final downPos = _downPos!;
+    final downAt = _downAt!;
+    _downPointer = null;
+    _downPos = null;
+    _downAt = null;
+
+    if ((event.position - downPos).distance >= 12.0) return;
+    if (DateTime.now().difference(downAt) >= const Duration(milliseconds: 400)) {
+      return;
+    }
+    if (widget.hasActiveSelection?.call() ?? false) return;
+
+    final paragraph = _findRenderParagraph(context.findRenderObject());
+    if (paragraph == null) return;
+
+    final localOffset = paragraph.globalToLocal(event.position);
+    if (!(Offset.zero & paragraph.size).contains(localOffset)) return;
+
+    for (final (start, end) in widget.excludedRanges) {
+      final boxes = paragraph.getBoxesForSelection(
+        TextSelection(baseOffset: start, extentOffset: end),
+      );
+      if (boxes.any((b) => b.toRect().inflate(2.0).contains(localOffset))) {
+        return;
+      }
+    }
+
+    for (final range in widget.readalongSpans) {
+      final boxes = paragraph.getBoxesForSelection(
+        TextSelection(baseOffset: range.start, extentOffset: range.end),
+      );
+      if (boxes.any((b) => b.toRect().inflate(2.0).contains(localOffset))) {
+        widget.onSegmentTap(range.segment);
+        return;
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (event) {
+        _downPointer = event.pointer;
+        _downPos = event.position;
+        _downAt = DateTime.now();
+      },
+      onPointerCancel: (event) {
+        if (_downPointer == event.pointer) {
+          _downPointer = null;
+          _downPos = null;
+          _downAt = null;
+        }
+      },
+      onPointerUp: _handlePointerUp,
+      child: widget.child,
+    );
+  }
+}
+
 /// Renders a single ReaderBlock widget matching the user's typography settings and theme.
 Widget buildReaderBlockWidget({
   required ReaderBlock block,
@@ -543,6 +858,9 @@ Widget buildReaderBlockWidget({
   List<Highlight> highlights = const [],
   void Function(Highlight hl)? onHighlightTap,
   String? activeReadalongText,
+  List<ReadalongBlockSpanRange> readalongSpans = const [],
+  void Function(ReadalongSegment segment)? onReadalongSegmentTap,
+  bool Function()? hasActiveSelection,
 }) {
   final colors = theme.extension<ShelfdColors>();
   final headingColor = colors?.ink ?? theme.colorScheme.primary;
@@ -565,6 +883,19 @@ Widget buildReaderBlockWidget({
     );
   }
 
+  Widget wrapTappable(Widget richText) {
+    if (readalongSpans.isEmpty || onReadalongSegmentTap == null) {
+      return richText;
+    }
+    return _ReadalongTappableText(
+      readalongSpans: readalongSpans,
+      excludedRanges: _highlightPlainRanges(block, highlights),
+      onSegmentTap: onReadalongSegmentTap,
+      hasActiveSelection: hasActiveSelection,
+      child: richText,
+    );
+  }
+
   switch (block.type) {
     case ReaderBlockType.h1:
       final style = AppTypography.titleSerif(
@@ -574,15 +905,17 @@ Widget buildReaderBlockWidget({
       );
       return Padding(
         padding: const EdgeInsets.only(top: 28, bottom: 14),
-        child: Text.rich(
-          TextSpan(
-            children: buildBlockSpans(
-              block: block,
-              baseStyle: style,
-              accentColor: accentColor,
-              settings: settings,
-              highlights: effectiveHighlights,
-              onHighlightTap: onHighlightTap,
+        child: wrapTappable(
+          Text.rich(
+            TextSpan(
+              children: buildBlockSpans(
+                block: block,
+                baseStyle: style,
+                accentColor: accentColor,
+                settings: settings,
+                highlights: effectiveHighlights,
+                onHighlightTap: onHighlightTap,
+              ),
             ),
           ),
         ),
@@ -596,15 +929,17 @@ Widget buildReaderBlockWidget({
       );
       return Padding(
         padding: const EdgeInsets.only(top: 24, bottom: 12),
-        child: Text.rich(
-          TextSpan(
-            children: buildBlockSpans(
-              block: block,
-              baseStyle: style,
-              accentColor: accentColor,
-              settings: settings,
-              highlights: effectiveHighlights,
-              onHighlightTap: onHighlightTap,
+        child: wrapTappable(
+          Text.rich(
+            TextSpan(
+              children: buildBlockSpans(
+                block: block,
+                baseStyle: style,
+                accentColor: accentColor,
+                settings: settings,
+                highlights: effectiveHighlights,
+                onHighlightTap: onHighlightTap,
+              ),
             ),
           ),
         ),
@@ -618,15 +953,17 @@ Widget buildReaderBlockWidget({
       );
       return Padding(
         padding: const EdgeInsets.only(top: 20, bottom: 10),
-        child: Text.rich(
-          TextSpan(
-            children: buildBlockSpans(
-              block: block,
-              baseStyle: style,
-              accentColor: accentColor,
-              settings: settings,
-              highlights: effectiveHighlights,
-              onHighlightTap: onHighlightTap,
+        child: wrapTappable(
+          Text.rich(
+            TextSpan(
+              children: buildBlockSpans(
+                block: block,
+                baseStyle: style,
+                accentColor: accentColor,
+                settings: settings,
+                highlights: effectiveHighlights,
+                onHighlightTap: onHighlightTap,
+              ),
             ),
           ),
         ),
@@ -640,15 +977,17 @@ Widget buildReaderBlockWidget({
       );
       return Padding(
         padding: const EdgeInsets.only(top: 16, bottom: 8),
-        child: Text.rich(
-          TextSpan(
-            children: buildBlockSpans(
-              block: block,
-              baseStyle: style,
-              accentColor: accentColor,
-              settings: settings,
-              highlights: effectiveHighlights,
-              onHighlightTap: onHighlightTap,
+        child: wrapTappable(
+          Text.rich(
+            TextSpan(
+              children: buildBlockSpans(
+                block: block,
+                baseStyle: style,
+                accentColor: accentColor,
+                settings: settings,
+                highlights: effectiveHighlights,
+                onHighlightTap: onHighlightTap,
+              ),
             ),
           ),
         ),
@@ -687,15 +1026,17 @@ Widget buildReaderBlockWidget({
             ),
           ),
         ),
-        child: Text.rich(
-          TextSpan(
-            children: buildBlockSpans(
-              block: block,
-              baseStyle: quoteStyle,
-              accentColor: accentColor,
-              settings: settings,
-              highlights: effectiveHighlights,
-              onHighlightTap: onHighlightTap,
+        child: wrapTappable(
+          Text.rich(
+            TextSpan(
+              children: buildBlockSpans(
+                block: block,
+                baseStyle: quoteStyle,
+                accentColor: accentColor,
+                settings: settings,
+                highlights: effectiveHighlights,
+                onHighlightTap: onHighlightTap,
+              ),
             ),
           ),
         ),
@@ -710,15 +1051,17 @@ Widget buildReaderBlockWidget({
       );
       return Padding(
         padding: const EdgeInsets.only(bottom: AppTokens.space16),
-        child: Text.rich(
-          TextSpan(
-            children: buildBlockSpans(
-              block: block,
-              baseStyle: bodyStyle,
-              accentColor: accentColor,
-              settings: settings,
-              highlights: effectiveHighlights,
-              onHighlightTap: onHighlightTap,
+        child: wrapTappable(
+          Text.rich(
+            TextSpan(
+              children: buildBlockSpans(
+                block: block,
+                baseStyle: bodyStyle,
+                accentColor: accentColor,
+                settings: settings,
+                highlights: effectiveHighlights,
+                onHighlightTap: onHighlightTap,
+              ),
             ),
           ),
         ),

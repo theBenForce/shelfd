@@ -605,6 +605,10 @@ func RewritePageHTMLWithToken(rawHTML, bookID, chapterHref string, pageWidth, pa
   box-shadow: 0 0 0 2px rgba(255, 212, 0, 0.32);
   transition: background-color 0.12s ease, box-shadow 0.12s ease;
 }
+[data-shelfd-word="true"],
+[data-shelfd-readalong-id] {
+  cursor: pointer;
+}
 </style>
 <script>
 (function() {
@@ -651,6 +655,23 @@ func RewritePageHTMLWithToken(rawHTML, bookID, chapterHref string, pageWidth, pa
     activeElements = [];
   }
 
+  function findElementByFragmentId(fragmentId) {
+    var target = document.getElementById(fragmentId);
+    if (target) return target;
+    try {
+      var esc = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+        ? CSS.escape(fragmentId)
+        : fragmentId.replace(/["\\]/g, '\\$&');
+      target = document.querySelector('[xml\\:id="' + esc + '"]');
+      if (target) return target;
+    } catch (_) {}
+    var all = document.querySelectorAll('[xml\\:id]');
+    for (var i = 0; i < all.length; i++) {
+      if (all[i].getAttribute('xml:id') === fragmentId) return all[i];
+    }
+    return null;
+  }
+
   function applyHighlight(fragmentId, activeClass, playbackActiveClass, playing) {
     var cls = activeClass || '-epub-media-overlay-active';
     var playCls = playbackActiveClass || '-epub-media-overlay-playing';
@@ -665,7 +686,7 @@ func RewritePageHTMLWithToken(rawHTML, bookID, chapterHref string, pageWidth, pa
       }
     }
     if (!fragmentId) return;
-    var target = document.getElementById(fragmentId);
+    var target = findElementByFragmentId(fragmentId);
     if (!target) return;
     addClasses(target, cls);
     target.classList.add('-epub-media-overlay-active');
@@ -735,6 +756,38 @@ func RewritePageHTMLWithToken(rawHTML, bookID, chapterHref string, pageWidth, pa
   }
   window.__shelfdResetScroll = resetScroll;
 
+  function getNodeId(el) {
+    if (!el || el.nodeType !== 1) return '';
+    var raw = el.id || (el.getAttribute ? (el.getAttribute('xml:id') || el.getAttribute('data-shelfd-readalong-id')) : '') || '';
+    return String(raw).trim();
+  }
+
+  function collectCandidateFragmentIds(targetEl, clientX, clientY) {
+    var ids = [];
+    var seen = Object.create(null);
+    function pushAncestors(startEl) {
+      var node = startEl && startEl.nodeType === 1 ? startEl : (startEl ? startEl.parentElement : null);
+      while (node && node !== document.body && node !== document.documentElement) {
+        var id = getNodeId(node);
+        if (id && !seen[id]) {
+          seen[id] = true;
+          ids.push(id);
+        }
+        node = node.parentElement;
+      }
+    }
+    pushAncestors(targetEl);
+    if (typeof document.elementsFromPoint === 'function' && typeof clientX === 'number' && typeof clientY === 'number') {
+      try {
+        var stack = document.elementsFromPoint(clientX, clientY);
+        for (var i = 0; i < stack.length; i++) {
+          pushAncestors(stack[i]);
+        }
+      } catch (_) {}
+    }
+    return ids;
+  }
+
   var touchStartX = 0;
   var touchStartY = 0;
   var touchStartTime = 0;
@@ -758,9 +811,11 @@ func RewritePageHTMLWithToken(rawHTML, bookID, chapterHref string, pageWidth, pa
     if (!touchStartTime || !ev.touches || ev.touches.length !== 1) return;
     var dx = ev.touches[0].clientX - touchStartX;
     var dy = ev.touches[0].clientY - touchStartY;
-    if (Math.abs(dx) > 6 || Math.abs(dy) > 6) {
-      touchMoved = true;
+    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
       if (ev.cancelable) ev.preventDefault();
+    }
+    if (Math.abs(dx) > 12 || Math.abs(dy) > 12) {
+      touchMoved = true;
     }
   }, { passive: false });
 
@@ -770,7 +825,7 @@ func RewritePageHTMLWithToken(rawHTML, bookID, chapterHref string, pageWidth, pa
     var dy = ev.changedTouches[0].clientY - touchStartY;
     var dt = Date.now() - touchStartTime;
     touchStartTime = 0;
-    if (touchMoved || Math.abs(dx) > 12 || Math.abs(dy) > 12) {
+    if (touchMoved || Math.abs(dx) > 16 || Math.abs(dy) > 16) {
       lastDragAt = Date.now();
     }
     touchMoved = false;
@@ -805,22 +860,19 @@ func RewritePageHTMLWithToken(rawHTML, bookID, chapterHref string, pageWidth, pa
     var vw = window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 0) || 1;
     var relX = Math.max(0, Math.min(1, ev.clientX / vw));
 
-    var node = targetEl;
+    var candidateIds = collectCandidateFragmentIds(targetEl, ev.clientX, ev.clientY);
     var sentReadalong = false;
-    while (node && node !== document.body && node !== document.documentElement) {
-      if (node.id) {
-        var clickPayload = {
-          type: 'shelfd:readalong-click',
-          bookId: currentBookId,
-          chapterHref: currentChapterHref,
-          fragmentId: node.id,
-          relX: relX
-        };
-        postMessageEverywhere(clickPayload);
-        sentReadalong = true;
-        break;
-      }
-      node = node.parentElement;
+    if (candidateIds.length > 0) {
+      var clickPayload = {
+        type: 'shelfd:readalong-click',
+        bookId: currentBookId,
+        chapterHref: currentChapterHref,
+        fragmentId: candidateIds[0],
+        fragmentIds: candidateIds,
+        relX: relX
+      };
+      postMessageEverywhere(clickPayload);
+      sentReadalong = true;
     }
 
     if (!sentReadalong && !isInteractive && sel.length === 0) {

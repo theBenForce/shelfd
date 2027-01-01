@@ -1,6 +1,8 @@
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
@@ -13,6 +15,12 @@ export 'html_view_models.dart';
 const int _maxLiveWebViewControllers = 2;
 final LinkedHashMap<String, _ManagedWebViewEntry> _liveControllers =
     LinkedHashMap<String, _ManagedWebViewEntry>();
+
+@visibleForTesting
+final Set<Factory<OneSequenceGestureRecognizer>> webViewGestureRecognizers =
+    <Factory<OneSequenceGestureRecognizer>>{
+  Factory<EagerGestureRecognizer>(EagerGestureRecognizer.new),
+};
 
 ReadalongFrameHighlight? _lastHighlight;
 
@@ -50,6 +58,28 @@ String activeFragmentForViewKey(String viewKey) {
 void resetHtmlFrameHighlightsForTest() {
   _lastHighlight = null;
   stub.resetHtmlFrameHighlightsForTest();
+}
+
+void simulateHtmlFrameReadalongClickForTest(
+  String viewKey,
+  String fragmentId, {
+  double? relX,
+  List<String>? candidateFragmentIds,
+}) {
+  if (shouldUseHtmlViewStubForCurrentEnvironment()) {
+    stub.simulateHtmlFrameReadalongClickForTest(
+      viewKey,
+      fragmentId,
+      relX: relX,
+      candidateFragmentIds: candidateFragmentIds,
+    );
+    return;
+  }
+  _liveControllers[viewKey]?.onReadalongClick?.call(
+    fragmentId,
+    relX,
+    candidateFragmentIds,
+  );
 }
 
 Future<void> seedHtmlAuthCookie({
@@ -266,7 +296,7 @@ String buildViewportFitScript(double targetWidth, double targetHeight) {
         if (!slSt || !ev.touches || ev.touches.length !== 1) return;
         var dx = ev.touches[0].clientX - slSx;
         var dy = ev.touches[0].clientY - slSy;
-        if (Math.abs(dx) > 6 || Math.abs(dy) > 6) {
+        if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
           if (ev.cancelable) ev.preventDefault();
         }
       }, { passive: false });
@@ -293,6 +323,36 @@ String buildViewportFitScript(double targetWidth, double targetHeight) {
         try { window.ShelfdBridge.postMessage(JSON.stringify(payload)); } catch (_) {}
       }
     };
+    var getNodeId = function(el) {
+      if (!el || el.nodeType !== 1) return '';
+      var raw = el.id || (el.getAttribute ? (el.getAttribute('xml:id') || el.getAttribute('data-shelfd-readalong-id')) : '') || '';
+      return String(raw).trim();
+    };
+    var collectCandidateIds = function(targetEl, clientX, clientY) {
+      var ids = [];
+      var seen = Object.create(null);
+      var pushAncestors = function(startEl) {
+        var node = startEl && startEl.nodeType === 1 ? startEl : (startEl ? startEl.parentElement : null);
+        while (node && node !== document.body && node !== document.documentElement) {
+          var id = getNodeId(node);
+          if (id && !seen[id]) {
+            seen[id] = true;
+            ids.push(id);
+          }
+          node = node.parentElement;
+        }
+      };
+      pushAncestors(targetEl);
+      if (typeof document.elementsFromPoint === 'function' && typeof clientX === 'number' && typeof clientY === 'number') {
+        try {
+          var stack = document.elementsFromPoint(clientX, clientY);
+          for (var i = 0; i < stack.length; i++) {
+            pushAncestors(stack[i]);
+          }
+        } catch (_) {}
+      }
+      return ids;
+    };
     document.addEventListener('touchstart', function(ev) {
       if (!ev.touches || ev.touches.length !== 1) return;
       sx = ev.touches[0].clientX;
@@ -308,9 +368,11 @@ String buildViewportFitScript(double targetWidth, double targetHeight) {
       if (!st || !ev.touches || ev.touches.length !== 1) return;
       var dx = ev.touches[0].clientX - sx;
       var dy = ev.touches[0].clientY - sy;
-      if (Math.abs(dx) > 6 || Math.abs(dy) > 6) {
-        touchMoved = true;
+      if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
         if (ev.cancelable) ev.preventDefault();
+      }
+      if (Math.abs(dx) > 12 || Math.abs(dy) > 12) {
+        touchMoved = true;
       }
     }, { passive: false });
     document.addEventListener('touchend', function(ev) {
@@ -319,7 +381,7 @@ String buildViewportFitScript(double targetWidth, double targetHeight) {
       var dy = ev.changedTouches[0].clientY - sy;
       var dt = Date.now() - st;
       st = 0;
-      if (touchMoved || Math.abs(dx) > 12 || Math.abs(dy) > 12) {
+      if (touchMoved || Math.abs(dx) > 16 || Math.abs(dy) > 16) {
         lastDrag = Date.now();
       }
       touchMoved = false;
@@ -335,11 +397,21 @@ String buildViewportFitScript(double targetWidth, double targetHeight) {
     document.addEventListener('click', function(ev) {
       if (Date.now() - lastSwipe < 350 || Date.now() - lastDrag < 350) return;
       var sel = window.getSelection ? String(window.getSelection()).trim() : '';
-      if (sel.length > 0) return;
       var el = ev.target && ev.target.nodeType === 1 ? ev.target : (ev.target ? ev.target.parentElement : null);
-      if (el && el.closest && el.closest('a, button, input, select, textarea, audio, video, [data-shelfd-readalong-id]')) return;
       var vw = window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 0) || 1;
       var relX = Math.max(0, Math.min(1, ev.clientX / vw));
+      var candidateIds = collectCandidateIds(el, ev.clientX, ev.clientY);
+      if (candidateIds.length > 0) {
+        postBridge({
+          type: 'shelfd:readalong-click',
+          fragmentId: candidateIds[0],
+          fragmentIds: candidateIds,
+          relX: relX
+        });
+        return;
+      }
+      if (sel.length > 0) return;
+      if (el && el.closest && el.closest('a, button, input, select, textarea, audio, video, [data-shelfd-readalong-id]')) return;
       postBridge({ type: 'shelfd:page-tap', relX: relX });
     }, true);
   }
@@ -610,10 +682,26 @@ class _NativeEpubWebViewFrameState extends State<_NativeEpubWebViewFrame> {
           final type = decoded['type']?.toString() ?? '';
           final relX = (decoded['relX'] as num?)?.toDouble();
           if (type == 'shelfd:readalong-click') {
-            final fragmentId = decoded['fragmentId']?.toString() ?? '';
+            final candidateIds = <String>[];
+            final seenIds = <String>{};
+            void addId(String raw) {
+              final trimmed = raw.trim();
+              if (trimmed.isNotEmpty && seenIds.add(trimmed)) {
+                candidateIds.add(trimmed);
+              }
+            }
+            final rawFrag = decoded['fragmentId'];
+            if (rawFrag != null) addId(rawFrag.toString());
+            final rawIds = decoded['fragmentIds'];
+            if (rawIds is List) {
+              for (final item in rawIds) {
+                if (item != null) addId(item.toString());
+              }
+            }
+            final primaryId = candidateIds.isNotEmpty ? candidateIds.first : '';
             final cb = created.onReadalongClick;
-            if (cb != null && fragmentId.isNotEmpty) {
-              cb(fragmentId, relX);
+            if (cb != null && primaryId.isNotEmpty) {
+              cb(primaryId, relX, candidateIds);
             } else if (relX != null && created.onPageTap != null) {
               created.onPageTap!(relX);
             } else {
@@ -697,6 +785,9 @@ class _NativeEpubWebViewFrameState extends State<_NativeEpubWebViewFrame> {
 
   @override
   Widget build(BuildContext context) {
-    return WebViewWidget(controller: _entry.controller);
+    return WebViewWidget(
+      controller: _entry.controller,
+      gestureRecognizers: webViewGestureRecognizers,
+    );
   }
 }
