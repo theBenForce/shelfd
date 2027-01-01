@@ -3,8 +3,14 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
-import 'package:shelf/data/models/highlight.dart';
-import 'package:shelf/data/services/api_service.dart';
+import 'package:shelf/data/api/activity_api.dart';
+import 'package:shelf/data/api/auth_api.dart';
+import 'package:shelf/data/api/catalog_api.dart';
+import 'package:shelf/data/api/reader_api.dart';
+import 'package:shelf/data/api/upload_api.dart';
+import 'package:shelf/data/http/shelfd_http_client.dart';
+import 'package:shelf/domain/annotations.dart';
+import 'package:shelf/platform/files/book_file_picker.dart';
 
 File _resolveShelfdBinary() {
   final candidates = [
@@ -35,7 +41,6 @@ Uint8List _buildMinimalPdf({
 }) {
   final objects = <String>[];
   final pageObjIds = <int>[];
-  // 1: Catalog, 2: Pages, 3: Font, 4: Info, then per-page (Page + Content)
   final numPages = pageTexts.isEmpty ? 1 : pageTexts.length;
   for (int i = 0; i < numPages; i++) {
     pageObjIds.add(5 + i * 2);
@@ -91,18 +96,17 @@ Uint8List _buildMinimalPdf({
   return out.takeBytes();
 }
 
-Future<Map<String, dynamic>> _waitForBookByTitle(
-  ApiService api,
+Future<String> _waitForBookIdByTitle(
+  CatalogApi catalogApi,
   String title, {
   Duration timeout = const Duration(seconds: 30),
 }) async {
   final deadline = DateTime.now().add(timeout);
   while (DateTime.now().isBefore(deadline)) {
-    final books = await api.getBooks(perPage: 100, search: title);
-    for (final b in books) {
+    final res = await catalogApi.listBooks(perPage: 100, search: title);
+    for (final b in res.books) {
       if (b.title.toLowerCase() == title.toLowerCase()) {
-        final full = await api.getBook(b.id);
-        return full.toJson();
+        return b.id;
       }
     }
     await Future<void>.delayed(const Duration(milliseconds: 250));
@@ -203,18 +207,27 @@ void main() {
     }
   });
 
-  test('PDF end-to-end: streaming 202 commit, scanned PDF 422->200 markdown, 206 byte-range + ETag, progress sync, highlights, and ULID stability',
+  test(
+      'PDF end-to-end: streaming 202 commit, scanned PDF 422->200 markdown, 206 byte-range + ETag, progress sync, highlights, and ULID stability',
       () async {
     final rawClient = http.Client();
     addTearDown(rawClient.close);
 
-    final api = ApiService(baseUrl: liveBaseUrl, client: rawClient);
-    final loginRes = await api.loginWithDevice(
-      adminUsername,
-      adminPassword,
+    final anonHttp = ShelfdHttpClient(baseUrl: liveBaseUrl, client: rawClient);
+    final loginRes = await AuthApi(anonHttp).login(
+      username: adminUsername,
+      password: adminPassword,
       deviceName: 'PDF Live E2E',
     );
-    api.updateConnection(newToken: loginRes.token);
+    final authHttp = ShelfdHttpClient(
+      baseUrl: liveBaseUrl,
+      token: loginRes.token,
+      client: rawClient,
+    );
+    final catalogApi = CatalogApi(authHttp);
+    final readerApi = ReaderApi(authHttp);
+    final uploadApi = UploadApi(authHttp);
+    final activityApi = ActivityApi(authHttp);
 
     // 1. Streaming stage + 202 Accepted async commit of a multi-page digital PDF
     final digitalBytes = _buildMinimalPdf(
@@ -225,27 +238,32 @@ void main() {
         'Chapter 2 Byte range requests and normalized highlight coordinates.',
       ],
     );
-    final stagedDigital = await api.stageUploadBookStream(
-      filename: 'live-digital-spec.pdf',
-      openRead: () => Stream.fromIterable([
-        digitalBytes.sublist(0, digitalBytes.length ~/ 2),
-        digitalBytes.sublist(digitalBytes.length ~/ 2),
-      ]),
-      length: () async => digitalBytes.length,
+    final stagedDigital = await uploadApi.stageUpload(
+      PickedBookFile(
+        name: 'live-digital-spec.pdf',
+        openRead: () => Stream.fromIterable([
+          digitalBytes.sublist(0, digitalBytes.length ~/ 2),
+          digitalBytes.sublist(digitalBytes.length ~/ 2),
+        ]),
+        length: () async => digitalBytes.length,
+      ),
+      client: rawClient,
     );
     expect(stagedDigital.metadata.bookType, 'pdf');
 
-    final commitRes = await api.commitUploadJob(
+    final commitRes = await uploadApi.commitJob(
       stagedDigital.jobId,
       stagedDigital.metadata.copyWith(
         title: 'Live Digital Spec',
         authors: const ['Ada Lovelace'],
       ),
     );
-    expect(commitRes, isNull); // HTTP 202 Accepted
+    expect(commitRes.queuedAsync, isTrue);
+    expect(commitRes.book, isNull);
 
-    final digitalBookJson = await _waitForBookByTitle(api, 'Live Digital Spec');
-    final digitalBook = await api.getBook(digitalBookJson['id'] as String);
+    final digitalBookId =
+        await _waitForBookIdByTitle(catalogApi, 'Live Digital Spec');
+    final digitalBook = await catalogApi.getBook(digitalBookId);
     expect(digitalBook.isStandalonePdf, isTrue);
     expect(digitalBook.hasPdf, isTrue);
     expect(digitalBook.primaryPdfFile, isNotNull);
@@ -263,7 +281,7 @@ void main() {
 
     // 3. Verify HEAD and 206 Partial Content byte-range streaming + quoted ETag + CORS headers
     final streamUrl = Uri.parse(
-      api.getBookFileStreamUrl(digitalBook.id, pdfFileId, includeQueryToken: false),
+      readerApi.buildAudioStreamUrl(digitalBook.id, fileId: pdfFileId),
     );
     final headReq = http.Request('HEAD', streamUrl)
       ..headers['Authorization'] = 'Bearer ${loginRes.token}'
@@ -289,7 +307,7 @@ void main() {
     );
 
     // 4. Cross-device (book_id, user_id, format) progress sync & normalized PDF highlight
-    final savedPdfProg = await api.saveReadingProgress(
+    final savedPdfProg = await readerApi.saveReadingProgress(
       digitalBook.id,
       format: 'pdf',
       fileId: pdfFileId,
@@ -299,7 +317,7 @@ void main() {
     );
     expect(savedPdfProg.pageNumber, 2);
 
-    final savedEpubProg = await api.saveReadingProgress(
+    final savedEpubProg = await readerApi.saveReadingProgress(
       digitalBook.id,
       format: 'epub',
       chapterIndex: 1,
@@ -308,15 +326,15 @@ void main() {
     expect(savedEpubProg.progress, closeTo(0.25, 1e-6));
 
     final fetchedPdfProg =
-        await api.getReadingProgress(digitalBook.id, format: 'pdf');
-    expect(fetchedPdfProg.pageNumber, 2);
+        await readerApi.getReadingProgress(digitalBook.id, format: 'pdf');
+    expect(fetchedPdfProg?.pageNumber, 2);
 
     final hlLocation = const PdfHighlightLocation(
       v: 1,
       page: 2,
       rects: [PdfHighlightRect(left: 0.1, bottom: 0.7, right: 0.8, top: 0.75)],
     ).toJsonString();
-    final createdHl = await api.createHighlight(
+    final createdHl = await readerApi.createHighlight(
       digitalBook.id,
       selectedText: 'normalized highlight coordinates',
       color: 'yellow',
@@ -330,9 +348,9 @@ void main() {
     expect(createdHl.pageNumber, 2);
 
     // Repeat library scan must preserve book_files ULID and highlights
-    await api.triggerLibraryScan();
+    await activityApi.triggerLibraryScan();
     await Future<void>.delayed(const Duration(seconds: 1));
-    final rescannedBook = await api.getBook(digitalBook.id);
+    final rescannedBook = await catalogApi.getBook(digitalBook.id);
     expect(rescannedBook.primaryPdfFile?.id, pdfFileId);
     expect(rescannedBook.highlights.any((h) => h.id == createdHl.id), isTrue);
 
@@ -343,24 +361,25 @@ void main() {
       author: 'Grace Hopper',
       pageTexts: [''],
     );
-    final stagedScanned = await api.stageUploadBook(
-      filename: 'live-scanned-artbook.pdf',
-      bytes: scannedBytes,
-    );
-    expect(
-      await api.commitUploadJob(
-        stagedScanned.jobId,
-        stagedScanned.metadata.copyWith(
-          title: 'Live Scanned Artbook',
-          authors: const ['Grace Hopper'],
-        ),
+    final stagedScanned = await uploadApi.stageUpload(
+      PickedBookFile(
+        name: 'live-scanned-artbook.pdf',
+        bytes: scannedBytes,
       ),
-      isNull,
+      client: rawClient,
     );
+    final scannedCommit = await uploadApi.commitJob(
+      stagedScanned.jobId,
+      stagedScanned.metadata.copyWith(
+        title: 'Live Scanned Artbook',
+        authors: const ['Grace Hopper'],
+      ),
+    );
+    expect(scannedCommit.queuedAsync, isTrue);
 
-    final scannedBookJson =
-        await _waitForBookByTitle(api, 'Live Scanned Artbook');
-    final scannedBook = await api.getBook(scannedBookJson['id'] as String);
+    final scannedBookId =
+        await _waitForBookIdByTitle(catalogApi, 'Live Scanned Artbook');
+    final scannedBook = await catalogApi.getBook(scannedBookId);
     expect(scannedBook.textLayerStatus, 'none');
 
     // Empty Markdown export rejects with 422 pdf_no_text_layer
@@ -372,7 +391,7 @@ void main() {
     expect(emptyMdResp.body, contains('pdf_no_text_layer'));
 
     // Adding a user highlight note enables 200 Markdown export
-    await api.createHighlight(
+    await readerApi.createHighlight(
       scannedBook.id,
       selectedText: 'Plate 1',
       color: 'blue',

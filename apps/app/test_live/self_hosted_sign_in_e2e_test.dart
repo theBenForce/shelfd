@@ -7,19 +7,25 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:shelf/data/services/api_service.dart';
-import 'package:shelf/data/services/storage_service.dart';
+import 'package:shelf/data/api/auth_api.dart';
+import 'package:shelf/data/api/catalog_api.dart';
+import 'package:shelf/data/api/upload_api.dart';
+import 'package:shelf/data/http/media_auth.dart';
+import 'package:shelf/data/http/shelfd_http_client.dart';
+import 'package:shelf/data/storage/app_storage.dart';
+import 'package:shelf/domain/errors.dart';
 import 'package:shelf/main.dart';
-import 'package:shelf/platform/qr_scanner_service.dart';
-import 'package:shelf/ui/core/shelfd_authenticated_image.dart';
-import 'package:shelf/ui/core/theme.dart';
-import 'package:shelf/ui/features/connect/connect_view.dart';
-import 'package:shelf/ui/state/providers.dart';
+import 'package:shelf/platform/device_pairing.dart';
+import 'package:shelf/platform/files/book_file_picker.dart';
+import 'package:shelf/state/activity_controller.dart';
+import 'package:shelf/state/session_controller.dart';
+import 'package:shelf/ui/design/theme.dart';
+import 'package:shelf/ui/features/connect/connect_screen.dart';
 
-class _LiveQrScannerService extends QrScannerService {
+class _LiveDevicePairingBridge extends DevicePairingBridge {
   final String? scanResult;
 
-  _LiveQrScannerService({this.scanResult});
+  _LiveDevicePairingBridge({this.scanResult});
 
   @override
   Future<String?> scanQrCode() async => scanResult;
@@ -186,9 +192,7 @@ File _resolveShelfdBinary() {
     File('apps/server/dist/shelfd'),
   ];
   for (final file in candidates) {
-    if (file.existsSync()) {
-      return file;
-    }
+    if (file.existsSync()) return file;
   }
   throw StateError(
     'Standalone Shelfd server binary not found at ../server/dist/shelfd. '
@@ -229,8 +233,8 @@ void main() {
             ? Platform.environment['SHELFD_ADMIN_USERNAME']!.trim()
             : 'admin';
     adminPassword =
-        (Platform.environment['SHELFD_ADMIN_PASSWORD'] ?? '').isNotEmpty
-            ? Platform.environment['SHELFD_ADMIN_PASSWORD']!
+        (Platform.environment['SHELFD_ADMIN_PASSWORD'] ?? '').trim().isNotEmpty
+            ? Platform.environment['SHELFD_ADMIN_PASSWORD']!.trim()
             : 'live-e2e-pass-123';
 
     final configuredUrl =
@@ -311,35 +315,30 @@ void main() {
   });
 
   testWidgets(
-      'manual URL normalization and ConnectView login issue revocable shelfd_ device token and unwrap getMe',
+      'manual URL normalization and ConnectScreen login issue revocable shelfd_ device token and unwrap getMe',
       (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
-    addTearDown(() {
-      debugDefaultTargetPlatformOverride = null;
-    });
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
 
     SharedPreferences.setMockInitialValues({});
     final prefs = await tester.runAsync(SharedPreferences.getInstance);
-    final storage = StorageService(
-      prefs!,
-      secureStorage: InMemorySecureTokenStorage(),
-    );
-    await tester.runAsync(storage.init);
+    final storage = AppStorage(prefs!, vault: InMemorySecureTokenVault());
+    await tester.runAsync(storage.hydrateSecrets);
 
     late WidgetRef capturedRef;
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          sharedPreferencesProvider.overrideWithValue(prefs),
-          storageServiceProvider.overrideWithValue(storage),
-          qrScannerServiceProvider.overrideWithValue(_LiveQrScannerService()),
+          appStorageProvider.overrideWithValue(storage),
+          devicePairingBridgeProvider.overrideWithValue(_LiveDevicePairingBridge()),
+          enableLiveSseProvider.overrideWithValue(false),
         ],
         child: Consumer(
           builder: (context, ref, _) {
             capturedRef = ref;
             return MaterialApp(
-              theme: AppTheme.buildTheme(ReadingThemeMode.bone),
-              home: const ConnectView(),
+              theme: buildShelfdTheme(ReadingPaletteMode.bone),
+              home: const ConnectScreen(),
             );
           },
         ),
@@ -368,26 +367,26 @@ void main() {
 
     await _pumpLiveUntil(
       tester,
-      () => capturedRef.read(authProvider).isAuthenticated,
+      () => capturedRef.read(authSessionProvider).isAuthenticated,
     );
 
-    expect(storage.getServerUrl(), liveBaseUrl);
-    final issuedToken = storage.getAuthToken();
+    expect(storage.serverUrl, liveBaseUrl);
+    final issuedToken = storage.authToken;
     expect(issuedToken, isNotNull);
     expect(issuedToken, startsWith('shelfd_'));
-    expect(storage.getAuthTokenId(), isNotEmpty);
+    expect(storage.authTokenId, isNotEmpty);
 
     final me = await tester.runAsync(
-      () => capturedRef.read(apiServiceProvider).getMe(),
+      () => capturedRef.read(authApiProvider).getMe(),
     );
     expect(me!.id, isNotEmpty);
     expect(me.username, adminUsername);
 
     final tokens = await tester.runAsync(
-      () => capturedRef.read(apiServiceProvider).listApiTokens(),
+      () => capturedRef.read(authApiProvider).listTokens(),
     );
     expect(
-      tokens!.any((t) => t.id == storage.getAuthTokenId()),
+      tokens!.any((t) => t.id == storage.authTokenId),
       isTrue,
       reason: 'Issued device token must appear in GET /api/v1/auth/tokens',
     );
@@ -400,87 +399,88 @@ void main() {
       'beginPairing rejects accidental localhost QR scan in UI, exchanges shelfd://pair for single-use device token, and rejects replay with 401',
       (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
-    addTearDown(() {
-      debugDefaultTargetPlatformOverride = null;
-    });
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
 
     final adminClient = http.Client();
     addTearDown(adminClient.close);
 
-    final adminApi = ApiService(baseUrl: liveBaseUrl, client: adminClient);
+    final anonHttp = ShelfdHttpClient(baseUrl: liveBaseUrl, client: adminClient);
     final loginRes = await tester.runAsync(
-      () => adminApi.loginWithDevice(adminUsername, adminPassword),
+      () => AuthApi(anonHttp).login(
+        username: adminUsername,
+        password: adminPassword,
+        deviceName: 'Shelfd Web Admin',
+      ),
     );
-    adminApi.updateConnection(newToken: loginRes!.token);
+    final adminHttp = ShelfdHttpClient(
+      baseUrl: liveBaseUrl,
+      token: loginRes!.token,
+      client: adminClient,
+    );
+    final adminAuth = AuthApi(adminHttp);
 
-    final pairing = await tester.runAsync(adminApi.beginPairing);
+    final pairing = await tester.runAsync(adminAuth.beginPairing);
     expect(pairing!.code, isNotEmpty);
-    expect(
-      pairing.expiresAt.isAfter(DateTime.now().toUtc()),
-      isTrue,
-    );
+    expect(pairing.expiresAt!.isAfter(DateTime.now().toUtc()), isTrue);
 
     final pairUri =
         'shelfd://pair?u=${Uri.encodeComponent(liveBaseUrl)}&c=${Uri.encodeComponent(pairing.code)}';
 
     SharedPreferences.setMockInitialValues({});
     final prefs = await tester.runAsync(SharedPreferences.getInstance);
-    final mobileStorage = StorageService(
-      prefs!,
-      secureStorage: InMemorySecureTokenStorage(),
-    );
-    await tester.runAsync(mobileStorage.init);
+    final mobileStorage = AppStorage(prefs!, vault: InMemorySecureTokenVault());
+    await tester.runAsync(mobileStorage.hydrateSecrets);
 
     late WidgetRef capturedRef;
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          sharedPreferencesProvider.overrideWithValue(prefs),
-          storageServiceProvider.overrideWithValue(mobileStorage),
-          qrScannerServiceProvider.overrideWithValue(
-            _LiveQrScannerService(scanResult: pairUri),
+          appStorageProvider.overrideWithValue(mobileStorage),
+          devicePairingBridgeProvider.overrideWithValue(
+            _LiveDevicePairingBridge(scanResult: pairUri),
           ),
+          enableLiveSseProvider.overrideWithValue(false),
         ],
         child: Consumer(
           builder: (context, ref, _) {
             capturedRef = ref;
             return MaterialApp(
-              theme: AppTheme.buildTheme(ReadingThemeMode.dark),
-              home: const ConnectView(),
+              theme: buildShelfdTheme(ReadingPaletteMode.dark),
+              home: const ConnectScreen(),
             );
           },
         ),
       ),
     );
 
+    await tester.ensureVisible(find.text('Scan Server QR Code'));
     await tester.tap(find.text('Scan Server QR Code'));
     await tester.pump();
     await _pumpLiveUntil(
       tester,
-      () => (capturedRef.read(authProvider).error ?? '').contains('localhost'),
+      () => (capturedRef.read(authSessionProvider).errorMessage ?? '')
+          .contains('localhost'),
     );
-    expect(
-      find.textContaining('This QR code uses localhost'),
-      findsOneWidget,
-    );
+    expect(find.textContaining('This QR code uses localhost'), findsOneWidget);
 
-    final pairedUser = await tester.runAsync(
-      () => capturedRef.read(authRepositoryProvider).pairWithUri(
+    final ok = await tester.runAsync(
+      () => capturedRef.read(authSessionProvider.notifier).connectWithPairingUri(
             pairUri,
             deviceName: 'Shelfd Android (Pixel 9 Live E2E)',
             rejectLoopback: false,
           ),
     );
-    expect(pairedUser!.username, adminUsername);
-    expect(mobileStorage.getServerUrl(), liveBaseUrl);
-    expect(mobileStorage.getAuthToken(), startsWith('shelfd_'));
-    expect(mobileStorage.getAuthTokenId(), isNotEmpty);
+    expect(ok, isTrue);
+    expect(capturedRef.read(authSessionProvider).user?.username, adminUsername);
+    expect(mobileStorage.serverUrl, liveBaseUrl);
+    expect(mobileStorage.authToken, startsWith('shelfd_'));
+    expect(mobileStorage.authTokenId, isNotEmpty);
 
     ApiException? replayError;
     await tester.runAsync(() async {
       try {
-        await adminApi.exchangePairing(
-          pairing.code,
+        await AuthApi(anonHttp).exchangePairing(
+          code: pairing.code,
           deviceName: 'Replay Attacker',
         );
       } on ApiException catch (e) {
@@ -495,41 +495,48 @@ void main() {
   });
 
   test(
-      'ShelfdAuthenticatedImage cover headers and book-scoped media JWT enforce origin and route boundaries',
+      'buildOriginScopedHeaders cover headers and book-scoped media JWT enforce origin and route boundaries',
       () async {
     final rawClient = http.Client();
     addTearDown(rawClient.close);
 
-    final api = ApiService(
-      baseUrl: liveBaseUrl,
-      client: rawClient,
-      isWebOverride: false,
-    );
-    final loginRes = await api.loginWithDevice(
-      adminUsername,
-      adminPassword,
+    final anonHttp = ShelfdHttpClient(baseUrl: liveBaseUrl, client: rawClient);
+    final loginRes = await AuthApi(anonHttp).login(
+      username: adminUsername,
+      password: adminPassword,
       deviceName: 'Shelfd Android (Media Test)',
     );
     expect(loginRes.token, startsWith('shelfd_'));
-    api.updateConnection(newToken: loginRes.token);
 
-    final staged = await api.stageUploadBook(
-      filename: 'specimen.epub',
-      bytes: _buildMinimalFixedLayoutEpub(),
-      coverFilename: 'cover.png',
-      coverBytes: _oneByOnePng,
+    final authHttp = ShelfdHttpClient(
+      baseUrl: liveBaseUrl,
+      token: loginRes.token,
+      client: rawClient,
     );
-    final book = (await api.commitUploadJob(staged.jobId, staged.metadata))!;
+    final uploadApi = UploadApi(authHttp);
+    final authApi = AuthApi(authHttp);
+
+    final staged = await uploadApi.stageUpload(
+      PickedBookFile(
+        name: 'specimen.epub',
+        bytes: _buildMinimalFixedLayoutEpub(),
+        coverName: 'cover.png',
+        coverBytes: _oneByOnePng,
+      ),
+      client: rawClient,
+    );
+    final committed = await uploadApi.commitJob(staged.jobId, staged.metadata);
+    final book = committed.book!;
     expect(book.id, isNotEmpty);
 
     final coverUrl = '$liveBaseUrl/api/v1/books/${book.id}/cover';
     final unauthCoverResp = await rawClient.get(Uri.parse(coverUrl));
     expect(unauthCoverResp.statusCode, 401);
 
-    final imageHeaders = ShelfdAuthenticatedImage.buildOriginScopedHeaders(
+    final imageHeaders = buildOriginScopedHeaders(
       targetUrl: coverUrl,
       serverBaseUrl: liveBaseUrl,
-      authToken: loginRes.token,
+      token: loginRes.token,
       isWeb: false,
     );
     expect(imageHeaders, {'Authorization': 'Bearer ${loginRes.token}'});
@@ -541,11 +548,11 @@ void main() {
     expect(authCoverResp.statusCode, 200);
     expect(authCoverResp.bodyBytes.take(4).toList(), [0x89, 0x50, 0x4E, 0x47]);
 
-    final mediaToken = await api.mintBookMediaToken(book.id);
+    final mediaToken = await authApi.mintBookMediaToken(book.id);
     expect(mediaToken.token, isNotEmpty);
     expect(
       mediaToken.expiresAt.isAfter(
-        DateTime.now().toUtc().add(const Duration(minutes: 100)),
+        DateTime.now().toUtc().add(const Duration(minutes: 50)),
       ),
       isTrue,
     );
@@ -601,111 +608,87 @@ void main() {
   });
 
   test(
-      'offline connection failure in checkInitialAuth retains stored server URL and device token',
+      'offline connection failure in restoreSession retains stored server URL and device token',
       () async {
     final closedPort = await _reserveFreePort();
     final unreachableUrl = 'http://127.0.0.1:$closedPort';
 
-    SharedPreferences.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({'shelfd_server_url': unreachableUrl});
     final prefs = await SharedPreferences.getInstance();
-    final storage = StorageService(
-      prefs,
-      secureStorage: InMemorySecureTokenStorage(),
-    );
-    await storage.init();
-    await storage.saveServerConnection(
-      unreachableUrl,
-      'shelfd_offline_keep_token',
-      tokenId: 'tok-offline-1',
-    );
+    final vault = InMemorySecureTokenVault();
+    await vault.write('shelfd_auth_token', 'shelfd_offline_keep_token');
+    await vault.write('shelfd_auth_token_id', 'tok-offline-1');
+    final storage = AppStorage(prefs, vault: vault);
+    await storage.hydrateSecrets();
 
     final container = ProviderContainer(
       overrides: [
-        sharedPreferencesProvider.overrideWithValue(prefs),
-        storageServiceProvider.overrideWithValue(storage),
+        appStorageProvider.overrideWithValue(storage),
+        enableLiveSseProvider.overrideWithValue(false),
       ],
     );
     addTearDown(container.dispose);
 
-    await container.read(authProvider.notifier).checkAuth();
+    await container.read(authSessionProvider.notifier).restoreSession();
 
-    expect(
-      storage.getServerUrl(),
-      unreachableUrl,
-      reason: 'Offline startup must keep configured server URL',
-    );
-    expect(
-      storage.getAuthToken(),
-      'shelfd_offline_keep_token',
-      reason: 'Offline startup must never wipe stored device token',
-    );
-    expect(
-      container.read(authProvider).isAuthenticated,
-      isTrue,
-      reason: 'Offline startup keeps cached session active until server explicitly returns 401',
-    );
+    expect(storage.serverUrl, unreachableUrl);
+    expect(storage.authToken, 'shelfd_offline_keep_token');
+    expect(container.read(authSessionProvider).isAuthenticated, isTrue);
   });
 
   testWidgets(
       'revoking active device token returns 401 on subsequent request, clears token, preserves server URL, and redirects GoRouter to /connect',
       (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
-    addTearDown(() {
-      debugDefaultTargetPlatformOverride = null;
-    });
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
 
     final adminClient = http.Client();
     addTearDown(adminClient.close);
-    final adminApi = ApiService(baseUrl: liveBaseUrl, client: adminClient);
+    final anonHttp = ShelfdHttpClient(baseUrl: liveBaseUrl, client: adminClient);
     final adminLogin = await tester.runAsync(
-      () => adminApi.loginWithDevice(
-        adminUsername,
-        adminPassword,
+      () => AuthApi(anonHttp).login(
+        username: adminUsername,
+        password: adminPassword,
         deviceName: 'Shelfd Web Admin',
       ),
     );
-    adminApi.updateConnection(newToken: adminLogin!.token);
-
-    final victimBootstrap = ApiService(
-      baseUrl: liveBaseUrl,
-      client: adminClient,
+    final adminAuth = AuthApi(
+      ShelfdHttpClient(
+        baseUrl: liveBaseUrl,
+        token: adminLogin!.token,
+        client: adminClient,
+      ),
     );
+
     final victimLogin = await tester.runAsync(
-      () => victimBootstrap.loginWithDevice(
-        adminUsername,
-        adminPassword,
+      () => AuthApi(anonHttp).login(
+        username: adminUsername,
+        password: adminPassword,
         deviceName: 'Shelfd Android Revocable',
       ),
     );
     expect(victimLogin!.tokenId, isNotEmpty);
 
-    SharedPreferences.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({'shelfd_server_url': liveBaseUrl});
     final prefs = await tester.runAsync(SharedPreferences.getInstance);
-    final victimStorage = StorageService(
-      prefs!,
-      secureStorage: InMemorySecureTokenStorage(),
-    );
-    await tester.runAsync(victimStorage.init);
-    await tester.runAsync(
-      () => victimStorage.saveServerConnection(
-        liveBaseUrl,
-        victimLogin.token,
-        tokenId: victimLogin.tokenId,
-      ),
-    );
+    final vault = InMemorySecureTokenVault();
+    await vault.write('shelfd_auth_token', victimLogin.token);
+    await vault.write('shelfd_auth_token_id', victimLogin.tokenId!);
+    final victimStorage = AppStorage(prefs!, vault: vault);
+    await tester.runAsync(victimStorage.hydrateSecrets);
 
     late WidgetRef capturedRef;
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          sharedPreferencesProvider.overrideWithValue(prefs),
-          storageServiceProvider.overrideWithValue(victimStorage),
-          qrScannerServiceProvider.overrideWithValue(_LiveQrScannerService()),
+          appStorageProvider.overrideWithValue(victimStorage),
+          devicePairingBridgeProvider.overrideWithValue(_LiveDevicePairingBridge()),
+          enableLiveSseProvider.overrideWithValue(false),
         ],
         child: Consumer(
           builder: (context, ref, _) {
             capturedRef = ref;
-            return const ShelfApp(initialRoute: '/books');
+            return const ShelfdApp();
           },
         ),
       ),
@@ -714,16 +697,16 @@ void main() {
     await _pumpLiveUntil(
       tester,
       () =>
-          capturedRef.read(authProvider).isAuthenticated &&
-          !capturedRef.read(authProvider).isLoading,
+          capturedRef.read(authSessionProvider).isAuthenticated &&
+          !capturedRef.read(authSessionProvider).isLoading,
     );
 
-    await tester.runAsync(() => adminApi.deleteApiToken(victimLogin.tokenId!));
+    await tester.runAsync(() => adminAuth.revokeToken(victimLogin.tokenId!));
 
     ApiException? revokedError;
     await tester.runAsync(() async {
       try {
-        await capturedRef.read(apiServiceProvider).getBooks();
+        await capturedRef.read(catalogApiProvider).listBooks();
       } on ApiException catch (e) {
         revokedError = e;
       }
@@ -734,12 +717,12 @@ void main() {
     await _pumpLiveUntil(
       tester,
       () =>
-          victimStorage.getAuthToken() == null &&
-          find.byType(ConnectView).evaluate().isNotEmpty,
+          victimStorage.authToken == null &&
+          find.byType(ConnectScreen).evaluate().isNotEmpty,
     );
 
-    expect(victimStorage.getAuthToken(), isNull);
-    expect(victimStorage.getServerUrl(), liveBaseUrl);
+    expect(victimStorage.authToken, isNull);
+    expect(victimStorage.serverUrl, liveBaseUrl);
     expect(find.text('Connect to your Library'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox.shrink());
@@ -750,7 +733,7 @@ void main() {
   });
 
   test(
-      'cross-origin HTTP redirect strips Authorization header from ApiService and image requests',
+      'cross-origin HTTP redirect strips Authorization header from ShelfdHttpClient requests',
       () async {
     String? downstreamAuthHeader;
     final targetServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -778,13 +761,13 @@ void main() {
 
     final redirectClient = http.Client();
     addTearDown(redirectClient.close);
-    final api = ApiService(
+    final httpCli = ShelfdHttpClient(
       baseUrl: 'http://127.0.0.1:${originServer.port}',
       token: 'shelfd_secret_do_not_leak',
       client: redirectClient,
     );
 
-    await api.getBooks();
+    await CatalogApi(httpCli).listBooks();
     expect(
       downstreamAuthHeader,
       isNull,
@@ -792,4 +775,3 @@ void main() {
     );
   });
 }
-

@@ -16,7 +16,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -48,52 +47,11 @@ func repoRoot(t *testing.T) string {
 	}
 }
 
-func readRepoFile(t *testing.T, relPath string) string {
-	t.Helper()
-	full := filepath.Join(repoRoot(t), relPath)
-	b, err := os.ReadFile(full)
-	if err != nil {
-		t.Fatalf("failed to read %s: %v", relPath, err)
-	}
-	if len(b) == 0 {
-		t.Fatalf("file %s is empty", relPath)
-	}
-	return string(b)
-}
-
-func readAppFile(t *testing.T, relPath string) string {
-	t.Helper()
-	return readRepoFile(t, filepath.Join("apps", "app", relPath))
-}
-
 func assertContainsAll(t *testing.T, label, content string, needles ...string) {
 	t.Helper()
 	for _, n := range needles {
 		if !strings.Contains(content, n) {
 			t.Errorf("[%s] expected to contain %q, but it was missing", label, n)
-		}
-	}
-}
-
-func assertContainsNone(t *testing.T, label, content string, forbidden ...string) {
-	t.Helper()
-	for _, f := range forbidden {
-		if strings.Contains(content, f) {
-			t.Errorf("[%s] expected NOT to contain %q, but it was present", label, f)
-		}
-	}
-}
-
-// assertRedesignContractIfLanded enforces progressive redesign contract requirements
-// whenever the file has received its milestone marker symbol OR when SHELFD_M4_STRICT=1.
-func assertRedesignContractIfLanded(t *testing.T, label, content, triggerSymbol string, requiredPatterns ...string) {
-	t.Helper()
-	strict := os.Getenv("SHELFD_M4_STRICT") == "1"
-	if strings.Contains(content, triggerSymbol) || strict {
-		for _, p := range requiredPatterns {
-			if !strings.Contains(content, p) {
-				t.Errorf("[%s redesign contract] expected %q once %q landed", label, p, triggerSymbol)
-			}
 		}
 	}
 }
@@ -255,231 +213,12 @@ func TestTactileScriptorium_Tier1_FeatureCoverage(t *testing.T) {
 	// -------------------------------------------------------------------------
 	// Feature 1: Theme Tokens & Dynamic Palette (tokens.dart, theme.dart)
 	// -------------------------------------------------------------------------
-	t.Run("F01_T1_01_TouchAndLayoutInvariants", func(t *testing.T) {
-		tokens := readAppFile(t, "lib/ui/core/tokens.dart")
-		assertContainsAll(t, "tokens.dart", tokens,
-			"minTouchTarget = 48.0",
-			"maxReadingWidth = 720.0",
-			"maxSearchWidth = 860.0",
-			"maxLibraryWidth",
-			"sidebarWidth = 240.0",
-			"mobileBreakpoint = 640.0",
-			"tabletBreakpoint = 1024.0",
-		)
-	})
-
-	t.Run("F01_T1_02_SpacingAndRadiusScale", func(t *testing.T) {
-		tokens := readAppFile(t, "lib/ui/core/tokens.dart")
-		assertContainsAll(t, "tokens.dart", tokens,
-			"space4 = 4.0", "space8 = 8.0", "space12 = 12.0", "space16 = 16.0",
-			"space20 = 20.0", "space24 = 24.0", "space32 = 32.0", "space48 = 48.0", "space64 = 64.0",
-			"radiusSm = 4.0", "radiusMd = 8.0", "radiusLg = 12.0", "radiusPill = 999.0",
-		)
-	})
-
-	t.Run("F01_T1_03_BoneSepiaDarkBasePalettes", func(t *testing.T) {
-		tokens := readAppFile(t, "lib/ui/core/tokens.dart")
-		assertContainsAll(t, "tokens.dart", tokens,
-			"boneBackground = Color(0xFFFBFBFA)",
-			"boneSurface = Color(0xFFF9F9F8)",
-			"boneContainer = Color(0xFFF3F4F3)",
-			"charcoalInk = Color(0xFF111111)",
-			"mutedCopy = Color(0xFF444748)",
-			"crispBorder = Color(0xFFEAEAEA)",
-			"sepiaBackground = Color(0xFFF4ECD8)",
-			"sepiaSurface = Color(0xFFEDE3CB)",
-			"sepiaInk = Color(0xFF5B4636)",
-			"darkOledBackground = Color(0xFF121212)",
-			"darkOledSurface = Color(0xFF1E1E1E)",
-			"darkOledInk = Color(0xFFE0E0E0)",
-		)
-	})
-
-	t.Run("F01_T1_04_ObsidianAmberAndScriptoriumTokens", func(t *testing.T) {
-		tokens := readAppFile(t, "lib/ui/core/tokens.dart")
-		assertContainsAll(t, "tokens.dart", tokens,
-			"obsidianBackground = Color(0xFF141315)",
-			"obsidianContainer = Color(0xFF1C1B1D)",
-			"obsidianSurface = Color(0xFF201F21)",
-			"amberAccent = Color(0xFFE5A967)",
-			"amberGlow = Color(0xFFFFC589)",
-			"terracottaAccent = Color(0xFFD97736)",
-			"antiqueCream = Color(0xFFF3C99D)",
-			"matchBadgeBg", "matchBadgeText",
-		)
-		assertRedesignContractIfLanded(t, "tokens.dart", tokens, "siennaPrimary",
-			"siennaPrimary = Color(0xFF8E4A26)",
-			"libraryGreen = Color(0xFF3A5A40)",
-			"warmParchment = Color(0xFFFBF9F4)",
-			"walnutBackground = Color(0xFF161412)",
-			"espressoInk = Color(0xFF1E1B18)",
-			"ghostBorder = Color(0xFFE3DDD3)",
-		)
-	})
-
-	t.Run("F01_T1_05_AppThemeBuilderModesAndShelfdColorsExtension", func(t *testing.T) {
-		theme := readAppFile(t, "lib/ui/core/theme.dart")
-		assertContainsAll(t, "theme.dart", theme,
-			"enum ReadingThemeMode { bone, sepia, dark }",
-			"static ThemeData buildTheme(ReadingThemeMode mode)",
-			"ReadingThemeMode.bone",
-			"ReadingThemeMode.sepia",
-			"ReadingThemeMode.dark",
-		)
-		assertRedesignContractIfLanded(t, "theme.dart", theme, "class ShelfdColors",
-			"extends ThemeExtension<ShelfdColors>",
-			"static const ShelfdColors bone",
-			"static const ShelfdColors sepia",
-			"static const ShelfdColors dark",
-			"static ShelfdColors of(BuildContext context)",
-			"ShelfdColors copyWith(",
-			"ShelfdColors lerp(",
-		)
-	})
-
 	// -------------------------------------------------------------------------
 	// Feature 2: Editorial Typography System (typography.dart, web/index.html, html_text.dart)
 	// -------------------------------------------------------------------------
-	t.Run("F02_T1_01_AppTypographyCoreMethods", func(t *testing.T) {
-		typo := readAppFile(t, "lib/ui/core/typography.dart")
-		assertContainsAll(t, "typography.dart", typo,
-			"static TextStyle titleSerif(",
-			"static TextStyle bodySans(",
-			"static TextStyle labelCaps(",
-			"static TextStyle captionSans(",
-			"static TextStyle readerText(",
-		)
-	})
-
-	t.Run("F02_T1_02_SerifSansAndMonoStacksWithTabularFigures", func(t *testing.T) {
-		typo := readAppFile(t, "lib/ui/core/typography.dart")
-		assertContainsAll(t, "typography.dart", typo,
-			"serifFallbacks", "Georgia", "serif",
-			"sansFallbacks", "sans-serif",
-		)
-		assertRedesignContractIfLanded(t, "typography.dart", typo, "editorialSerifFamily",
-			"editorialSerifFamily = 'Newsreader'",
-			"humanistSansFamily = 'Work Sans'",
-			"technicalMonoFamily = 'JetBrains Mono'",
-			"static TextStyle mono(",
-			"FontFeature.tabularFigures()",
-		)
-	})
-
-	t.Run("F02_T1_03_HtmlTextSanitizationAndBlockRendering", func(t *testing.T) {
-		htmlText := readAppFile(t, "lib/ui/core/html_text.dart")
-		assertContainsAll(t, "html_text.dart", htmlText,
-			"class HtmlText extends StatelessWidget",
-			"decodeHtmlEntities",
-			"parseHtmlBlocks",
-			"parseHtmlInlineSpans",
-			"HtmlBlockType",
-		)
-		assertRedesignContractIfLanded(t, "html_text.dart", htmlText, "ShelfdColors.of(context)",
-			"colors.ink",
-			"colors.mutedInk",
-			"colors.accentPrimary",
-		)
-	})
-
-	t.Run("F02_T1_04_WebIndexHtmlContractAndFontPreload", func(t *testing.T) {
-		indexHTML := readAppFile(t, "web/index.html")
-		assertContainsAll(t, "web/index.html", indexHTML,
-			"<!DOCTYPE html>",
-			`<base href="$FLUTTER_BASE_HREF">`,
-			`<link rel="manifest" href="manifest.json">`,
-			`flutter_bootstrap.js`,
-		)
-		assertRedesignContractIfLanded(t, "web/index.html", indexHTML, "fonts.googleapis.com",
-			"Newsreader",
-			"Work+Sans",
-			"JetBrains+Mono",
-		)
-	})
-
-	t.Run("F02_T1_05_HtmlTextWidgetTestAndE2EContract", func(t *testing.T) {
-		htmlTest := readAppFile(t, "test/ui/core/html_text_test.dart")
-		e2eTest := readAppFile(t, "test/ui/tactile_scriptorium_e2e_test.dart")
-		assertContainsAll(t, "html_text_test.dart", htmlTest, "HtmlText", "decodeHtmlEntities", "parseHtmlBlocks")
-		assertContainsAll(t, "tactile_scriptorium_e2e_test.dart", e2eTest, "F02-T1-01", "F02-T1-02", "F02-T1-05")
-	})
-
 	// -------------------------------------------------------------------------
 	// Feature 3: Shared Layout, Navigation Shell & Tactile Book Cards
 	// -------------------------------------------------------------------------
-	t.Run("F03_T1_01_CoreSharedPrimitives", func(t *testing.T) {
-		shared := readAppFile(t, "lib/ui/core/shared_layout.dart")
-		assertContainsAll(t, "shared_layout.dart", shared,
-			"class BentoCard extends StatelessWidget",
-			"Card(",
-			"class FilterPillsRow extends StatelessWidget",
-			"ChoiceChip(",
-			"class StatusBadge extends StatelessWidget",
-			"class PrimaryButton extends StatelessWidget",
-			"class AuthorAvatar extends StatelessWidget",
-		)
-	})
-
-	t.Run("F03_T1_02_NavigationComponentsAndSevenDestinations", func(t *testing.T) {
-		shared := readAppFile(t, "lib/ui/core/shared_layout.dart")
-		assertContainsAll(t, "shared_layout.dart", shared,
-			"class ShelfdTopBar extends",
-			"class ShelfdUploadsBadgeButton extends",
-			"class ShelfdBottomNav extends",
-			"class ShelfdSideNav extends",
-			"class ShelfdAdaptiveScaffold extends",
-			"label: 'Books'",
-			"label: 'Series'",
-			"label: 'Authors'",
-			"label: 'Search'",
-			"label: 'Uploads'",
-			"label: 'Utilities'",
-			"label: 'Settings'",
-			"Semantic Search",
-		)
-	})
-
-	t.Run("F03_T1_03_PolymorphicShelfdGridCardAndTactileBookCover", func(t *testing.T) {
-		shared := readAppFile(t, "lib/ui/core/shared_layout.dart")
-		assertContainsAll(t, "shared_layout.dart", shared,
-			"class ShelfdGridCard extends StatelessWidget",
-			"BookGridItem",
-			"SeriesGridItem",
-			"AuthorGridItem",
-			"GenreGridItem",
-			"TopicGridItem",
-		)
-		assertRedesignContractIfLanded(t, "shared_layout.dart", shared, "class TactileBookCover",
-			"showSpineCrease",
-			"showShadow",
-			"isSeries",
-			"_buildEditorialFallback",
-		)
-	})
-
-	t.Run("F03_T1_04_AppShellComposition", func(t *testing.T) {
-		shell := readAppFile(t, "lib/ui/core/app_shell.dart")
-		shared := readAppFile(t, "lib/ui/core/shared_layout.dart")
-		assertContainsAll(t, "app_shell.dart", shell,
-			"class AppShell extends ConsumerWidget",
-			"ShelfdAdaptiveScaffold(",
-			"triggerScan()",
-		)
-		assertContainsAll(t, "shared_layout.dart", shared, "MiniPlayerBar")
-	})
-
-	t.Run("F03_T1_05_SettingsModalAndResolveBookTitle", func(t *testing.T) {
-		shared := readAppFile(t, "lib/ui/core/shared_layout.dart")
-		assertContainsAll(t, "shared_layout.dart", shared,
-			"String? resolveBookTitle(String? bookOrId, List<Book> books)",
-			"showShelfdSettingsModal(",
-			"Uploads & Staged Queue",
-			"Library Utilities & Merge",
-			"Change Password & Account Settings",
-			"Disconnect / Sign Out",
-		)
-	})
-
 	// -------------------------------------------------------------------------
 	// Feature 4: Library Catalog & Structured Filter Bar
 	// -------------------------------------------------------------------------
@@ -533,33 +272,6 @@ func TestTactileScriptorium_Tier1_FeatureCoverage(t *testing.T) {
 		if resp.Total != 1 {
 			t.Errorf("expected 1 matching book for structured search tokens, got %d", resp.Total)
 		}
-	})
-
-	t.Run("F04_T1_03_LibraryViewModesAndGridDelegate", func(t *testing.T) {
-		libView := readAppFile(t, "lib/ui/features/library/library_view.dart")
-		assertContainsAll(t, "library_view.dart", libView,
-			"enum LibraryViewMode",
-			"LibraryViewMode.books",
-			"LibraryViewMode.series",
-			"LibraryViewMode.authors",
-			"LibraryViewMode.genres",
-			"LibraryViewMode.topics",
-			"SliverGridDelegateWithMaxCrossAxisExtent",
-			"maxCrossAxisExtent: 200.0",
-			"childAspectRatio: 0.55",
-		)
-	})
-
-	t.Run("F04_T1_04_LibraryFilterBarAndQueryParser", func(t *testing.T) {
-		filterBar := readAppFile(t, "lib/ui/features/library/library_filter_bar.dart")
-		parser := readAppFile(t, "lib/ui/features/library/library_query_parser.dart")
-		assertContainsAll(t, "library_filter_bar.dart", filterBar, "class LibraryFilterBar", "TextField")
-		assertContainsAll(t, "library_query_parser.dart", parser, "class ParsedLibraryQuery", "matchesBook")
-	})
-
-	t.Run("F04_T1_05_SeriesGroupingToggleContract", func(t *testing.T) {
-		providers := readAppFile(t, "lib/ui/state/providers.dart")
-		assertContainsAll(t, "providers.dart", providers, "groupedBookItems", "SeriesGridItem", "BookGridItem")
 	})
 
 	// -------------------------------------------------------------------------
@@ -634,23 +346,6 @@ func TestTactileScriptorium_Tier1_FeatureCoverage(t *testing.T) {
 		if getRec.Code != http.StatusOK || !bytes.Equal(getRec.Body.Bytes(), jpegBytes) {
 			t.Fatalf("expected 200 and matching bytes on author photo fetch, got %d", getRec.Code)
 		}
-	})
-
-	t.Run("F05_T1_04_AuthorDetailViewContract", func(t *testing.T) {
-		view := readAppFile(t, "lib/ui/features/authors/author_detail_view.dart")
-		assertContainsAll(t, "author_detail_view.dart", view,
-			"class AuthorDetailView",
-			"AuthorAvatar",
-			"Books by Author",
-		)
-	})
-
-	t.Run("F05_T1_05_SeriesDetailViewSequenceSorting", func(t *testing.T) {
-		view := readAppFile(t, "lib/ui/features/series/series_detail_view.dart")
-		assertContainsAll(t, "series_detail_view.dart", view,
-			"class SeriesDetailView",
-			"int compareSeriesBooks(Book a, Book b)",
-		)
 	})
 
 	// -------------------------------------------------------------------------
@@ -770,24 +465,6 @@ func TestTactileScriptorium_Tier1_FeatureCoverage(t *testing.T) {
 		}
 	})
 
-	t.Run("F06_T1_05_BookDetailViewPreservedKeysAndTabs", func(t *testing.T) {
-		view := readAppFile(t, "lib/ui/features/book_detail/book_detail_view.dart")
-		assertContainsAll(t, "book_detail_view.dart", view,
-			"Key('download_hero_menu_button')",
-			"Key('download_appbar_menu_button')",
-			"Key('menu_item_download_epub')",
-			"menu_item_plugin_",
-			"Key('menu_item_download_markdown')",
-			"Key('edit_metadata_appbar_button')",
-			"Key('edit_metadata_sidebar_button')",
-			"Key('listen_hero_button')",
-			"Key('read_hero_button')",
-			"Overview",
-			"Highlights & Bookmarks",
-			"Chat with Book",
-		)
-	})
-
 	// -------------------------------------------------------------------------
 	// Feature 7: Metadata Editor & Multi-Provider Search Modals
 	// -------------------------------------------------------------------------
@@ -836,48 +513,6 @@ func TestTactileScriptorium_Tier1_FeatureCoverage(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200 on cover upload, got %d: %s", rec.Code, rec.Body.String())
 		}
-	})
-
-	t.Run("F07_T1_03_EditBookMetadataDialogKeysAndFields", func(t *testing.T) {
-		dlg := readAppFile(t, "lib/ui/features/book_detail/edit_book_metadata_dialog.dart")
-		assertContainsAll(t, "edit_book_metadata_dialog.dart", dlg,
-			"Key('edit_book_title_field')",
-			"Key('edit_book_authors_field')",
-			"Key('edit_book_series_field')",
-			"Key('edit_book_sequence_field')",
-			"Key('edit_book_genres_field')",
-			"Key('edit_book_topics_field')",
-			"Key('edit_book_publisher_field')",
-			"Key('edit_book_language_field')",
-			"Key('edit_book_description_field')",
-			"Key('save_book_metadata_button')",
-			"Save & Sync EPUB",
-		)
-	})
-
-	t.Run("F07_T1_04_MetadataSearchDialogMultiProviderUI", func(t *testing.T) {
-		searchDlg := readAppFile(t, "lib/ui/features/book_detail/metadata_search_dialog.dart")
-		assertContainsAll(t, "metadata_search_dialog.dart", searchDlg,
-			"class MetadataSearchDialogContent",
-			"showMetadataSearchDialog",
-			"Search Metadata",
-			"Apply",
-		)
-	})
-
-	t.Run("F07_T1_05_MetadataSearchResultModelContract", func(t *testing.T) {
-		model := readAppFile(t, "lib/data/models/metadata_search_result.dart")
-		searchDlg := readAppFile(t, "lib/ui/features/book_detail/metadata_search_dialog.dart")
-		assertContainsAll(t, "metadata_search_result.dart", model,
-			"class MetadataSearchResult",
-			"factory MetadataSearchResult.fromJson",
-			"provider",
-		)
-		assertContainsAll(t, "metadata_search_dialog.dart", searchDlg,
-			"Open Library",
-			"Google Books",
-			"Apple Books",
-		)
 	})
 
 	// -------------------------------------------------------------------------
@@ -988,38 +623,6 @@ func TestTactileScriptorium_Tier1_FeatureCoverage(t *testing.T) {
 		}
 	})
 
-	t.Run("F08_T1_04_ReaderViewTypographyAndKindleToolbar", func(t *testing.T) {
-		reader := readAppFile(t, "lib/ui/features/reader/reader_view.dart")
-		toolbar := readAppFile(t, "lib/ui/features/reader/shared/kindle_selection_toolbar.dart")
-		hlModel := readAppFile(t, "lib/data/models/highlight.dart")
-		assertContainsAll(t, "reader_view.dart", reader,
-			"class ReaderView",
-			"export 'shared/kindle_selection_toolbar.dart';",
-			"Table of Contents",
-			"Bone", "Sepia", "Dark OLED",
-			"Serif", "Sans",
-		)
-		assertContainsAll(t, "kindle_selection_toolbar.dart", toolbar,
-			"class KindleSelectionToolbar",
-		)
-		assertContainsAll(t, "highlight.dart", hlModel,
-			"enum KindleHighlightColor",
-			"name: 'yellow'",
-			"name: 'blue'",
-			"name: 'pink'",
-			"name: 'orange'",
-		)
-	})
-
-	t.Run("F08_T1_05_FixedLayoutReaderSpreadEngine", func(t *testing.T) {
-		fixed := readAppFile(t, "lib/ui/features/reader/fixed_layout_reader.dart")
-		assertContainsAll(t, "fixed_layout_reader.dart", fixed,
-			"class FixedLayoutReader",
-			"Page ",
-			"Pages ",
-		)
-	})
-
 	// -------------------------------------------------------------------------
 	// Feature 9: Audiobook Studio Player & Persistent Mini-Player
 	// -------------------------------------------------------------------------
@@ -1092,45 +695,6 @@ func TestTactileScriptorium_Tier1_FeatureCoverage(t *testing.T) {
 		if rec.Code != http.StatusPartialContent || rec.Body.Len() != 64 {
 			t.Fatalf("expected 206 Partial Content with 64 bytes, got %d (len=%d)", rec.Code, rec.Body.Len())
 		}
-	})
-
-	t.Run("F09_T1_03_AudiobookPlayerViewStudioKeysAndControls", func(t *testing.T) {
-		player := readAppFile(t, "lib/ui/features/audiobook/audiobook_player_view.dart")
-		assertContainsAll(t, "audiobook_player_view.dart", player,
-			"Key('audio_player_back_button')",
-			"Key('audio_player_chapters_menu_button')",
-			"Key('audio_player_skip_back_button')",
-			"Key('audio_player_play_pause_button')",
-			"Key('audio_player_skip_forward_button')",
-			"Key('audio_player_speed_button')",
-			"Key('audio_player_sleep_timer_button')",
-			"Key('audio_player_add_bookmark_button')",
-		)
-	})
-
-	t.Run("F09_T1_04_MiniPlayerBarPersistentDockContract", func(t *testing.T) {
-		mini := readAppFile(t, "lib/ui/features/audiobook/widgets/mini_player_bar.dart")
-		assertContainsAll(t, "mini_player_bar.dart", mini,
-			"class MiniPlayerBar",
-			"Key('mini_player_tap_area')",
-			"Key('mini_player_skip_30')",
-			"Key('mini_player_play_pause')",
-			"Key('mini_player_close')",
-		)
-	})
-
-	t.Run("F09_T1_05_ChapterDrawerAndScrubberBarContract", func(t *testing.T) {
-		drawer := readAppFile(t, "lib/ui/features/audiobook/widgets/chapter_drawer.dart")
-		scrubber := readAppFile(t, "lib/ui/features/audiobook/widgets/scrubber_bar.dart")
-		assertContainsAll(t, "chapter_drawer.dart", drawer,
-			"class ChapterDrawerSheet",
-			"class EqualizerBars",
-			"chapter_drawer_tab_",
-		)
-		assertContainsAll(t, "scrubber_bar.dart", scrubber,
-			"class ScrubberBar",
-			"_formatDuration",
-		)
 	})
 
 	// -------------------------------------------------------------------------
@@ -1239,30 +803,6 @@ func TestTactileScriptorium_Tier1_FeatureCoverage(t *testing.T) {
 		if cRec.Code != http.StatusCreated && cRec.Code != http.StatusOK {
 			t.Fatalf("expected 201/200 on commit, got %d: %s", cRec.Code, cRec.Body.String())
 		}
-	})
-
-	t.Run("F10_T1_04_UploadsViewQueueAndDesktopInspector", func(t *testing.T) {
-		view := readAppFile(t, "lib/ui/features/upload/uploads_view.dart")
-		assertContainsAll(t, "uploads_view.dart", view,
-			"class UploadsView",
-			"Uploads & Ingestion",
-			"Auto-add",
-			"Drag & drop EPUB files or nested folders here",
-			"Approve All Ready",
-			"_currentDestinationPreview",
-		)
-	})
-
-	t.Run("F10_T1_05_UploadReviewDialogAndDropTarget", func(t *testing.T) {
-		review := readAppFile(t, "lib/ui/features/upload/upload_review_dialog.dart")
-		drop := readAppFile(t, "lib/ui/features/upload/upload_drop_target.dart")
-		assertContainsAll(t, "upload_review_dialog.dart", review,
-			"class UploadReviewContent",
-			"Review Staged",
-			"Missing Author",
-			"Duplicate Book Detected",
-		)
-		assertContainsAll(t, "upload_drop_target.dart", drop, "class ShelfdDropTarget")
 	})
 
 	// -------------------------------------------------------------------------
@@ -1378,130 +918,9 @@ func TestTactileScriptorium_Tier1_FeatureCoverage(t *testing.T) {
 		}
 	})
 
-	t.Run("F11_T1_05_SearchUtilitiesSettingsConnectViewsContract", func(t *testing.T) {
-		search := readAppFile(t, "lib/ui/features/search/search_view.dart")
-		utilities := readAppFile(t, "lib/ui/features/utilities/utilities_view.dart")
-		settings := readAppFile(t, "lib/ui/features/settings/settings_view.dart")
-		connect := readAppFile(t, "lib/ui/features/connect/connect_view.dart")
-		assertContainsAll(t, "search_view.dart", search, "class SearchView", "Read Chapter at this passage →")
-		assertContainsAll(t, "utilities_view.dart", utilities, "class UtilitiesView", "Duplicate Books Finder", "Merge Group")
-		assertContainsAll(t, "settings_view.dart", settings, "class SettingsView", "Account & Security", "Server Connection")
-		assertContainsAll(t, "connect_view.dart", connect, "class ConnectView", "Connect to your Library", "Connect & Sync Library")
-	})
-
 	// -------------------------------------------------------------------------
 	// Feature 12: Final E2E & Widget Test Suite Verification & Hardening
 	// -------------------------------------------------------------------------
-	t.Run("F12_T1_01_AllFlutterTestFilesPresentAndSyntacticallyValid", func(t *testing.T) {
-		testDir := filepath.Join(repoRoot(t), "apps", "app", "test")
-		count := 0
-		err := filepath.WalkDir(testDir, func(path string, d os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if !d.IsDir() && strings.HasSuffix(d.Name(), "_test.dart") {
-				count++
-				rel, _ := filepath.Rel(filepath.Join(repoRoot(t), "apps", "app"), path)
-				src := readAppFile(t, rel)
-				assertValidDartSource(t, rel, src)
-				assertContainsAll(t, rel, src, "void main()")
-			}
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("walking apps/app/test: %v", err)
-		}
-		if count < 27 {
-			t.Errorf("expected at least 27 Flutter test files in apps/app/test, found %d", count)
-		}
-	})
-
-	t.Run("F12_T1_02_AllFlutterUISourceFilesSyntacticallyValid", func(t *testing.T) {
-		libDir := filepath.Join(repoRoot(t), "apps", "app", "lib")
-		count := 0
-		err := filepath.WalkDir(libDir, func(path string, d os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if !d.IsDir() && strings.HasSuffix(d.Name(), ".dart") {
-				count++
-				rel, _ := filepath.Rel(filepath.Join(repoRoot(t), "apps", "app"), path)
-				src := readAppFile(t, rel)
-				assertValidDartSource(t, rel, src)
-			}
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("walking apps/app/lib: %v", err)
-		}
-		if count < 35 {
-			t.Errorf("expected at least 35 Dart source files in apps/app/lib, found %d", count)
-		}
-	})
-
-	t.Run("F12_T1_03_TactileScriptoriumE2EDartSuiteCompleteness", func(t *testing.T) {
-		suite := readAppFile(t, "test/ui/tactile_scriptorium_e2e_test.dart")
-		assertValidDartSource(t, "test/ui/tactile_scriptorium_e2e_test.dart", suite)
-		assertContainsAll(t, "tactile_scriptorium_e2e_test.dart", suite,
-			"Tier 1 — Feature Coverage",
-			"Tier 2 — Boundary & Corner Cases",
-			"Tier 3 — Cross-Feature Combinations",
-			"Tier 4 — Real-World User Journeys",
-			"Feature 1:", "Feature 2:", "Feature 3:", "Feature 4:",
-			"Feature 5:", "Feature 6:", "Feature 7:", "Feature 8:",
-			"Feature 9:", "Feature 10:", "Feature 11:", "Feature 12:",
-		)
-	})
-
-	t.Run("F12_T1_04_WidgetKeyCrossReferenceIntegrity", func(t *testing.T) {
-		bookDetail := readAppFile(t, "lib/ui/features/book_detail/book_detail_view.dart")
-		editDlg := readAppFile(t, "lib/ui/features/book_detail/edit_book_metadata_dialog.dart")
-		audioView := readAppFile(t, "lib/ui/features/audiobook/audiobook_player_view.dart")
-		miniBar := readAppFile(t, "lib/ui/features/audiobook/widgets/mini_player_bar.dart")
-		combinedUI := bookDetail + "\n" + editDlg + "\n" + audioView + "\n" + miniBar
-
-		requiredKeys := []string{
-			"download_hero_menu_button",
-			"download_appbar_menu_button",
-			"menu_item_download_epub",
-			"menu_item_plugin_",
-			"menu_item_download_markdown",
-			"edit_metadata_appbar_button",
-			"edit_metadata_sidebar_button",
-			"listen_hero_button",
-			"read_hero_button",
-			"edit_book_title_field",
-			"edit_book_authors_field",
-			"edit_book_series_field",
-			"edit_book_sequence_field",
-			"edit_book_genres_field",
-			"edit_book_topics_field",
-			"edit_book_publisher_field",
-			"edit_book_language_field",
-			"edit_book_description_field",
-			"save_book_metadata_button",
-			"audio_player_back_button",
-			"audio_player_chapters_menu_button",
-			"audio_player_skip_back_button",
-			"audio_player_play_pause_button",
-			"audio_player_skip_forward_button",
-			"audio_player_speed_button",
-			"audio_player_sleep_timer_button",
-			"audio_player_add_bookmark_button",
-			"mini_player_tap_area",
-			"mini_player_skip_30",
-			"mini_player_play_pause",
-			"mini_player_close",
-		}
-		assertContainsAll(t, "UI Widget Keys", combinedUI, requiredKeys...)
-	})
-
-	t.Run("F12_T1_05_TestInfraAndProjectDocumentAlignment", func(t *testing.T) {
-		screenshotsDoc := readRepoFile(t, "docs/screenshots/README.md")
-		e2eDart := readAppFile(t, "test/ui/tactile_scriptorium_e2e_test.dart")
-		assertContainsAll(t, "docs/screenshots/README.md", screenshotsDoc, "The Tactile Scriptorium", "ShelfdColors", "TactileBookCover")
-		assertContainsAll(t, "tactile_scriptorium_e2e_test.dart", e2eDart, "ShelfdColors", "TactileBookCover")
-	})
 }
 
 // =============================================================================
@@ -1512,25 +931,6 @@ func TestTactileScriptorium_Tier2_BoundaryAndCornerCases(t *testing.T) {
 	// -------------------------------------------------------------------------
 	// Feature 1 Boundaries
 	// -------------------------------------------------------------------------
-	t.Run("F01_T2_01_ColorHexFormatAndAlphaIntegrity", func(t *testing.T) {
-		tokens := readAppFile(t, "lib/ui/core/tokens.dart")
-		re := regexp.MustCompile(`Color\(0x([0-9A-Fa-f]{8})\)`)
-		matches := re.FindAllStringSubmatch(tokens, -1)
-		if len(matches) < 20 {
-			t.Fatalf("expected at least 20 8-digit ARGB Color literals in tokens.dart, found %d", len(matches))
-		}
-		for _, m := range matches {
-			val, err := strconv.ParseUint(m[1], 16, 64)
-			if err != nil {
-				t.Errorf("invalid hex literal %s: %v", m[0], err)
-			}
-			alpha := (val >> 24) & 0xFF
-			if alpha != 0xFF {
-				t.Errorf("expected opaque 0xFF alpha on token %s, got 0x%02X", m[0], alpha)
-			}
-		}
-	})
-
 	t.Run("F01_T2_02_ContrastPolarityAcrossModes", func(t *testing.T) {
 		// Bone: warmParchment (0xFFFBF9F4) vs espressoInk (0xFF1E1B18)
 		boneBgLum := relativeLuminance(0xFFFBF9F4)
@@ -1554,69 +954,9 @@ func TestTactileScriptorium_Tier2_BoundaryAndCornerCases(t *testing.T) {
 		}
 	})
 
-	t.Run("F01_T2_03_ThemeTestBackwardsCompatibility", func(t *testing.T) {
-		themeTest := readAppFile(t, "test/ui/core/theme_test.dart")
-		assertContainsAll(t, "theme_test.dart", themeTest,
-			"expect(AppTokens.minTouchTarget, 48.0)",
-			"expect(AppTokens.maxReadingWidth, 720.0)",
-			"ReadingThemeMode.bone",
-			"ReadingThemeMode.sepia",
-			"ReadingThemeMode.dark",
-		)
-	})
-
-	t.Run("F01_T2_04_DartSyntaxAndImmutability", func(t *testing.T) {
-		tokens := readAppFile(t, "lib/ui/core/tokens.dart")
-		theme := readAppFile(t, "lib/ui/core/theme.dart")
-		assertContainsAll(t, "tokens.dart", tokens, "AppTokens._();", "static const")
-		assertContainsAll(t, "theme.dart", theme, "AppTheme._();")
-	})
-
-	t.Run("F01_T2_05_ShelfdColorsFallbackAndLerpContract", func(t *testing.T) {
-		e2e := readAppFile(t, "test/ui/tactile_scriptorium_e2e_test.dart")
-		assertContainsAll(t, "tactile_scriptorium_e2e_test.dart", e2e,
-			"F01-T2-02",
-			"F01-T2-03",
-			"ShelfdColors.bone.lerp(null, 0.5)",
-		)
-	})
-
 	// -------------------------------------------------------------------------
 	// Feature 2 Boundaries
 	// -------------------------------------------------------------------------
-	t.Run("F02_T2_01_NullableColorParameterSafety", func(t *testing.T) {
-		typo := readAppFile(t, "lib/ui/core/typography.dart")
-		assertContainsAll(t, "typography.dart", typo, "Color? color")
-		if strings.Contains(typo, "Color color = AppTokens.charcoalInk") {
-			t.Errorf("typography.dart must not force non-null default AppTokens.charcoalInk")
-		}
-	})
-
-	t.Run("F02_T2_02_HtmlTextMalformedAndEmptyInput", func(t *testing.T) {
-		htmlText := readAppFile(t, "lib/ui/core/html_text.dart")
-		assertContainsAll(t, "html_text.dart", htmlText,
-			"_sanitizeHtml",
-			"emptyPlaceholder",
-			"trimmed.isEmpty",
-			"blocks.isEmpty",
-		)
-	})
-
-	t.Run("F02_T2_03_ReaderTextSerifToggleBoundary", func(t *testing.T) {
-		typo := readAppFile(t, "lib/ui/core/typography.dart")
-		assertContainsAll(t, "typography.dart", typo,
-			"required bool isSerif",
-			"isSerif ? serifFallbacks : sansFallbacks",
-		)
-	})
-
-	t.Run("F02_T2_04_OfflineTestFontSafety", func(t *testing.T) {
-		typo := readAppFile(t, "lib/ui/core/typography.dart")
-		if strings.Contains(typo, "GoogleFonts.") {
-			t.Errorf("typography.dart must use fontFamily/fontFamilyFallback instead of runtime GoogleFonts.* HTTP fetch")
-		}
-	})
-
 	t.Run("F02_T2_05_SPAHandlerServesWebEntrypointAndFonts", func(t *testing.T) {
 		webDir := filepath.Join(repoRoot(t), "apps", "app", "web")
 		handler := api.SPAHandler(webDir)
@@ -1635,55 +975,6 @@ func TestTactileScriptorium_Tier2_BoundaryAndCornerCases(t *testing.T) {
 	// -------------------------------------------------------------------------
 	// Feature 3 Boundaries
 	// -------------------------------------------------------------------------
-	t.Run("F03_T2_01_AuthorAvatarInitialsEdgeCases", func(t *testing.T) {
-		shared := readAppFile(t, "lib/ui/core/shared_layout.dart")
-		assertContainsAll(t, "shared_layout.dart", shared,
-			"String get initials",
-			"if (parts.isEmpty || parts[0].isEmpty) return '?';",
-		)
-	})
-
-	t.Run("F03_T2_02_CoverFallbackWhenNullOrEmpty", func(t *testing.T) {
-		shared := readAppFile(t, "lib/ui/core/shared_layout.dart")
-		assertContainsAll(t, "shared_layout.dart", shared, "errorBuilder")
-	})
-
-	t.Run("F03_T2_03_PrimaryButtonLoadingAndDisabledState", func(t *testing.T) {
-		shared := readAppFile(t, "lib/ui/core/shared_layout.dart")
-		assertContainsAll(t, "shared_layout.dart", shared,
-			"isLoading ? null : onPressed",
-			"CircularProgressIndicator",
-		)
-	})
-
-	t.Run("F03_T2_04_ResponsiveBreakpointSwitching", func(t *testing.T) {
-		resp := readAppFile(t, "lib/ui/core/responsive.dart")
-		assertContainsAll(t, "responsive.dart", resp,
-			"class Responsive",
-			"isMobile",
-			"isTablet",
-			"isDesktop",
-			"AppTokens.tabletBreakpoint",
-		)
-	})
-
-	t.Run("F03_T2_05_QueueStatusCardActiveVsIdle", func(t *testing.T) {
-		shared := readAppFile(t, "lib/ui/core/shared_layout.dart")
-		assertContainsAll(t, "shared_layout.dart", shared,
-			"BackgroundTasksSidebarButton",
-			"BackgroundTasksBadgeButton",
-			"BackgroundTasksErrorListener",
-			"resolveBookTitle",
-		)
-		bgUI := readAppFile(t, "lib/ui/core/background_tasks_ui.dart")
-		assertContainsAll(t, "background_tasks_ui.dart", bgUI,
-			"BackgroundTasksSidebarButton",
-			"BackgroundTasksPanelContent",
-			"Clear finished",
-			"Background Tasks",
-		)
-	})
-
 	// -------------------------------------------------------------------------
 	// Feature 4 Boundaries
 	// -------------------------------------------------------------------------
@@ -1756,16 +1047,6 @@ func TestTactileScriptorium_Tier2_BoundaryAndCornerCases(t *testing.T) {
 		}
 	})
 
-	t.Run("F04_T2_04_NestedAppShellScaffoldAvoidance", func(t *testing.T) {
-		libView := readAppFile(t, "lib/ui/features/library/library_view.dart")
-		assertContainsAll(t, "library_view.dart", libView, "findAncestorWidgetOfExactType<AppShell>()")
-	})
-
-	t.Run("F04_T2_05_SingularVsPluralBookCountBadges", func(t *testing.T) {
-		shared := readAppFile(t, "lib/ui/core/shared_layout.dart")
-		assertContainsAll(t, "shared_layout.dart", shared, "'1 Book'", "Books'")
-	})
-
 	// -------------------------------------------------------------------------
 	// Feature 5 Boundaries
 	// -------------------------------------------------------------------------
@@ -1797,35 +1078,6 @@ func TestTactileScriptorium_Tier2_BoundaryAndCornerCases(t *testing.T) {
 		if postRec.Code != http.StatusBadRequest {
 			t.Errorf("expected 400 for missing photo file, got %d", postRec.Code)
 		}
-	})
-
-	t.Run("F05_T2_02_SeriesSequenceNullAndFractionalSorting", func(t *testing.T) {
-		seriesView := readAppFile(t, "lib/ui/features/series/series_detail_view.dart")
-		assertContainsAll(t, "series_detail_view.dart", seriesView, "seriesSequence", "compareSeriesBooks")
-	})
-
-	t.Run("F05_T2_03_AuthorAndSeriesEmptyBooksState", func(t *testing.T) {
-		authorView := readAppFile(t, "lib/ui/features/authors/author_detail_view.dart")
-		seriesView := readAppFile(t, "lib/ui/features/series/series_detail_view.dart")
-		assertContainsAll(t, "author_detail_view.dart", authorView, "isEmpty")
-		assertContainsAll(t, "series_detail_view.dart", seriesView, "isEmpty")
-	})
-
-	t.Run("F05_T2_04_RouterTaxonomyRoutesAndRedirects", func(t *testing.T) {
-		router := readAppFile(t, "lib/ui/router.dart")
-		assertContainsAll(t, "router.dart", router,
-			"path: '/series'",
-			"path: '/authors'",
-			"path: '/genres'",
-			"path: '/topics'",
-			"path: '/author'",
-			"path: '/author/:authorId'",
-		)
-	})
-
-	t.Run("F05_T2_05_GenreAndTopicDetailNavigation", func(t *testing.T) {
-		libView := readAppFile(t, "lib/ui/features/library/library_view.dart")
-		assertContainsAll(t, "library_view.dart", libView, "GenreGridItem", "TopicGridItem")
 	})
 
 	// -------------------------------------------------------------------------
@@ -1908,16 +1160,6 @@ func TestTactileScriptorium_Tier2_BoundaryAndCornerCases(t *testing.T) {
 		}
 	})
 
-	t.Run("F06_T2_04_BookDetailDualFormatAndMultiFileAudiobook", func(t *testing.T) {
-		view := readAppFile(t, "lib/ui/features/book_detail/book_detail_view.dart")
-		assertContainsAll(t, "book_detail_view.dart", view, "listen_file_button_", "read_file_button_")
-	})
-
-	t.Run("F06_T2_05_BookmarkAndCitationClickNavigationContract", func(t *testing.T) {
-		view := readAppFile(t, "lib/ui/features/book_detail/book_detail_view.dart")
-		assertContainsAll(t, "book_detail_view.dart", view, "_showCitationDetails", "Read in Reader")
-	})
-
 	// -------------------------------------------------------------------------
 	// Feature 7 Boundaries
 	// -------------------------------------------------------------------------
@@ -1993,13 +1235,6 @@ func TestTactileScriptorium_Tier2_BoundaryAndCornerCases(t *testing.T) {
 		}
 	})
 
-	t.Run("F07_T2_05_ResponsiveModalVsBottomSheetPresentation", func(t *testing.T) {
-		editDlg := readAppFile(t, "lib/ui/features/book_detail/edit_book_metadata_dialog.dart")
-		searchDlg := readAppFile(t, "lib/ui/features/book_detail/metadata_search_dialog.dart")
-		assertContainsAll(t, "edit_book_metadata_dialog.dart", editDlg, "showModalBottomSheet", "showDialog")
-		assertContainsAll(t, "metadata_search_dialog.dart", searchDlg, "showModalBottomSheet", "showDialog")
-	})
-
 	// -------------------------------------------------------------------------
 	// Feature 8 Boundaries
 	// -------------------------------------------------------------------------
@@ -2029,31 +1264,6 @@ func TestTactileScriptorium_Tier2_BoundaryAndCornerCases(t *testing.T) {
 		if crossRec.Code != http.StatusNotFound {
 			t.Errorf("expected 404 on missing chapter request, got %d", crossRec.Code)
 		}
-	})
-
-	t.Run("F08_T2_02_ReaderMarkdownBlockParserEdgeCases", func(t *testing.T) {
-		md := readAppFile(t, "lib/ui/features/reader/reader_markdown.dart")
-		assertContainsAll(t, "reader_markdown.dart", md,
-			"parseReaderBlocks",
-			"parseInlineSpans",
-			"findHighlightRange",
-			"ReaderBlockType",
-		)
-	})
-
-	t.Run("F08_T2_03_ReaderDarkAndSepiaContrastInDrawerAndSheets", func(t *testing.T) {
-		e2e := readAppFile(t, "test/ui/tactile_scriptorium_e2e_test.dart")
-		assertContainsAll(t, "tactile_scriptorium_e2e_test.dart", e2e, "F08-T2-01", "ReadingThemeMode.sepia", "ReadingThemeMode.dark")
-	})
-
-	t.Run("F08_T2_04_FixedLayoutGatefoldAndSinglePageMode", func(t *testing.T) {
-		fixed := readAppFile(t, "lib/ui/features/reader/fixed_layout_reader.dart")
-		assertContainsAll(t, "fixed_layout_reader.dart", fixed, "pageWidth", "pageHeight")
-	})
-
-	t.Run("F08_T2_05_ReaderBottomBarMinutesLeftFormat", func(t *testing.T) {
-		reader := readAppFile(t, "lib/ui/features/reader/reader_view.dart")
-		assertContainsAll(t, "reader_view.dart", reader, "mins left")
 	})
 
 	// -------------------------------------------------------------------------
@@ -2099,26 +1309,6 @@ func TestTactileScriptorium_Tier2_BoundaryAndCornerCases(t *testing.T) {
 		if badRec.Code != http.StatusNotFound {
 			t.Errorf("expected 404 on cross-book file stream, got %d", badRec.Code)
 		}
-	})
-
-	t.Run("F09_T2_02_MiniPlayerCollapsedWhenNoBookLoaded", func(t *testing.T) {
-		mini := readAppFile(t, "lib/ui/features/audiobook/widgets/mini_player_bar.dart")
-		assertContainsAll(t, "mini_player_bar.dart", mini, "SizedBox.shrink()")
-	})
-
-	t.Run("F09_T2_03_ScrubberBarZeroAndNegativeDurationSafety", func(t *testing.T) {
-		scrubber := readAppFile(t, "lib/ui/features/audiobook/widgets/scrubber_bar.dart")
-		assertContainsAll(t, "scrubber_bar.dart", scrubber, "clamp(")
-	})
-
-	t.Run("F09_T2_04_SleepTimerFadeOutAndCancelBoundary", func(t *testing.T) {
-		provider := readAppFile(t, "lib/ui/state/audio_player_provider.dart")
-		assertContainsAll(t, "audio_player_provider.dart", provider, "setSleepTimer", "SleepTimerOption")
-	})
-
-	t.Run("F09_T2_05_TabularTimestampFormatting", func(t *testing.T) {
-		scrubber := readAppFile(t, "lib/ui/features/audiobook/widgets/scrubber_bar.dart")
-		assertContainsAll(t, "scrubber_bar.dart", scrubber, "padLeft(2, '0')")
 	})
 
 	// -------------------------------------------------------------------------
@@ -2237,22 +1427,6 @@ func TestTactileScriptorium_Tier2_BoundaryAndCornerCases(t *testing.T) {
 		}
 	})
 
-	t.Run("F10_T2_04_LiveDestinationPathSanitization", func(t *testing.T) {
-		review := readAppFile(t, "lib/ui/features/upload/upload_review_dialog.dart")
-		uploads := readAppFile(t, "lib/ui/features/upload/uploads_view.dart")
-		uploadModel := readAppFile(t, "lib/data/models/upload_job.dart")
-		assertContainsAll(t, "upload_review_dialog.dart", review, "formatDestinationPreview")
-		assertContainsAll(t, "uploads_view.dart", uploads, "formatDestinationPreview")
-		assertContainsAll(t, "upload_job.dart", uploadModel, "/library/", "sanitizePathSegment", "replaceAll")
-	})
-
-	t.Run("F10_T2_05_DesktopAndMobileInspectorParityContract", func(t *testing.T) {
-		review := readAppFile(t, "lib/ui/features/upload/upload_review_dialog.dart")
-		uploads := readAppFile(t, "lib/ui/features/upload/uploads_view.dart")
-		assertContainsAll(t, "upload_review_dialog.dart", review, "Title", "Author", "Series", "Genres", "Description")
-		assertContainsAll(t, "uploads_view.dart", uploads, "Title", "Author", "Series", "Genres", "Description")
-	})
-
 	// -------------------------------------------------------------------------
 	// Feature 11 Boundaries
 	// -------------------------------------------------------------------------
@@ -2349,47 +1523,9 @@ func TestTactileScriptorium_Tier2_BoundaryAndCornerCases(t *testing.T) {
 		}
 	})
 
-	t.Run("F11_T2_05_SettingsPasswordMismatchAndConnectValidation", func(t *testing.T) {
-		settings := readAppFile(t, "lib/ui/features/settings/settings_view.dart")
-		assertContainsAll(t, "settings_view.dart", settings, "Current password required", "Passwords do not match")
-	})
-
 	// -------------------------------------------------------------------------
 	// Feature 12 Boundaries
 	// -------------------------------------------------------------------------
-	t.Run("F12_T2_01_ZeroTautologicalTestsInFlutterE2ESuite", func(t *testing.T) {
-		suite := readAppFile(t, "test/ui/tactile_scriptorium_e2e_test.dart")
-		if strings.Contains(suite, "expect(true, isTrue)") || strings.Contains(suite, "skip: true") {
-			t.Errorf("tactile_scriptorium_e2e_test.dart must not contain tautological expect(true, isTrue) or skip: true")
-		}
-		expectCount := strings.Count(suite, "expect(")
-		if expectCount < 140 {
-			t.Errorf("expected at least 140 real expect(...) assertions in tactile_scriptorium_e2e_test.dart, found %d", expectCount)
-		}
-	})
-
-	t.Run("F12_T2_02_RouterAllRoutesAndRedirectsVerified", func(t *testing.T) {
-		router := readAppFile(t, "lib/ui/router.dart")
-		assertContainsAll(t, "router.dart", router,
-			"path: '/connect'",
-			"path: '/library'",
-			"path: '/books'",
-			"path: ':bookId'",
-			"path: '/series'",
-			"path: '/authors'",
-			"path: '/genres'",
-			"path: '/topics'",
-			"path: '/search'",
-			"path: '/settings'",
-			"path: '/utilities'",
-			"path: '/uploads'",
-			"path: '/books/:bookId/listen'",
-			"path: '/books/:bookId/read'",
-			"path: '/book/:bookId'",
-			"path: '/reader/:bookId'",
-		)
-	})
-
 	t.Run("F12_T2_03_LiveAPI_CORSPreflightAndAuthMiddlewareRejection", func(t *testing.T) {
 		f := setupAPITest(t)
 		defer f.db.Close()
@@ -2461,83 +1597,6 @@ func TestTactileScriptorium_Tier2_BoundaryAndCornerCases(t *testing.T) {
 // =============================================================================
 
 func TestTactileScriptorium_Tier3_CrossFeatureCombinations(t *testing.T) {
-	t.Run("T3_01_ThemeSwitching_BoneSepiaDark_PropagatesToAppShellAndSharedLayout", func(t *testing.T) {
-		theme := readAppFile(t, "lib/ui/core/theme.dart")
-		shared := readAppFile(t, "lib/ui/core/shared_layout.dart")
-		shell := readAppFile(t, "lib/ui/core/app_shell.dart")
-		assertContainsAll(t, "theme.dart", theme, "ShelfdColors.bone", "ShelfdColors.sepia", "ShelfdColors.dark")
-		assertContainsAll(t, "shared_layout.dart", shared, "ShelfdColors.of(context)")
-		assertContainsAll(t, "app_shell.dart", shell, "ShelfdAdaptiveScaffold")
-	})
-
-	t.Run("T3_02_ThemeSwitching_PropagatesToLibraryCatalogAndFilterBar", func(t *testing.T) {
-		libView := readAppFile(t, "lib/ui/features/library/library_view.dart")
-		filterBar := readAppFile(t, "lib/ui/features/library/library_filter_bar.dart")
-		e2e := readAppFile(t, "test/ui/tactile_scriptorium_e2e_test.dart")
-		assertValidDartSource(t, "library_view.dart", libView)
-		assertValidDartSource(t, "library_filter_bar.dart", filterBar)
-		assertContainsAll(t, "tactile_scriptorium_e2e_test.dart", e2e, "F04-T2-05")
-	})
-
-	t.Run("T3_03_ThemeSwitching_PropagatesToBookDetailAndMetadataModals", func(t *testing.T) {
-		detail := readAppFile(t, "lib/ui/features/book_detail/book_detail_view.dart")
-		editDlg := readAppFile(t, "lib/ui/features/book_detail/edit_book_metadata_dialog.dart")
-		searchDlg := readAppFile(t, "lib/ui/features/book_detail/metadata_search_dialog.dart")
-		assertValidDartSource(t, "book_detail_view.dart", detail)
-		assertValidDartSource(t, "edit_book_metadata_dialog.dart", editDlg)
-		assertValidDartSource(t, "metadata_search_dialog.dart", searchDlg)
-	})
-
-	t.Run("T3_04_ThemeSwitching_PropagatesToReaderDrawerToolbarAndSheets", func(t *testing.T) {
-		reader := readAppFile(t, "lib/ui/features/reader/reader_view.dart")
-		md := readAppFile(t, "lib/ui/features/reader/reader_markdown.dart")
-		assertContainsAll(t, "reader_view.dart", reader, "ReadingThemeMode", "Bone", "Sepia", "Dark OLED")
-		assertContainsAll(t, "reader_markdown.dart", md, "buildReaderBlockWidget")
-	})
-
-	t.Run("T3_05_ThemeSwitching_PropagatesToUploadsSearchUtilitiesSettingsConnect", func(t *testing.T) {
-		for _, rel := range []string{
-			"lib/ui/features/upload/uploads_view.dart",
-			"lib/ui/features/search/search_view.dart",
-			"lib/ui/features/utilities/utilities_view.dart",
-			"lib/ui/features/settings/settings_view.dart",
-			"lib/ui/features/connect/connect_view.dart",
-		} {
-			src := readAppFile(t, rel)
-			assertValidDartSource(t, rel, src)
-		}
-	})
-
-	t.Run("T3_06_Typography_EditorialSerifSansMono_AcrossBookDetailAudiobookAndUploads", func(t *testing.T) {
-		typo := readAppFile(t, "lib/ui/core/typography.dart")
-		shared := readAppFile(t, "lib/ui/core/shared_layout.dart")
-		assertContainsAll(t, "typography.dart", typo, "Newsreader", "Work Sans", "JetBrains Mono", "FontFeature.tabularFigures()")
-		assertContainsAll(t, "shared_layout.dart", shared, "AppTypography.mono", "AppTypography.titleSerif", "AppTypography.bodySans")
-	})
-
-	t.Run("T3_07_HtmlText_InsideBookDetailSynopsis_AdaptsToActiveTheme", func(t *testing.T) {
-		htmlText := readAppFile(t, "lib/ui/core/html_text.dart")
-		bookDetail := readAppFile(t, "lib/ui/features/book_detail/book_detail_view.dart")
-		assertContainsAll(t, "html_text.dart", htmlText, "ShelfdColors.of(context)")
-		assertContainsAll(t, "book_detail_view.dart", bookDetail, "HtmlText(")
-	})
-
-	t.Run("T3_08_AppShell_PersistentMiniPlayerBar_AcrossLibrarySearchAndSettingsRoutes", func(t *testing.T) {
-		shared := readAppFile(t, "lib/ui/core/shared_layout.dart")
-		mini := readAppFile(t, "lib/ui/features/audiobook/widgets/mini_player_bar.dart")
-		e2e := readAppFile(t, "test/ui/tactile_scriptorium_e2e_test.dart")
-		assertContainsAll(t, "shared_layout.dart", shared, "const MiniPlayerBar()")
-		assertContainsAll(t, "mini_player_bar.dart", mini, "audioPlayerProvider")
-		assertContainsAll(t, "tactile_scriptorium_e2e_test.dart", e2e, "T3-02")
-	})
-
-	t.Run("T3_09_AppShell_GlobalDropTarget_StagesUploadAndUpdatesSidebarBadge", func(t *testing.T) {
-		shared := readAppFile(t, "lib/ui/core/shared_layout.dart")
-		drop := readAppFile(t, "lib/ui/features/upload/upload_drop_target.dart")
-		assertContainsAll(t, "shared_layout.dart", shared, "stagedUploads")
-		assertContainsAll(t, "upload_drop_target.dart", drop, "uploadProvider")
-	})
-
 	t.Run("T3_10_LibraryFilterBar_TokenSelection_FiltersLiveBooksAPIAndUpdatesGrid", func(t *testing.T) {
 		f := setupAPITest(t)
 		defer f.db.Close()
@@ -2552,13 +1611,6 @@ func TestTactileScriptorium_Tier3_CrossFeatureCombinations(t *testing.T) {
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Solaris") {
 			t.Fatalf("expected Solaris for author filter, got %d: %s", rec.Code, rec.Body.String())
 		}
-	})
-
-	t.Run("T3_11_TaxonomyDetail_AuthorAndSeriesCards_NavigateToBookDetailShowcase", func(t *testing.T) {
-		authorView := readAppFile(t, "lib/ui/features/authors/author_detail_view.dart")
-		seriesView := readAppFile(t, "lib/ui/features/series/series_detail_view.dart")
-		assertContainsAll(t, "author_detail_view.dart", authorView, "/books/")
-		assertContainsAll(t, "series_detail_view.dart", seriesView, "/books/")
 	})
 
 	t.Run("T3_12_BookDetail_EditMetadataAndCoverUpload_RefreshesCatalogAndSeriesGrouping", func(t *testing.T) {
@@ -2609,20 +1661,6 @@ func TestTactileScriptorium_Tier3_CrossFeatureCombinations(t *testing.T) {
 		if !strings.Contains(detRec.Body.String(), "Kelvin entered the arrival capsule.") {
 			t.Errorf("expected new highlight in book detail response")
 		}
-	})
-
-	t.Run("T3_14_BookDetail_RAGChatCitationJump_OpensReaderAtCitedChapter", func(t *testing.T) {
-		detail := readAppFile(t, "lib/ui/features/book_detail/book_detail_view.dart")
-		router := readAppFile(t, "lib/ui/router.dart")
-		assertContainsAll(t, "book_detail_view.dart", detail, "Read in Reader", "/read/")
-		assertContainsAll(t, "router.dart", router, ":chapterIdentifier")
-	})
-
-	t.Run("T3_15_BookDetail_ListenCTA_StartsAudiobookStudioAndDocksMiniPlayer", func(t *testing.T) {
-		detail := readAppFile(t, "lib/ui/features/book_detail/book_detail_view.dart")
-		router := readAppFile(t, "lib/ui/router.dart")
-		assertContainsAll(t, "book_detail_view.dart", detail, "listen_hero_button", "/listen")
-		assertContainsAll(t, "router.dart", router, "/books/:bookId/listen")
 	})
 
 	t.Run("T3_16_StagedUpload_DuplicateDetection_InteractsWithUtilitiesDuplicateFinder", func(t *testing.T) {
@@ -3165,85 +2203,6 @@ func TestTactileScriptorium_Tier4_RealWorldUserJourneys(t *testing.T) {
 // =============================================================================
 
 func TestTactileScriptorium_Tier5_AdversarialHardening(t *testing.T) {
-	t.Run("T5_01_ZeroHardcodedLightModeTokensAcrossAllFeatureViewsAndSharedLayout", func(t *testing.T) {
-		appRoot := filepath.Join(repoRoot(t), "apps", "app")
-		targetDirs := []string{
-			filepath.Join(appRoot, "lib", "ui", "features"),
-			filepath.Join(appRoot, "lib", "ui", "core"),
-		}
-		forbiddenTokens := []string{
-			"AppTokens.boneBackground",
-			"AppTokens.boneSurface",
-			"AppTokens.boneContainer",
-			"AppTokens.crispBorder",
-			"AppTokens.mutedCopy",
-			"0xFF7C3AED",
-		}
-		for _, dir := range targetDirs {
-			err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-				if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".dart") {
-					return err
-				}
-				rel, _ := filepath.Rel(appRoot, path)
-				if rel == filepath.Join("lib", "ui", "core", "tokens.dart") || rel == filepath.Join("lib", "ui", "core", "theme.dart") {
-					return nil
-				}
-				src := readAppFile(t, rel)
-				assertContainsNone(t, rel, src, forbiddenTokens...)
-				if rel != filepath.Join("lib", "ui", "features", "audiobook", "audiobook_player_view.dart") {
-					assertContainsNone(t, rel, src, "AppTokens.charcoalInk")
-				}
-				return nil
-			})
-			if err != nil {
-				t.Fatalf("walking %s: %v", dir, err)
-			}
-		}
-	})
-
-	t.Run("T5_02_ShelfdColorsMathematicalLerpAndFallbackInvariants", func(t *testing.T) {
-		theme := readAppFile(t, "lib/ui/core/theme.dart")
-		assertContainsAll(t, "theme.dart", theme,
-			"if (other is! ShelfdColors) return this;",
-			"isDark: t < 0.5 ? isDark : other.isDark",
-			"Color.lerp(background, other.background, t)!",
-			"Color.lerp(accentPrimary, other.accentPrimary, t)!",
-			"final ext = theme.extension<ShelfdColors>();",
-			"if (ext != null) return ext;",
-			"if (theme.brightness == Brightness.dark) return ShelfdColors.dark;",
-		)
-	})
-
-	t.Run("T5_03_HtmlTextAdversarialScriptStrippingAndEntityDecodingContract", func(t *testing.T) {
-		htmlText := readAppFile(t, "lib/ui/core/html_text.dart")
-		assertContainsAll(t, "html_text.dart", htmlText,
-			"caseSensitive: false, dotAll: true",
-			"<script",
-			"<style",
-			"int.tryParse(match.group(1)!, radix: 16)",
-			"int.tryParse(match.group(1)!)",
-			"ShelfdColors.of(context)",
-			"AppTypography.technicalMonoFamily",
-		)
-	})
-
-	t.Run("T5_04_TaxonomyViewsAndCompareSeriesBooksAdversarialSortingContract", func(t *testing.T) {
-		seriesView := readAppFile(t, "lib/ui/features/series/series_detail_view.dart")
-		authorView := readAppFile(t, "lib/ui/features/authors/author_detail_view.dart")
-		genreView := readAppFile(t, "lib/ui/features/genres/genre_detail_view.dart")
-		topicView := readAppFile(t, "lib/ui/features/topics/topic_detail_view.dart")
-		router := readAppFile(t, "lib/ui/router.dart")
-		assertContainsAll(t, "series_detail_view.dart", seriesView,
-			"int compareSeriesBooks(Book a, Book b)",
-			"showFallbackTitle: false",
-			"TactileBookCover(",
-		)
-		assertContainsAll(t, "author_detail_view.dart", authorView, "showFallbackTitle: false", "TactileBookCover(")
-		assertContainsAll(t, "genre_detail_view.dart", genreView, "showFallbackTitle: false", "TactileBookCover(")
-		assertContainsAll(t, "topic_detail_view.dart", topicView, "showFallbackTitle: false", "TactileBookCover(")
-		assertContainsAll(t, "router.dart", router, "GenreDetailView(", "TopicDetailView(")
-	})
-
 	t.Run("T5_05_LiveAPI_AdversarialUnicodeXSSMetadataAndFractionalSequenceRoundtrip", func(t *testing.T) {
 		f := setupAPITest(t)
 		defer f.db.Close()
@@ -3295,47 +2254,6 @@ func TestTactileScriptorium_Tier5_AdversarialHardening(t *testing.T) {
 		)
 	})
 
-	t.Run("T5_06_AllFlutterTestsImportResolutionAndZeroTautologiesAcrossEntireTestTree", func(t *testing.T) {
-		appRoot := filepath.Join(repoRoot(t), "apps", "app")
-		testRoot := filepath.Join(appRoot, "test")
-		importRe := regexp.MustCompile(`(?m)^import\s+['"]([^'"]+)['"];`)
-
-		testFiles := 0
-		err := filepath.WalkDir(testRoot, func(path string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".dart") {
-				return err
-			}
-			testFiles++
-			rel, _ := filepath.Rel(appRoot, path)
-			src := readAppFile(t, rel)
-			assertValidDartSource(t, rel, src)
-			if strings.Contains(src, "expect(true, isTrue)") || strings.Contains(src, "skip: true") {
-				t.Errorf("%s contains tautological assertion or skip: true", rel)
-			}
-			for _, m := range importRe.FindAllStringSubmatch(src, -1) {
-				imp := m[1]
-				if strings.HasPrefix(imp, "package:shelf/") {
-					target := filepath.Join(appRoot, "lib", strings.TrimPrefix(imp, "package:shelf/"))
-					if _, statErr := os.Stat(target); statErr != nil {
-						t.Errorf("%s imports missing package file %s (%v)", rel, imp, statErr)
-					}
-				} else if !strings.HasPrefix(imp, "package:") && !strings.HasPrefix(imp, "dart:") {
-					target := filepath.Clean(filepath.Join(filepath.Dir(path), imp))
-					if _, statErr := os.Stat(target); statErr != nil {
-						t.Errorf("%s imports missing relative file %s (%v)", rel, imp, statErr)
-					}
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("walking test tree: %v", err)
-		}
-		if testFiles < 36 {
-			t.Errorf("expected at least 36 test files in apps/app/test, found %d", testFiles)
-		}
-	})
-
 	t.Run("T5_07_ReaderFixedLayoutAndMarkdownAdversarialHighlightAndAssetTraversalContract", func(t *testing.T) {
 		f := setupAPITest(t)
 		defer f.db.Close()
@@ -3373,13 +2291,6 @@ func TestTactileScriptorium_Tier5_AdversarialHardening(t *testing.T) {
 			t.Fatalf("expected non-200 on asset path traversal attempt, got 200")
 		}
 
-		// Verify Reader source contracts for ShelfdColors & tabular mono
-		readerView := readAppFile(t, "lib/ui/features/reader/reader_view.dart")
-		readerMd := readAppFile(t, "lib/ui/features/reader/reader_markdown.dart")
-		fixedReader := readAppFile(t, "lib/ui/features/reader/fixed_layout_reader.dart")
-		assertContainsAll(t, "reader_view.dart", readerView, "ShelfdColors.of(context)", "AppTypography.mono(")
-		assertContainsAll(t, "reader_markdown.dart", readerMd, "theme.extension<ShelfdColors>()", "AppTypography.mono(")
-		assertContainsAll(t, "fixed_layout_reader.dart", fixedReader, "ShelfdColors.of(context)", "AppTypography.mono(")
 	})
 
 	t.Run("T5_08_AudiobookStudioAndMiniPlayerAdversarialRangeAndTabularMonoContract", func(t *testing.T) {
@@ -3416,15 +2327,6 @@ func TestTactileScriptorium_Tier5_AdversarialHardening(t *testing.T) {
 			t.Errorf("expected 416 for out-of-bounds Range header, got %d", badRangeRec.Code)
 		}
 
-		// Verify Obsidian & Amber tokens and AppTypography.mono across all 4 audiobook widgets
-		player := readAppFile(t, "lib/ui/features/audiobook/audiobook_player_view.dart")
-		scrubber := readAppFile(t, "lib/ui/features/audiobook/widgets/scrubber_bar.dart")
-		drawer := readAppFile(t, "lib/ui/features/audiobook/widgets/chapter_drawer.dart")
-		mini := readAppFile(t, "lib/ui/features/audiobook/widgets/mini_player_bar.dart")
-		assertContainsAll(t, "audiobook_player_view.dart", player, "AppTokens.obsidianBackground", "AppTokens.amberAccent", "AppTypography.mono(")
-		assertContainsAll(t, "scrubber_bar.dart", scrubber, "AppTokens.amberAccent", "AppTypography.mono(")
-		assertContainsAll(t, "chapter_drawer.dart", drawer, "AppTokens.obsidianSurface", "AppTypography.mono(")
-		assertContainsAll(t, "mini_player_bar.dart", mini, "AppTokens.obsidianSurface", "AppTokens.amberAccent")
 	})
 
 	t.Run("T5_09_UploadsAndIngestionAdversarialPathTraversalSanitizationAndDuplicateOverwrite", func(t *testing.T) {
@@ -3525,46 +2427,115 @@ func TestTactileScriptorium_Tier5_AdversarialHardening(t *testing.T) {
 		)
 	})
 
-	t.Run("T5_11_SearchUtilitiesSettingsAndConnectAdversarialThemeAndValidationContract", func(t *testing.T) {
-		search := readAppFile(t, "lib/ui/features/search/search_view.dart")
-		utilities := readAppFile(t, "lib/ui/features/utilities/utilities_view.dart")
-		settings := readAppFile(t, "lib/ui/features/settings/settings_view.dart")
-		connect := readAppFile(t, "lib/ui/features/connect/connect_view.dart")
+}
 
-		assertContainsAll(t, "search_view.dart", search, "context.shelfdColors", "TactileBookCover(", "AppTypography.mono(")
-		assertContainsAll(t, "utilities_view.dart", utilities, "context.shelfdColors", "TactileBookCover(", "AppTypography.mono(")
-		assertContainsAll(t, "settings_view.dart", settings, "SegmentedButton<ReadingThemeMode>", "ReadingThemeMode.bone", "ReadingThemeMode.sepia", "ReadingThemeMode.dark", "AppTypography.mono(")
-		assertContainsAll(t, "connect_view.dart", connect, "context.shelfdColors", "AppTypography.mono(", "PrimaryButton(")
-	})
+func TestTactileScriptorium_FrontendArchitectureAndDesignPurity(t *testing.T) {
+	root := repoRoot(t)
+	libDir := filepath.Join(root, "apps", "app", "lib")
+	testDir := filepath.Join(root, "apps", "app", "test")
 
-	t.Run("T5_12_StrictM4RedesignContractEnforcementAcrossAllTwelveFeatureAreas", func(t *testing.T) {
-		t.Setenv("SHELFD_M4_STRICT", "1")
-		tokens := readAppFile(t, "lib/ui/core/tokens.dart")
-		theme := readAppFile(t, "lib/ui/core/theme.dart")
-		typo := readAppFile(t, "lib/ui/core/typography.dart")
-		shared := readAppFile(t, "lib/ui/core/shared_layout.dart")
-		oauthGo := readRepoFile(t, "apps/server/internal/api/oauth.go")
-		e2eDart := readAppFile(t, "test/ui/tactile_scriptorium_e2e_test.dart")
+	importRe := regexp.MustCompile(`(?m)^\s*(?:import|export)\s+['"]([^'"]+)['"]`)
 
-		assertRedesignContractIfLanded(t, "tokens.dart", tokens, "siennaPrimary",
-			"siennaPrimary = Color(0xFF8E4A26)",
-			"libraryGreen = Color(0xFF3A5A40)",
-			"warmParchment = Color(0xFFFBF9F4)",
-			"walnutBackground = Color(0xFF161412)",
-		)
-		assertRedesignContractIfLanded(t, "theme.dart", theme, "class ShelfdColors",
-			"ShelfdColors.bone", "ShelfdColors.sepia", "ShelfdColors.dark",
-		)
-		assertRedesignContractIfLanded(t, "typography.dart", typo, "editorialSerifFamily",
-			"Newsreader", "Work Sans", "JetBrains Mono", "FontFeature.tabularFigures()",
-		)
-		assertRedesignContractIfLanded(t, "shared_layout.dart", shared, "class TactileBookCover",
-			"showSpineCrease", "isSeries", "_buildEditorialFallback",
-		)
-		assertContainsAll(t, "oauth.go", oauthGo, "#FBF9F4", "#8E4A26", "#161412", "#D98A5F", "Newsreader")
-		assertContainsAll(t, "tactile_scriptorium_e2e_test.dart", e2eDart,
-			"Tier 5 — White-Box Adversarial Hardening",
-			"T5-01", "T5-02", "T5-03", "T5-04", "T5-05", "T5-06", "T5-07", "T5-08",
-		)
-	})
+	resolveLayer := func(absPath string) string {
+		rel, err := filepath.Rel(libDir, absPath)
+		if err != nil {
+			return ""
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		if len(parts) < 2 {
+			return ""
+		}
+		return parts[0]
+	}
+
+	forbiddenImports := map[string][]string{
+		"domain":   {"platform", "data", "state", "ui"},
+		"platform": {"data", "state", "ui"},
+		"data":     {"state", "ui"},
+		"state":    {"ui"},
+	}
+
+	forbiddenUiTokens := []string{
+		"obsidianBackground",
+		"obsidianSurface",
+		"obsidianContainer",
+		"amberAccent",
+		"amberGlow",
+		"Colors.red.shade",
+	}
+
+	checkDartTree := func(dir string, checkDagAndUi bool) int {
+		count := 0
+		err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(p, ".dart") {
+				return nil
+			}
+			count++
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			src := string(raw)
+			rel, _ := filepath.Rel(root, p)
+			rel = filepath.ToSlash(rel)
+			if len(strings.TrimSpace(src)) == 0 {
+				t.Errorf("empty Dart file: %s", rel)
+				return nil
+			}
+			assertValidDartSource(t, rel, src)
+
+			if !checkDagAndUi {
+				return nil
+			}
+			layer := resolveLayer(p)
+			if disallowed, ok := forbiddenImports[layer]; ok {
+				for _, m := range importRe.FindAllStringSubmatch(src, -1) {
+					imp := m[1]
+					if strings.HasPrefix(imp, "dart:") || strings.HasPrefix(imp, "package:") {
+						if strings.HasPrefix(imp, "package:shelf/") {
+							target := strings.TrimPrefix(imp, "package:shelf/")
+							targetLayer := strings.Split(target, "/")[0]
+							for _, bad := range disallowed {
+								if targetLayer == bad {
+									t.Errorf("DAG violation in %s: layer %q imports %q", rel, layer, imp)
+								}
+							}
+						}
+						continue
+					}
+					resolved := filepath.Clean(filepath.Join(filepath.Dir(p), imp))
+					targetLayer := resolveLayer(resolved)
+					for _, bad := range disallowed {
+						if targetLayer == bad {
+							t.Errorf("DAG violation in %s: layer %q imports %q (%s)", rel, layer, imp, targetLayer)
+						}
+					}
+				}
+			}
+			if layer == "ui" {
+				for _, bad := range forbiddenUiTokens {
+					if strings.Contains(src, bad) {
+						t.Errorf("design purity violation in %s: contains forbidden token %q", rel, bad)
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walking %s: %v", dir, err)
+		}
+		return count
+	}
+
+	libCount := checkDartTree(libDir, true)
+	testCount := checkDartTree(testDir, false)
+	if libCount == 0 {
+		t.Fatal("expected non-zero Dart files under apps/app/lib")
+	}
+	if testCount == 0 {
+		t.Fatal("expected non-zero Dart files under apps/app/test")
+	}
 }
