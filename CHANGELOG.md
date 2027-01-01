@@ -1,3 +1,10 @@
+# [1.45.0](https://github.com/theBenForce/shelfd/compare/v1.44.3...v1.45.0) (2027-01-01)
+
+
+### Features
+
+* **readalong:** sync page scrubbing and word tapping with audio playback ([#137](https://github.com/theBenForce/shelfd/issues/137)) ([48d401f](https://github.com/theBenForce/shelfd/commit/48d401f3c8b201c2df955819062aa0bde6b1d771))
+
 ## [1.44.3](https://github.com/theBenForce/shelfd/compare/v1.44.2...v1.44.3) (2027-01-01)
 
 
