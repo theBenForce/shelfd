@@ -1,333 +1,293 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import '../data/services/storage_service.dart';
-import '../data/utils/url_normalizer.dart';
-import 'core/app_shell.dart';
-import 'features/audiobook/audiobook_player_view.dart';
-import 'features/authors/author_detail_view.dart';
-import 'features/book_detail/book_detail_view.dart';
-import 'features/connect/connect_view.dart';
-import 'features/genres/genre_detail_view.dart';
-import 'features/library/library_view.dart';
-import 'features/plugins/catalog_browser_view.dart';
-import 'features/reader/shared/book_reader_dispatcher.dart';
-import 'features/search/search_view.dart';
-import 'features/series/series_detail_view.dart';
-import 'features/settings/settings_view.dart';
-import 'features/topics/topic_detail_view.dart';
-import 'features/upload/uploads_view.dart';
-import 'features/utilities/utilities_view.dart';
+import '../domain/catalog.dart';
+import '../domain/plugins.dart';
+import '../platform/network/url_normalizer.dart';
+import '../state/plugins_controller.dart';
+import '../state/session_controller.dart';
+import 'design/primitives.dart';
+import 'design/shell.dart';
+import 'features/audiobook/audiobook_player_screen.dart';
+import 'features/audiobook/mini_player_bar.dart';
+import 'features/book_detail/book_detail_screen.dart';
+import 'features/catalog/catalog_screen.dart';
+import 'features/catalog/facet_detail_screen.dart';
+import 'features/connect/connect_screen.dart';
+import 'features/plugins/plugin_action_dialog.dart';
+import 'features/plugins/plugin_catalog_screen.dart';
+import 'features/reader/reader_shell.dart';
+import 'features/search/search_screen.dart';
+import 'features/settings/settings_screen.dart';
+import 'features/uploads/uploads_screen.dart';
+import 'features/utilities/utilities_screen.dart';
 
-GoRouter createRouter({
-  required String initialLocation,
-  StorageService? storageService,
-  Listenable? refreshListenable,
-}) {
+final routerRefreshProvider = Provider<ValueNotifier<int>>((ref) {
+  final notifier = ValueNotifier<int>(0);
+  ref.listen(
+    authSessionProvider.select((s) => (s.isAuthenticated, s.isLoading)),
+    (_, _) => notifier.value++,
+  );
+  ref.onDispose(notifier.dispose);
+  return notifier;
+});
+
+String _preserveQuery(String basePath, Uri uri) {
+  if (uri.queryParameters.isEmpty) return basePath;
+  return Uri(path: basePath, queryParameters: uri.queryParameters).toString();
+}
+
+final appRouterProvider = Provider<GoRouter>((ref) {
+  final refresh = ref.watch(routerRefreshProvider);
+
   return GoRouter(
-    initialLocation: initialLocation,
-    refreshListenable: refreshListenable,
+    initialLocation: '/books',
+    refreshListenable: refresh,
     redirect: (context, state) {
-      if (storageService == null) return null;
-      final token = storageService.getAuthToken();
-      final hasToken = token != null && token.isNotEmpty;
-      final isConnect = state.matchedLocation == '/connect';
+      final session = ref.read(authSessionProvider);
+      final loc = state.matchedLocation;
+      final isConnect = loc == '/connect';
 
-      if (!hasToken && !isConnect) {
-        final safeRedirect = UrlNormalizer.sanitizeSameOriginRedirect(
-          state.uri.toString(),
-        );
-        if (safeRedirect != null &&
-            safeRedirect != '/' &&
-            safeRedirect != '/books') {
-          return '/connect?redirect=${Uri.encodeComponent(safeRedirect)}';
+      if (session.isLoading) return null;
+
+      if (!session.isAuthenticated && !isConnect) {
+        final next =
+            UrlNormalizer.sanitizeSameOriginRedirect(state.uri.toString());
+        if (next != null && next != '/connect') {
+          return Uri(path: '/connect', queryParameters: {'next': next})
+              .toString();
         }
         return '/connect';
       }
-      if (hasToken && isConnect) {
-        final safeRedirect = UrlNormalizer.sanitizeSameOriginRedirect(
-          state.uri.queryParameters['redirect'],
+
+      if (session.isAuthenticated && isConnect) {
+        final next = UrlNormalizer.sanitizeSameOriginRedirect(
+          state.uri.queryParameters['next'],
         );
-        return safeRedirect ?? '/books';
+        return next ?? '/books';
+      }
+
+      if (loc == '/') return _preserveQuery('/books', state.uri);
+      if (loc == '/library') return _preserveQuery('/books', state.uri);
+      if (loc == '/free-books') {
+        return _preserveQuery('/plugins/catalog', state.uri);
       }
       return null;
     },
     routes: [
       GoRoute(
         path: '/connect',
-        builder: (context, state) => const ConnectView(),
+        builder: (_, _) => const ConnectScreen(),
       ),
-      GoRoute(
-        path: '/library',
-        redirect: (context, state) {
-          final query = state.uri.hasQuery ? '?${state.uri.query}' : '';
-          return '/books$query';
-        },
-      ),
-
-      // ShellRoute: wraps primary tabs and detail pages in persistent AppShell
       ShellRoute(
-        builder: (context, state, child) => AppShell(child: child),
+        builder: (context, state, child) => ShelfdAppShell(
+          location: state.uri.toString(),
+          miniPlayer: const MiniPlayerBar(),
+          child: child,
+        ),
         routes: [
           GoRoute(
             path: '/books',
-            builder: (context, state) {
-              final filter = state.uri.queryParameters['filter'];
-              return LibraryView(
-                mode: LibraryViewMode.books,
-                initialFilter: filter,
-              );
-            },
-            routes: [
-              GoRoute(
-                path: ':bookId',
-                builder: (context, state) {
-                  final bookId = state.pathParameters['bookId'] ?? '';
-                  return BookDetailView(
-                    bookId: bookId,
-                  );
-                },
-              ),
-            ],
+            builder: (_, _) => const CatalogScreen(),
           ),
           GoRoute(
-            path: '/series',
-            builder: (context, state) => const LibraryView(
-              mode: LibraryViewMode.series,
+            path: '/series/:id',
+            builder: (_, state) => _SeriesFacetRoute(
+              seriesId: state.pathParameters['id']!,
             ),
-            routes: [
-              GoRoute(
-                path: ':seriesId',
-                builder: (context, state) {
-                  final seriesId = state.pathParameters['seriesId'] ?? '';
-                  final seriesName = state.uri.queryParameters['name'];
-                  return SeriesDetailView(
-                    seriesId: seriesId,
-                    seriesName: seriesName,
-                  );
-                },
-              ),
-            ],
           ),
           GoRoute(
-            path: '/authors',
-            builder: (context, state) => const LibraryView(
-              mode: LibraryViewMode.authors,
+            path: '/authors/:id',
+            builder: (_, state) => FacetDetailScreen(
+              kind: FacetKind.author,
+              facetId: state.pathParameters['id']!,
             ),
-            routes: [
-              GoRoute(
-                path: ':authorId',
-                builder: (context, state) {
-                  final authorId = state.pathParameters['authorId'] ?? '';
-                  final authorName = state.uri.queryParameters['name'];
-                  return AuthorDetailView(
-                    authorId: authorId,
-                    authorName: authorName,
-                  );
-                },
-              ),
-            ],
           ),
           GoRoute(
-            path: '/genres',
-            builder: (context, state) => const LibraryView(
-              mode: LibraryViewMode.genres,
+            path: '/genres/:id',
+            builder: (_, state) => FacetDetailScreen(
+              kind: FacetKind.genre,
+              facetId: state.pathParameters['id']!,
             ),
-            routes: [
-              GoRoute(
-                path: ':genreId',
-                builder: (context, state) {
-                  final genreId = state.pathParameters['genreId'] ?? '';
-                  final genreName = state.uri.queryParameters['name'];
-                  return GenreDetailView(
-                    genreId: genreId,
-                    genreName: genreName,
-                  );
-                },
-              ),
-            ],
           ),
           GoRoute(
-            path: '/topics',
-            builder: (context, state) => const LibraryView(
-              mode: LibraryViewMode.topics,
+            path: '/topics/:id',
+            builder: (_, state) => FacetDetailScreen(
+              kind: FacetKind.topic,
+              facetId: state.pathParameters['id']!,
             ),
-            routes: [
-              GoRoute(
-                path: ':topicId',
-                builder: (context, state) {
-                  final topicId = state.pathParameters['topicId'] ?? '';
-                  final topicName = state.uri.queryParameters['name'];
-                  return TopicDetailView(
-                    topicId: topicId,
-                    topicName: topicName,
-                  );
-                },
-              ),
-            ],
+          ),
+          GoRoute(
+            path: '/books/:id',
+            builder: (_, state) => _BookDetailRoute(
+              bookId: state.pathParameters['id']!,
+            ),
           ),
           GoRoute(
             path: '/search',
-            builder: (context, state) => const SearchView(),
-          ),
-          GoRoute(
-            path: '/settings',
-            builder: (context, state) => SettingsView(
-              initialPluginName: state.uri.queryParameters['plugin'],
-            ),
-          ),
-          GoRoute(
-            path: '/utilities',
-            builder: (context, state) => const UtilitiesView(),
+            builder: (_, _) => const SearchScreen(),
           ),
           GoRoute(
             path: '/uploads',
-            builder: (context, state) => const UploadsView(),
+            builder: (_, _) => const UploadsScreen(),
+          ),
+          GoRoute(
+            path: '/utilities',
+            builder: (_, _) => const UtilitiesScreen(),
           ),
           GoRoute(
             path: '/plugins/catalog',
-            builder: (context, state) => CatalogBrowserView(
-              initialPlugin: state.uri.queryParameters['plugin'],
-            ),
+            builder: (_, _) => const PluginCatalogScreen(),
           ),
-        ],
-      ),
-
-      // Reader fullscreen routes (outside ShellRoute for distraction-free reading)
-      GoRoute(
-        path: '/books/:bookId/listen',
-        builder: (context, state) {
-          final bookId = state.pathParameters['bookId'] ?? '';
-          return AudiobookPlayerView(
-            bookId: bookId,
-          );
-        },
-      ),
-      GoRoute(
-        path: '/books/:bookId/read',
-        builder: (context, state) {
-          final bookId = state.pathParameters['bookId'] ?? '';
-          final q = state.uri.queryParameters;
-          return BookReaderDispatcher(
-            bookId: bookId,
-            format: q['format'],
-            fileId: q['fileId'],
-            page: int.tryParse(q['page'] ?? ''),
-            chapter: int.tryParse(q['chapter'] ?? ''),
-          );
-        },
-        routes: [
           GoRoute(
-            path: ':chapterIdentifier',
-            builder: (context, state) {
-              final bookId = state.pathParameters['bookId'] ?? '';
-              final chapterIdentifier = state.pathParameters['chapterIdentifier'];
-              final q = state.uri.queryParameters;
-              return BookReaderDispatcher(
-                bookId: bookId,
-                chapterIdentifier: chapterIdentifier,
-                format: q['format'],
-                fileId: q['fileId'],
-                page: int.tryParse(q['page'] ?? ''),
-                chapter: int.tryParse(q['chapter'] ?? ''),
-              );
-            },
+            path: '/settings',
+            builder: (_, _) => const SettingsScreen(),
           ),
         ],
       ),
       GoRoute(
-        path: '/books/:bookId/:chapterIdentifier',
-        builder: (context, state) {
-          final bookId = state.pathParameters['bookId'] ?? '';
-          final chapterIdentifier = state.pathParameters['chapterIdentifier'];
-          final q = state.uri.queryParameters;
-          return BookReaderDispatcher(
-            bookId: bookId,
-            chapterIdentifier: chapterIdentifier == 'read' ? null : chapterIdentifier,
-            format: q['format'],
-            fileId: q['fileId'],
-            page: int.tryParse(q['page'] ?? ''),
-            chapter: int.tryParse(q['chapter'] ?? ''),
-          );
-        },
-      ),
-
-      // Author hierarchy with subroutes and redirects
-      GoRoute(
-        path: '/author',
-        redirect: (context, state) => '/authors',
+        path: '/books/:id/read',
+        builder: (_, state) => ReaderShell(
+          bookId: state.pathParameters['id']!,
+          formatParam: state.uri.queryParameters['format'],
+          initialChapter:
+              int.tryParse(state.uri.queryParameters['chapter'] ?? ''),
+          initialPage: int.tryParse(state.uri.queryParameters['page'] ?? ''),
+        ),
       ),
       GoRoute(
-        path: '/author/:authorId',
-        redirect: (context, state) {
-          final query = state.uri.hasQuery ? '?${state.uri.query}' : '';
-          return '/authors/${state.pathParameters['authorId']}$query';
-        },
-      ),
-
-      // Backwards compatibility redirects for legacy /book routes
-      GoRoute(
-        path: '/book/:bookId',
-        redirect: (context, state) {
-          final query = state.uri.hasQuery ? '?${state.uri.query}' : '';
-          return '/books/${state.pathParameters['bookId']}$query';
-        },
+        path: '/books/:id/read/:chapterIdentifier',
+        builder: (_, state) => ReaderShell(
+          bookId: state.pathParameters['id']!,
+          formatParam: state.uri.queryParameters['format'],
+          initialChapter:
+              int.tryParse(state.pathParameters['chapterIdentifier'] ?? ''),
+          initialPage: int.tryParse(state.uri.queryParameters['page'] ?? ''),
+        ),
       ),
       GoRoute(
-        path: '/book/:bookId/read',
-        redirect: (context, state) {
-          final query = state.uri.hasQuery ? '?${state.uri.query}' : '';
-          return '/books/${state.pathParameters['bookId']}/read$query';
-        },
-      ),
-      GoRoute(
-        path: '/book/:bookId/read/:chapterIdentifier',
-        redirect: (context, state) {
-          final query = state.uri.hasQuery ? '?${state.uri.query}' : '';
-          return '/books/${state.pathParameters['bookId']}/read/${state.pathParameters['chapterIdentifier']}$query';
-        },
-      ),
-      GoRoute(
-        path: '/book/:bookId/:chapterIdentifier',
-        redirect: (context, state) {
-          final query = state.uri.hasQuery ? '?${state.uri.query}' : '';
-          return '/books/${state.pathParameters['bookId']}/${state.pathParameters['chapterIdentifier']}$query';
-        },
-      ),
-
-      // Backwards compatibility redirects for legacy /reader routes
-      GoRoute(
-        path: '/reader/:bookId',
-        redirect: (context, state) {
-          final query = state.uri.hasQuery ? '?${state.uri.query}' : '';
-          return '/books/${state.pathParameters['bookId']}$query';
-        },
-      ),
-      GoRoute(
-        path: '/reader/:bookId/read',
-        redirect: (context, state) {
-          final query = state.uri.hasQuery ? '?${state.uri.query}' : '';
-          return '/books/${state.pathParameters['bookId']}/read$query';
-        },
-      ),
-      GoRoute(
-        path: '/reader/:bookId/read/:chapterIdentifier',
-        redirect: (context, state) {
-          final query = state.uri.hasQuery ? '?${state.uri.query}' : '';
-          return '/books/${state.pathParameters['bookId']}/read/${state.pathParameters['chapterIdentifier']}$query';
-        },
-      ),
-      GoRoute(
-        path: '/reader/:bookId/:chapterIdentifier',
-        redirect: (context, state) {
-          final query = state.uri.hasQuery ? '?${state.uri.query}' : '';
-          return '/books/${state.pathParameters['bookId']}/${state.pathParameters['chapterIdentifier']}$query';
-        },
+        path: '/books/:id/listen',
+        builder: (_, state) => AudiobookPlayerScreen(
+          bookId: state.pathParameters['id']!,
+        ),
       ),
     ],
-    errorBuilder: (context, state) => Scaffold(
-      body: Center(
-        child: Text('Page not found: ${state.uri}'),
-      ),
-    ),
   );
+});
+
+class _BookDetailRoute extends ConsumerWidget {
+  final String bookId;
+
+  const _BookDetailRoute({required this.bookId});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final plugins = ref.watch(
+      pluginsControllerProvider.select((s) => s.enabledActionPlugins),
+    );
+    return BookDetailScreen(
+      bookId: bookId,
+      headerBanner: const PluginJobsBanner(),
+      pluginActionsBuilder: (ctx, book) {
+        final entries = <PopupMenuEntry<VoidCallback>>[];
+        for (final plugin in plugins) {
+          for (final action in plugin.actions) {
+            if (!action.matchesTarget(
+              'book',
+              hasEpub: book.hasReadableEpub,
+              hasAudio: book.hasAudio,
+            )) {
+              continue;
+            }
+            entries.add(
+              PopupMenuItem<VoidCallback>(
+                value: () => unawaited(
+                  runPluginOutboundAction(
+                    ctx,
+                    ref,
+                    plugin: plugin,
+                    action: action,
+                    target: PluginActionTarget(
+                      type: 'book',
+                      id: book.id,
+                      title: book.title,
+                    ),
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.extension_outlined, size: 18),
+                    const SizedBox(width: 10),
+                    Text(action.title),
+                  ],
+                ),
+              ),
+            );
+          }
+        }
+        return entries;
+      },
+    );
+  }
+}
+
+class _SeriesFacetRoute extends ConsumerWidget {
+  final String seriesId;
+
+  const _SeriesFacetRoute({required this.seriesId});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final plugins = ref.watch(
+      pluginsControllerProvider.select((s) => s.enabledActionPlugins),
+    );
+    return FacetDetailScreen(
+      kind: FacetKind.series,
+      facetId: seriesId,
+      seriesActionsBuilder: (ctx, facet, books) {
+        final hasEpub = books.any((b) => b.hasReadableEpub);
+        final hasAudio = books.any((b) => b.hasAudio);
+        final matching = <(PluginSummary, PluginActionDef)>[];
+        for (final plugin in plugins) {
+          for (final action in plugin.actions) {
+            if (action.matchesTarget(
+              'series',
+              hasEpub: hasEpub,
+              hasAudio: hasAudio,
+            )) {
+              matching.add((plugin, action));
+            }
+          }
+        }
+        if (matching.isEmpty) return const SizedBox.shrink();
+        return Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            for (final (plugin, action) in matching)
+              ShelfdSecondaryButton(
+                label: action.title,
+                icon: Icons.extension_outlined,
+                onPressed: () => unawaited(
+                  runPluginOutboundAction(
+                    ctx,
+                    ref,
+                    plugin: plugin,
+                    action: action,
+                    target: PluginActionTarget(
+                      type: 'series',
+                      id: facet.id,
+                      title: facet.name,
+                      bookIds: books.map((b) => b.id).toList(),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
 }
