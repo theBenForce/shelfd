@@ -23,9 +23,9 @@ localStorage.setItem('flutter.shelfd_auth_token', JSON.stringify('<JWT or API to
 // then reload the page
 ```
 
-Key names (from `apps/app/lib/data/services/storage_service.dart`): `shelfd_server_url`, `shelfd_saved_username`, `shelfd_auth_token`, `shelfd_auth_token_id` — each stored under the `flutter.` prefix on web.
+Key names (from `apps/app/lib/data/storage/app_storage.dart`, `AppStorage`): `shelfd_server_url`, `shelfd_saved_username`, `shelfd_auth_token`, `shelfd_auth_token_id` — each stored under the `flutter.` prefix on web.
 
-Session restore (`AuthRepository.checkInitialAuth`) requires both a saved server URL and token, then calls `getMe()`; any non-401 network failure still counts as authenticated, so a wrong/broken server URL can look "logged in" while every data call fails — check stored `flutter.shelfd_server_url` first when auth mysteriously degrades.
+Session restore (`AuthSessionNotifier.restoreSession` in `apps/app/lib/state/session_controller.dart`) requires both a saved server URL and token, then calls `getMe()`; any non-401 network failure still counts as authenticated, so a wrong/broken server URL can look "logged in" while every data call fails — check stored `flutter.shelfd_server_url` first when auth mysteriously degrades.
 
 ## Quick ground-truth cross-check
 

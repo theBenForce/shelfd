@@ -38,7 +38,7 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 
 ## Features
 
-- [Connect, Auth & Catalog Shell](./connect-and-catalog-shell.md) covers `/connect` server pairing, persistent `AppShell` sidebar navigation across Books, Series, Authors, and Genres, Book Detail inspection, and sign-out.
+- [Connect, Auth & Catalog Shell](./connect-and-catalog-shell.md) covers `/connect` server pairing, persistent `ShelfdAppShell` sidebar navigation across Books, Series, Authors, and Genres, Book Detail inspection, and sign-out.
 - [EPUB Reader, Themes & Annotations](./epub-reader-and-annotations.md) covers fullscreen reflowable EPUB reading (`/books/:id/read`), chapter transitions, bookmark creation/persistence, and reader return navigation.
 - [Audiobook & Read-Along Playback](./audiobook-and-readalong-playback.md) covers `/books/:id/listen`, `MiniPlayerBar` position preservation across minimize/reopen, fixed-layout SMIL `<iframe>` rendering, and live toggling between Audiobook and Read-Along modes.
 - [Book Upload, Queue SSE & Library Scan](./book-upload-and-library-scan.md) covers asynchronous EPUB upload (`POST /api/v1/books/upload` & `/uploads`), background ingestion into `/library/<Author>/<Title>/<Title>.epub`, `Rescan Library` / `-scan`, and Audiobookshelf sidecar sanctity.

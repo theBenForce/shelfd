@@ -8,14 +8,14 @@
 - **Surface Discipline**: Flat, tonal paper-layer surfaces with 1px hairline borders (`subtleBorder` / `border`) and minimal soft shadows. No loud gradients, no emoji icons, no competing primary CTAs.
 - **Progressive Disclosure**: Secondary/destructive actions and rarely used forms (such as password changes) stay tucked behind clean disclosure controls so primary workflows remain immediately scannable.
 - **Navigation Hygiene**:
-  - **Desktop**: Collapsible `Library` section + `Semantic Search` under *Browse*; `Uploads`, `Utilities`, `Settings` under *Manage*; compact status footer with a subtle tonal `Rescan Library` utility action.
+  - **Desktop**: Collapsible `Library` section, `Semantic Search`, and `Free Books` (when a catalog plugin is active) under *Browse*; `Uploads`, `Utilities`, `Settings` under *Manage*; compact truthful host status footer with a subtle tonal `Rescan Library` utility action.
   - **Mobile**: Maximum **5** bottom navigation destinations (`Library`, `Search`, `Uploads`, `Utilities`, `Settings`) so labels and touch targets (≥48dp) never crowd on 375px screens.
 
 ---
 
 ## 2. Color Tokens (3 Cohesive Palettes)
 
-All `ThemeData` surfaces (`scaffoldBackgroundColor`, `colorScheme`, `appBarTheme`, `inputDecorationTheme`, `cardTheme`, `dialogTheme`, `chipTheme`) MUST derive directly from the active `ShelfdColors` palette — zero legacy/hardcoded hex drift.
+All `ThemeData` surfaces (`scaffoldBackgroundColor`, `colorScheme`, `appBarTheme`, `inputDecorationTheme`, `cardTheme`, `dialogTheme`, `chipTheme`) MUST derive directly from the active `ShelfdColors` palette (`apps/app/lib/ui/design/tokens.dart`, `theme.dart`). Zero raw hex literals or Material swatches (other than `Colors.transparent` and `Colors.white`) are permitted in `apps/app/lib/ui/features/` or `apps/app/lib/ui/router.dart`.
 
 | Semantic Token | Bone (Warm Parchment) | Sepia (Archival Vellum) | Dark (Warm Walnut) |
 | :--- | :--- | :--- | :--- |
@@ -38,6 +38,7 @@ All `ThemeData` surfaces (`scaffoldBackgroundColor`, `colorScheme`, `appBarTheme
 ---
 
 ## 3. Typography & Spacing Scale
+- **Typography**: `Newsreader`, `Work Sans`, and `JetBrains Mono` from `AppTypography` (`apps/app/lib/ui/design/typography.dart`).
 - **Spacing**: Strict 4/8px rhythm (`4, 8, 12, 16, 20, 24, 32, 48, 64`).
 - **Radii**: `radiusSm = 4`, `radiusMd = 8`, `radiusLg = 12`, `radiusPill = 999`.
 - **Content Measure**:
@@ -48,9 +49,11 @@ All `ThemeData` surfaces (`scaffoldBackgroundColor`, `colorScheme`, `appBarTheme
 
 ---
 
-## 4. Bottom-Up UI Primitives (`apps/app/lib/ui/core/primitives.dart`)
+## 4. Shared Design Primitives (`apps/app/lib/ui/design/`)
+Modules: `tokens.dart` (`AppTokens`, `ShelfdColors`, `context.shelfdColors`), `theme.dart`, `typography.dart` (`AppTypography`), `shell.dart` (`ShelfdAppShell`), and `primitives.dart`:
 1. **`ShelfdPageHeader`**: Responsive desktop page header (serif title, muted subtitle, optional trailing widget). Mobile uses `ShelfdTopBar` consistently across every view.
 2. **`ShelfdSectionCard`**: Flat editorial card with optional icon, serif title, status badge, trailing action, and consistent 20px padding.
 3. **`ShelfdInlineBanner`**: Unified semantic alert banner (`error`, `success`, `warning`, `info`) with icon, message, and optional dismiss action.
 4. **`ShelfdEmptyState`**: Centered empty/clean state with circular tinted icon badge, serif heading, muted description, and optional action button.
 5. **`ShelfdSecondaryButton` & `ShelfdDangerButton`**: Standardized outlined secondary and destructive buttons matching `PrimaryButton` metrics and typography.
+6. **`TactileBookCover`**: Editorial book cover renderer with typography fallback.

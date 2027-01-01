@@ -1,13 +1,13 @@
 # EPUB Reader, Themes & Annotations
 
-The reflowable EPUB reader (`/books/:bookId/read`) renders clean editorial typography outside `AppShell` for distraction-free reading, steps across spine chapters, saves reading bookmarks, and syncs annotations back to the server.
+The reflowable EPUB reader (`/books/:bookId/read`) renders clean editorial typography outside `ShelfdAppShell` for distraction-free reading, steps across spine chapters, saves reading bookmarks, and syncs annotations back to the server.
 
 ## Sub-features
 
-- `reader-open` opens `/books/:bookId/read` fullscreen (without `AppShell` chrome) and renders sanitized chapter HTML/paragraphs.
+- `reader-open` opens `/books/:bookId/read` fullscreen (without `ShelfdAppShell` chrome) and renders sanitized chapter HTML/paragraphs.
 - `chapter-nav` moves between EPUB spine chapters (`Chapter 1: The Gom Jabbar` -> `Chapter 2: Arrakis & Melange`).
 - `bookmark-persist` creates a named bookmark and persists it to `GET /api/v1/books/:bookId/bookmarks` and the Book Detail `Highlights & Bookmarks` tab.
-- `reader-exit` returns from fullscreen reading back to `/books/:bookId` where `AppShell` navigation is restored.
+- `reader-exit` returns from fullscreen reading back to `/books/:bookId` where `ShelfdAppShell` navigation is restored.
 
 ## How to get to it (user POV)
 
@@ -29,5 +29,5 @@ Preconditions:
 
 ## Gotchas
 
-- Reader routes (`/books/:id/read` and `/books/:id/read/:chapterIdentifier`) intentionally exclude `AppShell`; assert fullscreen absence of sidebar nav on `/read` and restoration on `/books/:id`.
+- Reader routes (`/books/:id/read` and `/books/:id/read/:chapterIdentifier`) intentionally exclude `ShelfdAppShell`; assert fullscreen absence of sidebar nav on `/read` and restoration on `/books/:id`.
 - Once reading progress is `> 0`, the Book Detail CTA label changes from `Start Reading` to `Resume Reading` (or `Read EPUB` when companion audio is attached).

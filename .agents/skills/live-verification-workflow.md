@@ -23,8 +23,8 @@ This technical manual instructs the `@qa` and `@reader` personas on conducting l
    * Use Chrome DevTools MCP (`take_screenshot`, `list_console_messages`, `take_snapshot`) only when verifying full-stack runtime behavior (CORS/SSE, fixed-layout EPUB iframes, or live API flows).
    * Screenshots for walkthroughs must be saved or copied to the conversation brain artifact directory (`<appDataDir>/brain/<conversation-id>/`) and embedded in `walkthrough.md`.
 4. **Shell Navigation vs. Fullscreen Reader**:
-   * Detail routes (`/books/:id`, `/series/:id`, `/authors/:id`) and catalog roots (`/books`, `/series`, `/authors`) must retain persistent desktop sidebar navigation (`AppShell`).
-   * Reader routes (`/books/:id/read` and `/books/:id/read/:chapter`) must remain outside `AppShell` for fullscreen, distraction-free reading.
+   * Detail routes (`/books/:id`, `/series/:id`, `/authors/:id`) and catalog roots (`/books`, `/series`, `/authors`) must retain persistent desktop sidebar navigation (`ShelfdAppShell`).
+   * Reader routes (`/books/:id/read` and `/books/:id/read/:chapter`) must remain outside `ShelfdAppShell` for fullscreen, distraction-free reading.
 
 ---
 

@@ -2434,7 +2434,66 @@ func TestTactileScriptorium_FrontendArchitectureAndDesignPurity(t *testing.T) {
 	libDir := filepath.Join(root, "apps", "app", "lib")
 	testDir := filepath.Join(root, "apps", "app", "test")
 
+	assertExactEntries := func(dir string, expected map[string]bool) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("reading %s: %v", dir, err)
+		}
+		found := make(map[string]bool, len(entries))
+		for _, entry := range entries {
+			name := entry.Name()
+			found[name] = true
+			if !expected[name] {
+				rel, _ := filepath.Rel(root, filepath.Join(dir, name))
+				t.Errorf("unexpected entry %s in locked five-layer layout", filepath.ToSlash(rel))
+			}
+		}
+		for name := range expected {
+			if !found[name] {
+				rel, _ := filepath.Rel(root, filepath.Join(dir, name))
+				t.Errorf("missing required entry %s in locked five-layer layout", filepath.ToSlash(rel))
+			}
+		}
+	}
+
+	assertExactEntries(libDir, map[string]bool{
+		"main.dart": true,
+		"domain":    true,
+		"platform":  true,
+		"data":      true,
+		"state":     true,
+		"ui":        true,
+	})
+	assertExactEntries(filepath.Join(libDir, "data"), map[string]bool{
+		"api":     true,
+		"http":    true,
+		"storage": true,
+	})
+	assertExactEntries(filepath.Join(libDir, "ui"), map[string]bool{
+		"router.dart": true,
+		"design":      true,
+		"features":    true,
+	})
+
 	importRe := regexp.MustCompile(`(?m)^\s*(?:import|export)\s+['"]([^'"]+)['"]`)
+	hexColorRe := regexp.MustCompile(`\bColor\s*\(\s*0x`)
+	rgbColorRe := regexp.MustCompile(`\bColor\.(fromARGB|fromRGBO)\b`)
+	swatchRe := regexp.MustCompile(`\bColors\.([A-Za-z0-9_]+)`)
+
+	resolveTargetRel := func(sourcePath, imp string) string {
+		if strings.HasPrefix(imp, "package:shelf/") {
+			return filepath.ToSlash(strings.TrimPrefix(imp, "package:shelf/"))
+		}
+		if strings.HasPrefix(imp, "dart:") || strings.HasPrefix(imp, "package:") {
+			return ""
+		}
+		resolved := filepath.Clean(filepath.Join(filepath.Dir(sourcePath), imp))
+		rel, err := filepath.Rel(libDir, resolved)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			return ""
+		}
+		return filepath.ToSlash(rel)
+	}
 
 	resolveLayer := func(absPath string) string {
 		rel, err := filepath.Rel(libDir, absPath)
@@ -2455,13 +2514,13 @@ func TestTactileScriptorium_FrontendArchitectureAndDesignPurity(t *testing.T) {
 		"state":    {"ui"},
 	}
 
-	forbiddenUiTokens := []string{
+	bannedGlobalTokens := []string{
 		"obsidianBackground",
 		"obsidianSurface",
 		"obsidianContainer",
 		"amberAccent",
 		"amberGlow",
-		"Colors.red.shade",
+		"Homelab NAS - Connected",
 	}
 
 	checkDartTree := func(dir string, checkDagAndUi bool) int {
@@ -2490,24 +2549,35 @@ func TestTactileScriptorium_FrontendArchitectureAndDesignPurity(t *testing.T) {
 			if !checkDagAndUi {
 				return nil
 			}
+			for _, bad := range bannedGlobalTokens {
+				if strings.Contains(src, bad) {
+					t.Errorf("design purity violation in %s: contains banned token %q", rel, bad)
+				}
+			}
+
 			layer := resolveLayer(p)
-			if disallowed, ok := forbiddenImports[layer]; ok {
-				for _, m := range importRe.FindAllStringSubmatch(src, -1) {
-					imp := m[1]
-					if strings.HasPrefix(imp, "dart:") || strings.HasPrefix(imp, "package:") {
-						if strings.HasPrefix(imp, "package:shelf/") {
-							target := strings.TrimPrefix(imp, "package:shelf/")
-							targetLayer := strings.Split(target, "/")[0]
-							for _, bad := range disallowed {
-								if targetLayer == bad {
-									t.Errorf("DAG violation in %s: layer %q imports %q", rel, layer, imp)
-								}
-							}
-						}
+			for _, m := range importRe.FindAllStringSubmatch(src, -1) {
+				imp := m[1]
+				if layer == "domain" && strings.HasPrefix(imp, "package:flutter/") {
+					t.Errorf("DAG violation in %s: pure domain/ imports %q", rel, imp)
+					continue
+				}
+				if layer == "ui" {
+					if strings.HasPrefix(imp, "package:http/") {
+						t.Errorf("DAG violation in %s: ui/ imports %q directly", rel, imp)
 						continue
 					}
-					resolved := filepath.Clean(filepath.Join(filepath.Dir(p), imp))
-					targetLayer := resolveLayer(resolved)
+					if targetRel := resolveTargetRel(p, imp); strings.HasPrefix(targetRel, "data/api/") {
+						t.Errorf("DAG violation in %s: ui/ imports %q directly (go through state/)", rel, imp)
+						continue
+					}
+				}
+				if disallowed, ok := forbiddenImports[layer]; ok {
+					targetRel := resolveTargetRel(p, imp)
+					if targetRel == "" {
+						continue
+					}
+					targetLayer := strings.Split(targetRel, "/")[0]
 					for _, bad := range disallowed {
 						if targetLayer == bad {
 							t.Errorf("DAG violation in %s: layer %q imports %q (%s)", rel, layer, imp, targetLayer)
@@ -2515,10 +2585,18 @@ func TestTactileScriptorium_FrontendArchitectureAndDesignPurity(t *testing.T) {
 					}
 				}
 			}
-			if layer == "ui" {
-				for _, bad := range forbiddenUiTokens {
-					if strings.Contains(src, bad) {
-						t.Errorf("design purity violation in %s: contains forbidden token %q", rel, bad)
+
+			if strings.HasPrefix(rel, "apps/app/lib/ui/features/") || rel == "apps/app/lib/ui/router.dart" {
+				if hexColorRe.MatchString(src) {
+					t.Errorf("design purity violation in %s: raw Color(0x...) literal (use context.shelfdColors)", rel)
+				}
+				if rgbColorRe.MatchString(src) {
+					t.Errorf("design purity violation in %s: raw Color.fromARGB/fromRGBO (use context.shelfdColors)", rel)
+				}
+				for _, m := range swatchRe.FindAllStringSubmatch(src, -1) {
+					name := m[1]
+					if name != "transparent" && name != "white" {
+						t.Errorf("design purity violation in %s: Material swatch Colors.%s (use context.shelfdColors)", rel, name)
 					}
 				}
 			}
@@ -2537,5 +2615,23 @@ func TestTactileScriptorium_FrontendArchitectureAndDesignPurity(t *testing.T) {
 	}
 	if testCount == 0 {
 		t.Fatal("expected non-zero Dart files under apps/app/test")
+	}
+
+	requiredDocs := []string{
+		"AGENTS.md",
+		"apps/app/AGENTS.md",
+		".agents/rules/flutter-architecture-and-design.md",
+		"design-system/shelfd/MASTER.md",
+		"docs/decisions/0025-tactile-scriptorium-five-layer-flutter-architecture.md",
+	}
+	for _, rel := range requiredDocs {
+		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+			t.Errorf("missing required architecture/agent doc %s: %v", rel, err)
+		}
+	}
+
+	obsoleteStitch := filepath.Join(root, ".agents", "skills", "stitch-ui-designer.md")
+	if _, err := os.Stat(obsoleteStitch); err == nil {
+		t.Errorf("obsolete Stitch workflow doc must remain deleted: .agents/skills/stitch-ui-designer.md")
 	}
 }

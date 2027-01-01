@@ -14,7 +14,7 @@ Shelfd's out-of-process plugin host manages built-in and user-installed plugins 
 ## How to get to it (user POV)
 
 - Open `Settings` (`/settings`) to view installed plugin cards (`Project Gutenberg`, `Yoto Player`, `Google NotebookLM`), toggle plugins on or off, install a new plugin via the header `Install .zip` button, update an existing plugin via its per-plugin `Update .zip` button (seeing version-change banners such as `Updated <Name> v1.0.0 → v1.1.0.`), or click `Configure` (`PluginConfigDialog`) to edit settings and link accounts via OAuth 2.0 PKCE or token paste.
-- Choose `Free Books` in the `AppShell` sidebar (`/plugins/catalog`) to search Project Gutenberg and stage public-domain books into the upload queue.
+- Choose `Free Books` in the `ShelfdAppShell` sidebar (`/plugins/catalog`) to search Project Gutenberg and stage public-domain books into the upload queue.
 - On any ebook's Book Detail page (`/books/:bookId`), open the `Download` menu and choose `Download Markdown (.md)` or `Send to NotebookLM`.
 - On any audiobook's Book Detail page (`/books/:bookId`) or audiobook Series Detail page (`/series/:seriesId`), open the action menu (or click the series action button) and choose `Send to Yoto` to configure target MYO card, cover upload, and 16×16 chapter icons in `PluginActionDialog`, then monitor transfer progress in `PluginJobsBanner`.
 

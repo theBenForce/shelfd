@@ -18,7 +18,6 @@ One line per doc — jump straight to the file that matches your task; don't rea
 | `mcp-protocol-designer.md` | MCP server changes: transport, JSON-RPC handling |
 | `semantic-pipeline-evaluator.md` | Embedding/chunking/vector search pipeline decisions |
 | `madr-architect.md` | Writing MADR decision records (`docs/decisions/`) |
-| `stitch-ui-designer.md` | Stitch MCP design workflow for UI screens |
 | `turbo-monorepo-manager.md` | Turborepo/pnpm workspace command conventions |
 
 ## Design / marketing skills (frontend & brand work only)
@@ -40,6 +39,7 @@ One line per doc — jump straight to the file that matches your task; don't rea
 |---|---|
 | `audiobookshelf-compatibility.md` | `/library` coexistence invariants |
 | `database-storage-sqlite.md` | Storage engine standards (SQLite + Postgres parity) |
+| `flutter-architecture-and-design.md` | Five-layer Flutter DAG, `ShelfdColors` tokens, `ShelfdAppShell`, and purity gates |
 | `flutter-widget-safety.md` | Widget/test safety rules |
 | `live-testing-verification.md` | Live testing standards |
 | `mcp-lod-standards.md` | MCP level-of-detail / token economy limits |

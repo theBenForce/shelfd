@@ -16,7 +16,7 @@
 
 4. **`ListView` Viewport Culling & Scroll Order Preservation**:
    - `ListView` lazily builds only children visible within the active test viewport (typically `1200×900` in widget tests).
-   - When adding a new card or section to an existing scrollable view (such as `SettingsView`), place it **below** existing tested sections (or ensure tests scroll via `tester.ensureVisible` / `tester.scrollUntilVisible`) so existing tests that assert on cards like `Server Connection` or `AI Indexing & Vectors` do not fail due to those cards being pushed off-screen.
+   - When adding a new card or section to an existing scrollable view (such as `SettingsScreen`), place it **below** existing tested sections (or ensure tests scroll via `tester.ensureVisible` / `tester.scrollUntilVisible`) so existing tests that assert on cards like `Server Connection` or `AI Indexing & Vectors` do not fail due to those cards being pushed off-screen.
    - Before calling `tester.tap(finder)` on an element inside a `SingleChildScrollView` or `ListView`, always call `await tester.ensureVisible(finder); await tester.pumpAndSettle();`.
 
 5. **Riverpod `Notifier` Disposal Guards & Test Vectors**:
@@ -24,5 +24,5 @@
    - Any pure-Dart cryptographic, hashing, or encoding test vector (such as SHA-256 / PKCE) MUST be cross-checked with `python3 -c "import hashlib..."` before committing.
 
 6. **Mandatory PR CI Gate**:
-   - Every Pull Request MUST pass the GitHub Actions `CI` workflow (`pnpm lint`, `pnpm test`, `pnpm --filter @shelfd/app build:web`).
+   - Every Pull Request MUST pass `flutter test test/architecture_and_design_purity_test.dart` and the GitHub Actions `CI` workflow (`pnpm lint`, `pnpm test`, `pnpm --filter @shelfd/app build:web`).
    - If the local environment does not have the `flutter` SDK installed, the agent MUST watch the GitHub Actions CI run (`gh pr checks <PR> --watch` or `gh run watch`) and resolve any failures before presenting the PR as ready to merge.
