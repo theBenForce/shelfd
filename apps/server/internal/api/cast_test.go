@@ -1,9 +1,11 @@
 package api_test
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -710,4 +712,241 @@ func TestCastStartSession_Firmware374LaunchStatusAndWarmLoad(t *testing.T) {
 		})
 	}
 }
+
+func buildMultiTrackReadalongEPUB(t *testing.T, trackCount int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	writeStored := func(name string, data []byte) {
+		hdr := &zip.FileHeader{Name: name, Method: zip.Store}
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatalf("create zip header %s: %v", name, err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatalf("write zip entry %s: %v", name, err)
+		}
+	}
+
+	writeStored("mimetype", []byte("application/epub+zip"))
+	writeStored("META-INF/container.xml", []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`))
+
+	var manifestItems strings.Builder
+	var xhtmlSpans strings.Builder
+	var smilPars strings.Builder
+	for i := 1; i <= trackCount; i++ {
+		trackName := fmt.Sprintf("audio/t%03d.mp3", i)
+		fmt.Fprintf(&manifestItems, "    <item id=\"aud%d\" href=\"%s\" media-type=\"audio/mpeg\"/>\n", i, trackName)
+		fmt.Fprintf(&xhtmlSpans, "    <span id=\"s%d\">Page %d.</span>\n", i, i)
+		fmt.Fprintf(&smilPars, "    <par id=\"p%d\"><text src=\"ch1.xhtml#s%d\"/><audio src=\"%s\" clipBegin=\"0s\" clipEnd=\"4s\"/></par>\n", i, i, trackName)
+		writeStored("OEBPS/"+trackName, []byte("ID3-track"))
+	}
+
+	totalDur := trackCount * 4
+	mins := totalDur / 60
+	secs := totalDur % 60
+	writeStored("OEBPS/content.opf", []byte(fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:large-queue-test</dc:identifier>
+    <dc:title>The Good, the Bad, and the Spooky</dc:title>
+    <dc:creator>Test Author</dc:creator>
+    <meta property="media:duration">00:%02d:%02d.000</meta>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml" media-overlay="smil1"/>
+    <item id="smil1" href="ch1.smil" media-type="application/smil+xml"/>
+%s  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>`, mins, secs, manifestItems.String())))
+	writeStored("OEBPS/ch1.xhtml", []byte(fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><body><p>
+%s</p></body></html>`, xhtmlSpans.String())))
+	writeStored("OEBPS/ch1.smil", []byte(fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<smil xmlns="http://www.w3.org/ns/SMIL" version="3.0">
+  <body>
+%s  </body>
+</smil>`, smilPars.String())))
+
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close epub zip: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestCastStartSession_DelayedMediaNamespaceAndLargeMultiTrackQueue(t *testing.T) {
+	f := setupAPITest(t)
+	defer f.db.Close()
+	defer f.repo.Close()
+
+	tvRec, err := casttest.StartReceiver(false)
+	if err != nil {
+		t.Fatalf("start tv receiver: %v", err)
+	}
+	defer tvRec.Close()
+	tvRec.SetDelayedMediaNamespacePolls(3)
+
+	hub := events.NewHub()
+	configStore := cast.NewConfigStore(f.dataDir, "3400ADE1")
+	mgr := cast.NewManager(cast.ManagerConfig{
+		Repo:        f.repo,
+		Hub:         hub,
+		LibraryDir:  f.libDir,
+		DataDir:     f.dataDir,
+		LANBaseURL:  "https://shelfd.domain.tld",
+		ConfigStore: configStore,
+		StaticDevices: []cast.Device{
+			{ID: "tv-1", Name: "Living Room TV", Model: "SmartTV 4K", Host: tvRec.Host, Port: tvRec.Port, HasVideo: true, HasAudio: true, IsStatic: true},
+		},
+		PollInterval:  150 * time.Millisecond,
+		ProgressEvery: 200 * time.Millisecond,
+		TokenMinter: func(userID, username, bookID string, ttl time.Duration) (string, error) {
+			tok, _, err := api.GenerateCastMediaJWT(userID, username, bookID, f.jwtSecret, ttl)
+			return tok, err
+		},
+	})
+	defer mgr.Close()
+
+	f.handler = api.NewRouter(api.RouterConfig{
+		Repo:            f.repo,
+		CastManager:     mgr,
+		CastConfigStore: configStore,
+		Hub:             hub,
+		DataDir:         f.dataDir,
+		LibraryDir:      f.libDir,
+		JWTSecret:       f.jwtSecret,
+	})
+
+	token := f.loginAndGetToken(t)
+	epubBytes := buildMultiTrackReadalongEPUB(t, 90)
+	bookRel := filepath.Join("Test Author", "Spooky", "Spooky.epub")
+	bookFull := filepath.Join(f.libDir, bookRel)
+	if err := os.MkdirAll(filepath.Dir(bookFull), 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(bookFull, epubBytes, 0644); err != nil {
+		t.Fatalf("write epub: %v", err)
+	}
+	coverRel := filepath.Join("Test Author", "Spooky", "cover.jpg")
+	if err := os.WriteFile(filepath.Join(f.libDir, coverRel), []byte("cover"), 0644); err != nil {
+		t.Fatalf("write cover: %v", err)
+	}
+	dur := 360.0
+	book := &repository.Book{
+		Title:           "The Good, the Bad, and the Spooky",
+		FilePath:        bookRel,
+		CoverPath:       &coverRel,
+		BookType:        "ebook",
+		DurationSeconds: &dur,
+	}
+	if err := f.repo.CreateBook(context.Background(), book); err != nil {
+		t.Fatalf("create book: %v", err)
+	}
+
+	// Resume mid-book at track index 55 (t056.mp3, [220s, 224s)).
+	startBody, _ := json.Marshal(map[string]any{
+		"device_id":        "tv-1",
+		"book_id":          book.ID,
+		"position_seconds": 221.5,
+		"speed":            1.0,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/cast/session", bytes.NewReader(startBody))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/cast/session expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	if tvRec.SawQueueItemID() {
+		t.Fatalf("expected QUEUE_LOAD/QUEUE_INSERT items to omit client-supplied itemId")
+	}
+
+	connectCounts, connectPayloads := tvRec.ConnectInfo()
+	if got := connectCounts["web-casttest-1"]; got != 1 {
+		t.Fatalf("expected exactly 1 CONNECT to web-casttest-1 after media namespace appeared, got %d", got)
+	}
+	connPayload := connectPayloads["web-casttest-1"]
+	if _, ok := connPayload["origin"]; !ok {
+		t.Fatalf("expected CONNECT payload to include origin, got %+v", connPayload)
+	}
+	if _, ok := connPayload["senderInfo"]; !ok {
+		t.Fatalf("expected CONNECT payload to include senderInfo, got %+v", connPayload)
+	}
+
+	cmds, _, _, _ := tvRec.Snapshot()
+	queueInserts := 0
+	for _, c := range cmds {
+		if c == "QUEUE_INSERT" {
+			queueInserts++
+		}
+	}
+	if queueInserts < 2 {
+		t.Fatalf("expected multiple QUEUE_INSERT chunks for 90-track book, got %d (%v)", queueInserts, cmds)
+	}
+
+	itemIDs, contentByID, currentItemID, maxPayloadBytes := tvRec.QueueState()
+	if len(itemIDs) != 90 {
+		t.Fatalf("expected 90 queued items after chunked load, got %d", len(itemIDs))
+	}
+	if maxPayloadBytes >= 60*1024 {
+		t.Fatalf("expected all CastV2 payloads < 60KB, got max %d bytes", maxPayloadBytes)
+	}
+	if !strings.Contains(contentByID[currentItemID], "t056.mp3") {
+		t.Fatalf("expected initial itemId %d to point to t056.mp3, got %q", currentItemID, contentByID[currentItemID])
+	}
+	if !strings.Contains(contentByID[itemIDs[0]], "t001.mp3") || !strings.Contains(contentByID[itemIDs[89]], "t090.mp3") {
+		t.Fatalf("unexpected queue order: first=%q last=%q", contentByID[itemIDs[0]], contentByID[itemIDs[89]])
+	}
+
+	// Verify compact items omit apiBase/token while primary items keep them.
+	_, customData := tvRec.LaunchedAppAndCustomData()
+	fullCount := 0
+	compactCount := 0
+	for _, cd := range customData {
+		shelfdMap, _ := cd["shelfd"].(map[string]any)
+		if _, hasAPI := shelfdMap["apiBase"]; hasAPI {
+			fullCount++
+		} else {
+			compactCount++
+		}
+	}
+	if fullCount != 2 || compactCount != 88 {
+		t.Fatalf("expected 2 full and 88 compact customData entries, got full=%d compact=%d", fullCount, compactCount)
+	}
+
+	// Cross-chunk seek back to track index 10 (t011.mp3, [40s, 44s)).
+	seekBack, _ := json.Marshal(map[string]any{"action": "seek", "position_seconds": 41.0})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/cast/session/control", bytes.NewReader(seekBack))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("seek to track 10 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	_, contentByID, currentItemID, _ = tvRec.QueueState()
+	if !strings.Contains(contentByID[currentItemID], "t011.mp3") {
+		t.Fatalf("expected seek to 41s to select t011.mp3, got itemId=%d (%q)", currentItemID, contentByID[currentItemID])
+	}
+
+	// Cross-chunk seek forward to track index 80 (t081.mp3, [320s, 324s)).
+	seekFwd, _ := json.Marshal(map[string]any{"action": "seek", "position_seconds": 321.0})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/cast/session/control", bytes.NewReader(seekFwd))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("seek to track 80 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	_, contentByID, currentItemID, _ = tvRec.QueueState()
+	if !strings.Contains(contentByID[currentItemID], "t081.mp3") {
+		t.Fatalf("expected seek to 321s to select t081.mp3, got itemId=%d (%q)", currentItemID, contentByID[currentItemID])
+	}
+}
+
 

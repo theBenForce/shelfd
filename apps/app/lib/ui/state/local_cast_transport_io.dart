@@ -19,9 +19,28 @@ const String _nsHeartbeat = 'urn:x-cast:com.google.cast.tp.heartbeat';
 const String _nsReceiver = 'urn:x-cast:com.google.cast.receiver';
 const String _nsMedia = 'urn:x-cast:com.google.cast.media';
 const String _platformReceiverId = 'receiver-0';
-const String _defaultSenderId = 'sender-shelfd-app';
+const String _defaultSenderId = 'sender-0';
 const String _androidDiscoveryChannelName = 'com.justwriteapps.shelfd/cast_discovery';
 const int _twelveHoursSeconds = 43200;
+
+Map<String, dynamic> _buildConnectPayload() => <String, dynamic>{
+      'type': 'CONNECT',
+      'origin': const <String, dynamic>{},
+      'userAgent': 'Shelfd/1.0',
+      'senderInfo': const <String, dynamic>{
+        'sdkType': 2,
+        'version': '15.605.1.3',
+        'browserVersion': '44.0.2403.30',
+        'platform': 4,
+        'systemVersion': 'Linux',
+        'connectionType': 1,
+      },
+    };
+
+Map<String, dynamic> _buildClosePayload() => const <String, dynamic>{
+      'type': 'CLOSE',
+      'origin': <String, dynamic>{},
+    };
 
 typedef LocalDeviceDiscoverer = Future<List<CastDevice>> Function(Duration timeout);
 
@@ -111,6 +130,9 @@ class DartCastV2Client {
   String _transportId = '';
   String _sessionId = '';
   String? _launchErrorReason;
+  final Set<String> _openChannels = <String>{};
+  List<String> _appNamespaces = const [];
+  bool _sawMediaMessage = false;
   Completer<void>? _receiverStatusSignal;
   Completer<Map<String, dynamic>>? _pendingLoadStatus;
   int _pendingLoadPrevSessionId = 0;
@@ -168,10 +190,22 @@ class DartCastV2Client {
       onDisconnect: onDisconnect,
     );
     try {
-      await client._sendJson(_platformReceiverId, _nsConnection, {'type': 'CONNECT'});
+      await client._ensureChannelConnected(_platformReceiverId);
       return client;
     } catch (e) {
       await client.close();
+      rethrow;
+    }
+  }
+
+  Future<void> _ensureChannelConnected(String dest) async {
+    if (!_openChannels.add(dest)) {
+      return;
+    }
+    try {
+      await _sendJson(dest, _nsConnection, _buildConnectPayload());
+    } catch (_) {
+      _openChannels.remove(dest);
       rethrow;
     }
   }
@@ -196,7 +230,7 @@ class DartCastV2Client {
 
   Future<CastReceiverStatus> launch(
     String appId, {
-    Duration readyTimeout = const Duration(seconds: 25),
+    Duration readyTimeout = const Duration(seconds: 35),
     Duration probeTimeout = const Duration(milliseconds: 1200),
     Duration retryDelay = const Duration(milliseconds: 250),
   }) async {
@@ -205,7 +239,20 @@ class DartCastV2Client {
     _transportId = '';
     _sessionId = '';
     _launchErrorReason = null;
+    _appNamespaces = const [];
+    _sawMediaMessage = false;
     final deadline = DateTime.now().add(readyTimeout);
+
+    bool isReceiverMediaReady(CastReceiverStatus s) {
+      if (s.transportId.isEmpty) return false;
+      if (s.supportsNamespace(_nsMedia) || _appNamespaces.contains(_nsMedia)) {
+        return true;
+      }
+      // Fallback for non-standard receivers that omit namespaces in RECEIVER_STATUS.
+      return s.namespaces.isEmpty &&
+          _appNamespaces.isEmpty &&
+          deadline.difference(DateTime.now()) <= const Duration(seconds: 4);
+    }
 
     final launchAckTimeout = readyTimeout < const Duration(milliseconds: 2500)
         ? readyTimeout
@@ -226,8 +273,9 @@ class DartCastV2Client {
       // Fall through to GET_STATUS / RECEIVER_STATUS readiness loop until deadline.
     }
 
-    // Wait until the target appId appears in RECEIVER_STATUS with a transportId.
-    while (rs.transportId.isEmpty) {
+    // Wait until the target appId appears in RECEIVER_STATUS with a transportId
+    // and advertises urn:x-cast:com.google.cast.media before opening the virtual channel.
+    while (!isReceiverMediaReady(rs)) {
       if (_closed) {
         throw StateError('Cast connection closed');
       }
@@ -246,12 +294,17 @@ class DartCastV2Client {
           appId: targetApp,
           volume: rs.volume,
           muted: rs.muted,
-          namespaces: rs.namespaces,
+          namespaces: _appNamespaces.isNotEmpty ? _appNamespaces : rs.namespaces,
         );
-        break;
+        if (isReceiverMediaReady(rs)) {
+          break;
+        }
       }
       final statusRemaining = deadline.difference(DateTime.now());
       if (statusRemaining <= Duration.zero) {
+        if (rs.transportId.isNotEmpty) {
+          break;
+        }
         throw StateError('Cast receiver launched without transportId');
       }
       final reqTimeout =
@@ -263,9 +316,12 @@ class DartCastV2Client {
           {'type': 'GET_STATUS'},
           timeout: reqTimeout,
         );
-        rs = _parseReceiverStatus(statusResp, targetAppId: targetApp);
-        if (rs.transportId.isNotEmpty) {
-          break;
+        final polled = _parseReceiverStatus(statusResp, targetAppId: targetApp);
+        if (polled.transportId.isNotEmpty) {
+          rs = polled;
+          if (isReceiverMediaReady(rs)) {
+            break;
+          }
         }
       } on TimeoutException {
         // Keep waiting until deadline.
@@ -282,10 +338,23 @@ class DartCastV2Client {
         );
       }
       if (_transportId.isNotEmpty) {
-        continue;
+        rs = CastReceiverStatus(
+          sessionId: _sessionId,
+          transportId: _transportId,
+          appId: targetApp,
+          volume: rs.volume,
+          muted: rs.muted,
+          namespaces: _appNamespaces.isNotEmpty ? _appNamespaces : rs.namespaces,
+        );
+        if (isReceiverMediaReady(rs)) {
+          break;
+        }
       }
       final remaining = deadline.difference(DateTime.now());
       if (remaining <= Duration.zero) {
+        if (rs.transportId.isNotEmpty) {
+          break;
+        }
         throw StateError('Cast receiver launched without transportId');
       }
       final waitDur = remaining < retryDelay ? remaining : retryDelay;
@@ -301,9 +370,8 @@ class DartCastV2Client {
     _transportId = rs.transportId;
     _sessionId = rs.sessionId;
 
-    // On cold launches (especially Android TV / Google TV WebViews), RECEIVER_STATUS
-    // arrives before the receiver page loads CAF and registers the media namespace.
-    // Loop CONNECT + media GET_STATUS until the WebView responds.
+    // Open the virtual connection once (reopening only if the receiver sent CLOSE)
+    // and wait until the media namespace responds to GET_STATUS (or emits MEDIA_STATUS).
     while (true) {
       if (_closed) {
         throw StateError('Cast connection closed');
@@ -315,17 +383,23 @@ class DartCastV2Client {
           readyTimeout,
         );
       }
-      await _sendJson(_transportId, _nsConnection, {'type': 'CONNECT'});
+      await _ensureChannelConnected(_transportId);
+      if (_sawMediaMessage) {
+        return rs;
+      }
       final attemptTimeout = remaining < probeTimeout ? remaining : probeTimeout;
       try {
         await _request(
           _transportId,
           _nsMedia,
-          {'type': 'GET_STATUS'},
+          {'type': 'GET_STATUS', 'options': 3},
           timeout: attemptTimeout,
         );
         return rs;
       } on TimeoutException {
+        if (_sawMediaMessage) {
+          return rs;
+        }
         final afterRemaining = deadline.difference(DateTime.now());
         if (afterRemaining <= Duration.zero) {
           throw TimeoutException(
@@ -388,17 +462,137 @@ class DartCastV2Client {
     return _loadRequest(payload);
   }
 
-  Future<CastMediaStatus> queueLoad(
+  Future<(CastMediaStatus, List<int>)> queueLoadAssigned(
     List<Map<String, dynamic>> items, {
     required int startIndex,
   }) async {
-    final payload = <String, dynamic>{
+    final fullPayload = <String, dynamic>{
       'type': 'QUEUE_LOAD',
       'items': items,
       'startIndex': startIndex,
       'repeatMode': 'REPEAT_OFF',
     };
-    return _loadRequest(payload);
+    if (utf8.encode(jsonEncode(fullPayload)).length <= 42 * 1024) {
+      final ms = await _loadRequest(fullPayload);
+      final assignedStart = ms.currentItemId > 0
+          ? ms.currentItemId
+          : (ms.loadingItemId > 0 ? ms.loadingItemId : startIndex + 1);
+      final baseId = assignedStart - startIndex;
+      return (ms, List<int>.generate(items.length, (i) => baseId + i));
+    }
+
+    // Large multi-track read-along books exceed CastV2's 64KB outgoing frame limit;
+    // load the window containing startIndex first, then append/prepend chunks via QUEUE_INSERT.
+    const maxChunkItems = 20;
+    const maxChunkBytes = 36 * 1024;
+    final chunks = <(int, int)>[];
+    var cursor = 0;
+    while (cursor < items.length) {
+      var end = cursor;
+      while (end < items.length && (end - cursor) < maxChunkItems) {
+        final candidate = items.sublist(cursor, end + 1);
+        final encodedLen = utf8
+            .encode(
+              jsonEncode(<String, dynamic>{
+                'type': 'QUEUE_INSERT',
+                'mediaSessionId': 999999,
+                'insertBefore': 999999,
+                'items': candidate,
+              }),
+            )
+            .length;
+        if (end > cursor && encodedLen > maxChunkBytes) {
+          break;
+        }
+        end++;
+      }
+      chunks.add((cursor, end));
+      cursor = end;
+    }
+
+    var startChunkIdx = chunks.indexWhere(
+      (c) => startIndex >= c.$1 && startIndex < c.$2,
+    );
+    if (startChunkIdx < 0) startChunkIdx = 0;
+    final (winStart, winEnd) = chunks[startChunkIdx];
+    final localStart = startIndex - winStart;
+
+    final loadPayload = <String, dynamic>{
+      'type': 'QUEUE_LOAD',
+      'items': items.sublist(winStart, winEnd),
+      'startIndex': localStart,
+      'repeatMode': 'REPEAT_OFF',
+    };
+    final ms = await _loadRequest(loadPayload);
+    final assignedStart = ms.currentItemId > 0
+        ? ms.currentItemId
+        : (ms.loadingItemId > 0 ? ms.loadingItemId : localStart + 1);
+    final baseId = assignedStart - localStart;
+
+    final assignedIds = List<int>.filled(items.length, 0);
+    for (var i = winStart; i < winEnd; i++) {
+      assignedIds[i] = baseId + (i - winStart);
+    }
+    var nextId = baseId + (winEnd - winStart);
+
+    if (_mediaSessionId <= 0) {
+      try {
+        await getMediaStatus();
+      } catch (_) {}
+    }
+
+    Future<void> insertChunk(
+      List<Map<String, dynamic>> chunk, {
+      int? insertBefore,
+    }) async {
+      final cmd = <String, dynamic>{
+        'type': 'QUEUE_INSERT',
+        'mediaSessionId': _mediaSessionId,
+        'items': chunk,
+        'insertBefore': ?insertBefore,
+      };
+      try {
+        await _request(_transportId, _nsMedia, cmd);
+      } on StateError catch (e) {
+        final msg = e.message;
+        if (msg.contains('INVALID_MEDIA_SESSION_ID') ||
+            msg.contains('INVALID_PLAYER_STATE')) {
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+          try {
+            await getMediaStatus();
+          } catch (_) {}
+          cmd['mediaSessionId'] = _mediaSessionId;
+          await _request(_transportId, _nsMedia, cmd);
+        } else {
+          rethrow;
+        }
+      }
+    }
+
+    for (var cIdx = startChunkIdx + 1; cIdx < chunks.length; cIdx++) {
+      final (cStart, cEnd) = chunks[cIdx];
+      await insertChunk(items.sublist(cStart, cEnd));
+      for (var i = cStart; i < cEnd; i++) {
+        assignedIds[i] = nextId++;
+      }
+    }
+    for (var cIdx = 0; cIdx < startChunkIdx; cIdx++) {
+      final (cStart, cEnd) = chunks[cIdx];
+      await insertChunk(items.sublist(cStart, cEnd), insertBefore: baseId);
+      for (var i = cStart; i < cEnd; i++) {
+        assignedIds[i] = nextId++;
+      }
+    }
+
+    return (ms, assignedIds);
+  }
+
+  Future<CastMediaStatus> queueLoad(
+    List<Map<String, dynamic>> items, {
+    required int startIndex,
+  }) async {
+    final (ms, _) = await queueLoadAssigned(items, startIndex: startIndex);
+    return ms;
   }
 
   Future<CastMediaStatus> play() => _mediaCommand({'type': 'PLAY'});
@@ -440,7 +634,11 @@ class DartCastV2Client {
     if (_transportId.isEmpty) {
       throw StateError('No active receiver transport');
     }
-    final resp = await _request(_transportId, _nsMedia, {'type': 'GET_STATUS'});
+    final resp = await _request(
+      _transportId,
+      _nsMedia,
+      {'type': 'GET_STATUS', 'options': 3},
+    );
     final ms = _parseMediaStatus(resp);
     if (ms.mediaSessionId > 0) {
       _mediaSessionId = ms.mediaSessionId;
@@ -484,10 +682,12 @@ class DartCastV2Client {
     _closed = true;
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
-    if (_transportId.isNotEmpty) {
-      _sendJsonSafe(_transportId, _nsConnection, {'type': 'CLOSE'});
+    if (_transportId.isNotEmpty && _openChannels.remove(_transportId)) {
+      _sendJsonSafe(_transportId, _nsConnection, _buildClosePayload());
     }
-    _sendJsonSafe(_platformReceiverId, _nsConnection, {'type': 'CLOSE'});
+    if (_openChannels.remove(_platformReceiverId)) {
+      _sendJsonSafe(_platformReceiverId, _nsConnection, _buildClosePayload());
+    }
     final sub = _socketSub;
     _socketSub = null;
     await sub?.cancel();
@@ -649,12 +849,24 @@ class DartCastV2Client {
             _lastPongAt = DateTime.now();
           }
           continue;
+        case _nsConnection:
+          if (msgType == 'CLOSE') {
+            _openChannels.remove(msg.sourceId);
+            if (msg.sourceId == _transportId) {
+              _notifyReceiverStatus();
+            }
+          }
+          continue;
         case _nsReceiver:
           if (msgType == 'RECEIVER_STATUS') {
             final rs = _parseReceiverStatus(body, targetAppId: _launchedAppId);
             if (_launchedAppId.isNotEmpty && rs.transportId.isNotEmpty) {
+              if (_transportId.isNotEmpty && _transportId != rs.transportId) {
+                _openChannels.remove(_transportId);
+              }
               _transportId = rs.transportId;
               _sessionId = rs.sessionId;
+              _appNamespaces = rs.namespaces;
             }
             _notifyReceiverStatus();
             onReceiverStatus?.call(rs);
@@ -681,6 +893,10 @@ class DartCastV2Client {
           }
           break;
         case _nsMedia:
+          if (_transportId.isEmpty || msg.sourceId == _transportId) {
+            _sawMediaMessage = true;
+            _notifyReceiverStatus();
+          }
           if (msgType == 'MEDIA_STATUS') {
             final ms = _parseMediaStatus(body);
             if (ms.mediaSessionId > 0) {
@@ -1151,12 +1367,27 @@ class IoLocalCastTransport implements LocalCastTransport {
             {'url': _appendQueryParam('$baseUrl/api/v1/books/${book.id}/cover', 'token', token)},
           ],
       };
+      final compactMetadata = <String, dynamic>{
+        'metadataType': 3,
+        'title': book.title,
+        if (artist.isNotEmpty) 'artist': artist,
+      };
 
       Map<String, dynamic> buildCustomData({
         required double trackGlobalBegin,
         required double trackGlobalEnd,
         String audioSrc = '',
+        bool compact = false,
       }) {
+        if (compact) {
+          return <String, dynamic>{
+            'shelfd': <String, dynamic>{
+              'bookId': book.id,
+              'trackGlobalBegin': trackGlobalBegin,
+              'trackGlobalEnd': trackGlobalEnd,
+            },
+          };
+        }
         return <String, dynamic>{
           'shelfd': <String, dynamic>{
             'bookId': book.id,
@@ -1217,16 +1448,18 @@ class IoLocalCastTransport implements LocalCastTransport {
           final trackDur = tr.durationSeconds > 0
               ? tr.durationSeconds
               : (tr.globalEnd > tr.globalBegin ? tr.globalEnd - tr.globalBegin : 0.0);
+          final isPrimaryItem = i == 0 || i == startIdx;
           final media = <String, dynamic>{
             'contentId': resolvedTrackUrl,
             'contentType': _detectAudioMime(tr.audioSrc),
             'streamType': 'BUFFERED',
             if (trackDur > 0) 'duration': trackDur,
-            'metadata': metadata,
+            'metadata': isPrimaryItem ? metadata : compactMetadata,
             'customData': buildCustomData(
               trackGlobalBegin: tr.globalBegin,
               trackGlobalEnd: tr.globalEnd,
               audioSrc: tr.audioSrc,
+              compact: !isPrimaryItem,
             ),
           };
           final activeIds = <int>[];
@@ -1253,14 +1486,16 @@ class IoLocalCastTransport implements LocalCastTransport {
             if (activeIds.isNotEmpty) 'activeTrackIds': activeIds,
           });
         }
-        ms = await client.queueLoad(items, startIndex: startIdx);
-        final assignedStartId =
-            ms.currentItemId > 0 ? ms.currentItemId : ms.loadingItemId;
-        if (assignedStartId > 0) {
-          for (var i = 0; i < queueTracks.length; i++) {
+        final (loadedMs, assignedIds) = await client.queueLoadAssigned(
+          items,
+          startIndex: startIdx,
+        );
+        ms = loadedMs;
+        for (var i = 0; i < queueTracks.length; i++) {
+          if (i < assignedIds.length && assignedIds[i] > 0) {
             final old = queueTracks[i];
             queueTracks[i] = _QueueTrackOffset(
-              itemId: (assignedStartId - startIdx) + i,
+              itemId: assignedIds[i],
               audioSrc: old.audioSrc,
               globalBegin: old.globalBegin,
               globalEnd: old.globalEnd,

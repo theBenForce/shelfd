@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 const int castMaxPacketSize = 64 * 1024;
+const int castMaxIncomingPacketSize = 512 * 1024;
 const int castProtocolVersionV2 = 0;
 const int castPayloadTypeString = 0;
 const int castPayloadTypeBinary = 1;
@@ -58,9 +59,9 @@ Uint8List encodeCastMessage(CastWireMessage msg) {
 }
 
 CastWireMessage decodeCastMessage(Uint8List data) {
-  if (data.length > castMaxPacketSize) {
+  if (data.length > castMaxIncomingPacketSize) {
     throw FormatException(
-      'Cast packet size ${data.length} exceeds $castMaxPacketSize byte limit',
+      'Cast packet size ${data.length} exceeds $castMaxIncomingPacketSize byte limit',
     );
   }
 
@@ -176,7 +177,7 @@ class CastFrameChunkReader {
     while (data.length - offset >= 4) {
       final view = ByteData.sublistView(data, offset, offset + 4);
       final size = view.getUint32(0, Endian.big);
-      if (size == 0 || size > castMaxPacketSize) {
+      if (size == 0 || size > castMaxIncomingPacketSize) {
         throw FormatException('Invalid cast frame length $size');
       }
       if (data.length - offset - 4 < size) {
