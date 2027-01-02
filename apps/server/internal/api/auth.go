@@ -213,12 +213,16 @@ func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(authHeader, "Bearer ") {
 		token := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
 		if token != "" && !strings.HasPrefix(token, "shelfd_") {
+			cookieExpiry := time.Now().Add(7 * 24 * time.Hour)
+			if claims, err := ValidateJWT(token, h.jwtSecret); err == nil && claims != nil && claims.ExpiresAt != nil {
+				cookieExpiry = claims.ExpiresAt.Time
+			}
 			isSecure := isHTTPSRequest(r)
 			http.SetCookie(w, &http.Cookie{
 				Name:     "shelfd_token",
 				Value:    token,
 				Path:     "/",
-				Expires:  time.Now().Add(7 * 24 * time.Hour),
+				Expires:  cookieExpiry,
 				HttpOnly: true,
 				SameSite: http.SameSiteLaxMode,
 				Secure:   isSecure,

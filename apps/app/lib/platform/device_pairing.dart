@@ -24,9 +24,7 @@ class DevicePairingBridge {
   bool _disposed = false;
 
   DevicePairingBridge({MethodChannel? channel})
-      : _channel = channel ?? const MethodChannel(channelName) {
-    _ensureHandlerBound();
-  }
+      : _channel = channel ?? const MethodChannel(channelName);
 
   void _ensureHandlerBound() {
     if (_handlerBound || _disposed || kIsWeb) return;

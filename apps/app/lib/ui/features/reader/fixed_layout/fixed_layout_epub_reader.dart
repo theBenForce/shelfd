@@ -31,7 +31,8 @@ class FixedLayoutEpubReader extends ConsumerStatefulWidget {
       _FixedLayoutEpubReaderState();
 }
 
-class _FixedLayoutEpubReaderState extends ConsumerState<FixedLayoutEpubReader> {
+class _FixedLayoutEpubReaderState extends ConsumerState<FixedLayoutEpubReader>
+    with WidgetsBindingObserver {
   SpineItem? _anchorPage;
   ValueNotifier<Duration>? _clock;
   List<FixedSpread> _currentSpreads = const [];
@@ -43,8 +44,27 @@ class _FixedLayoutEpubReaderState extends ConsumerState<FixedLayoutEpubReader> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _syncAnchorFromSession();
     _attachClockListener();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(
+        ref
+            .read(readingSessionProvider(widget.sessionArgs).notifier)
+            .ensureMediaCookieOnResume(),
+      );
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive) {
+      unawaited(
+        ref
+            .read(readingSessionProvider(widget.sessionArgs).notifier)
+            .flushProgress(),
+      );
+    }
   }
 
   @override
@@ -92,6 +112,7 @@ class _FixedLayoutEpubReaderState extends ConsumerState<FixedLayoutEpubReader> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _clock?.removeListener(_onClockTick);
     super.dispose();
   }
@@ -279,17 +300,23 @@ class _FixedLayoutEpubReaderState extends ConsumerState<FixedLayoutEpubReader> {
   }) {
     final viewKey = _viewKeyFor(page);
     return HtmlPageFrame(
-      key: ValueKey('frame-slot-$slotId-$viewKey'),
+      key: ValueKey('frame-slot-$slotId'),
       slotId: slotId,
       viewKey: viewKey,
       url: url,
       width: width,
       height: height,
+      authEpoch: widget.session.mediaCookieEpoch,
       onReadalongClick: (frag, [relX, candidates]) =>
           _handleReadalongClick(page, frag, relX, candidates),
       onToggleControls: widget.onToggleControls,
       onPageTap: _handlePageTap,
       onSwipePage: (delta) => _navigateToSpread(_currentSpreadIndex + delta),
+      onAuthError: (code) => unawaited(
+        ref
+            .read(readingSessionProvider(widget.sessionArgs).notifier)
+            .handleFrameAuthError(code),
+      ),
     );
   }
 
@@ -307,6 +334,30 @@ class _FixedLayoutEpubReaderState extends ConsumerState<FixedLayoutEpubReader> {
     final c = context.colors;
     final sessionNotifier =
         ref.read(readingSessionProvider(widget.sessionArgs).notifier);
+
+    if (!widget.session.isMediaCookieReady) {
+      if (widget.session.mediaCookieError != null) {
+        return ColoredBox(
+          color: c.background,
+          child: ShelfdEmptyState(
+            icon: Icons.lock_outline_rounded,
+            title: 'Unable to Authorize Book Pages',
+            message: widget.session.mediaCookieError!,
+            action: ShelfdPrimaryButton(
+              label: 'Retry',
+              icon: Icons.refresh_rounded,
+              onPressed: () => unawaited(sessionNotifier.retryMediaCookie()),
+            ),
+          ),
+        );
+      }
+      return ColoredBox(
+        color: c.background,
+        child: Center(
+          child: CircularProgressIndicator(color: c.accentPrimary),
+        ),
+      );
+    }
 
     return ColoredBox(
       color: c.background,

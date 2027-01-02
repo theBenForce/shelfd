@@ -6,6 +6,17 @@ import '../platform/html_frame/html_frame.dart';
 import 'book_store.dart';
 import 'session_controller.dart';
 
+final requiresNativeMediaCookieProvider =
+    Provider<bool>((ref) => requiresNativeMediaCookie);
+
+typedef SeedHtmlAuthCookieFn = Future<void> Function({
+  required String serverBaseUrl,
+  required String mediaJwt,
+});
+
+final seedHtmlAuthCookieProvider =
+    Provider<SeedHtmlAuthCookieFn>((ref) => seedHtmlAuthCookie);
+
 typedef ReadingSessionArgs = ({
   String bookId,
   String? formatParam,
@@ -25,6 +36,9 @@ class ReadingSessionState {
   final double progress;
   final bool isLoading;
   final bool isLoadingChapter;
+  final bool isMediaCookieReady;
+  final String? mediaCookieError;
+  final int mediaCookieEpoch;
   final String? chapterError;
   final String? errorMessage;
   final Map<int, Chapter> chapterCache;
@@ -41,6 +55,9 @@ class ReadingSessionState {
     this.progress = 0.0,
     this.isLoading = false,
     this.isLoadingChapter = false,
+    this.isMediaCookieReady = true,
+    this.mediaCookieError,
+    this.mediaCookieEpoch = 0,
     this.chapterError,
     this.errorMessage,
     this.chapterCache = const {},
@@ -59,6 +76,10 @@ class ReadingSessionState {
     double? progress,
     bool? isLoading,
     bool? isLoadingChapter,
+    bool? isMediaCookieReady,
+    String? mediaCookieError,
+    bool clearMediaCookieError = false,
+    int? mediaCookieEpoch,
     String? chapterError,
     bool clearChapterError = false,
     String? errorMessage,
@@ -78,6 +99,11 @@ class ReadingSessionState {
       progress: progress ?? this.progress,
       isLoading: isLoading ?? this.isLoading,
       isLoadingChapter: isLoadingChapter ?? this.isLoadingChapter,
+      isMediaCookieReady: isMediaCookieReady ?? this.isMediaCookieReady,
+      mediaCookieError: clearMediaCookieError
+          ? null
+          : (mediaCookieError ?? this.mediaCookieError),
+      mediaCookieEpoch: mediaCookieEpoch ?? this.mediaCookieEpoch,
       chapterError:
           clearChapterError ? null : (chapterError ?? this.chapterError),
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
@@ -87,10 +113,23 @@ class ReadingSessionState {
 }
 
 class ReadingSessionController extends Notifier<ReadingSessionState> {
+  static const String _cookieAuthErrorMessage =
+      'Unable to authorize book pages. Check your server connection and try again.';
+
   final ReadingSessionArgs args;
   Timer? _saveTimer;
   Timer? _cookieRefreshTimer;
+  Future<bool>? _cookieRefreshInFlight;
+  int? _lastAutoRecoveredChapter;
   bool _dirtyProgress = false;
+  ({
+    String format,
+    String? fileId,
+    int? chapterIndex,
+    int? pageNumber,
+    int? totalPages,
+    double progress,
+  })? _pendingProgress;
   bool _disposed = false;
   int _chapterSeq = 0;
 
@@ -100,7 +139,12 @@ class ReadingSessionController extends Notifier<ReadingSessionState> {
   ReadingSessionState build() {
     ref.watch(activeScopeKeyProvider);
     _disposed = false;
+    _cookieRefreshInFlight = null;
+    _lastAutoRecoveredChapter = null;
+    _pendingProgress = null;
+    _dirtyProgress = false;
     final readerApi = ref.read(readerApiProvider);
+    final needsCookie = ref.read(requiresNativeMediaCookieProvider);
     ref.onDispose(() {
       _disposed = true;
       _saveTimer?.cancel();
@@ -115,6 +159,7 @@ class ReadingSessionController extends Notifier<ReadingSessionState> {
     return ReadingSessionState(
       book: cached,
       isLoading: true,
+      isMediaCookieReady: !needsCookie,
     );
   }
 
@@ -124,6 +169,7 @@ class ReadingSessionController extends Notifier<ReadingSessionState> {
       final readerApi = ref.read(readerApiProvider);
       final storage = ref.read(appStorageProvider);
       final scopeKey = ref.read(activeScopeKeyProvider);
+      final needsCookie = ref.read(requiresNativeMediaCookieProvider);
 
       Book book;
       try {
@@ -145,11 +191,6 @@ class ReadingSessionController extends Notifier<ReadingSessionState> {
               .getBookReadalong(book.id)
               .catchError((_) => null)
           : Future<ReadalongManifest?>.value(null);
-
-      // Refresh HttpOnly media cookie for native fixed-layout WebViews.
-      if (requiresNativeMediaCookie && mode == ReaderMode.fixedLayoutEpub) {
-        unawaited(_refreshNativeCookie(book.id));
-      }
 
       if (mode == ReaderMode.pdf) {
         final savedPdf = book.progressForFormat('pdf');
@@ -192,15 +233,18 @@ class ReadingSessionController extends Notifier<ReadingSessionState> {
         bookId: book.id,
         format: 'epub',
       );
+      final minChapter =
+          (book.spine.isNotEmpty && book.spine.first.chapterIndex == 0) ? 0 : 1;
       final defaultChapter =
-          book.spine.isNotEmpty ? book.spine.first.chapterIndex : 1;
+          book.spine.isNotEmpty ? book.spine.first.chapterIndex : minChapter;
       final restoredChapter =
-          (args.initialChapter != null && args.initialChapter! > 0)
+          (args.initialChapter != null && args.initialChapter! >= minChapter)
               ? args.initialChapter!
-              : (savedEpub?.chapterIndex != null && savedEpub!.chapterIndex! > 0
+              : (savedEpub?.chapterIndex != null &&
+                      savedEpub!.chapterIndex! >= minChapter
                   ? savedEpub.chapterIndex!
                   : (localEpub?.chapterIndex != null &&
-                          localEpub!.chapterIndex! > 0
+                          localEpub!.chapterIndex! >= minChapter
                       ? localEpub.chapterIndex!
                       : defaultChapter));
 
@@ -208,6 +252,29 @@ class ReadingSessionController extends Notifier<ReadingSessionState> {
       final initialProgress = savedEpub?.progress ??
           localEpub?.progress ??
           (maxSpine > 0 ? (restoredChapter / maxSpine).clamp(0.0, 1.0) : 0.0);
+
+      if (mode == ReaderMode.fixedLayoutEpub && needsCookie) {
+        final results = await Future.wait<Object?>([
+          _ensureNativeCookie(book.id, forceRefresh: false),
+          readalongFuture,
+        ]);
+        if (_disposed) return;
+        final cookieOk = results[0] == true;
+        final manifest = results[1] as ReadalongManifest?;
+        state = ReadingSessionState(
+          book: book,
+          mode: mode,
+          activeChapterIndex: restoredChapter,
+          readalongManifest: manifest,
+          progress: initialProgress,
+          isLoading: false,
+          isLoadingChapter: false,
+          isMediaCookieReady: cookieOk,
+          mediaCookieError: cookieOk ? null : _cookieAuthErrorMessage,
+          mediaCookieEpoch: cookieOk ? 1 : 0,
+        );
+        return;
+      }
 
       state = ReadingSessionState(
         book: book,
@@ -217,6 +284,7 @@ class ReadingSessionController extends Notifier<ReadingSessionState> {
         progress: initialProgress,
         isLoading: false,
         isLoadingChapter: mode == ReaderMode.reflowableEpub,
+        isMediaCookieReady: true,
       );
 
       if (mode == ReaderMode.reflowableEpub) {
@@ -244,29 +312,139 @@ class ReadingSessionController extends Notifier<ReadingSessionState> {
     }
   }
 
-  Future<void> _refreshNativeCookie(String bookId) async {
+  Future<bool> _ensureNativeCookie(
+    String bookId, {
+    required bool forceRefresh,
+  }) async {
+    if (!forceRefresh && _cookieRefreshInFlight != null) {
+      return await _cookieRefreshInFlight!;
+    }
+    if (forceRefresh && _cookieRefreshInFlight != null) {
+      await _cookieRefreshInFlight;
+      if (_disposed) return false;
+    }
+
+    final completer = Completer<bool>();
+    _cookieRefreshInFlight = completer.future;
     try {
       final tokenMgr = ref.read(bookMediaTokenManagerProvider);
       final baseUrl = ref.read(shelfdHttpClientProvider).baseUrl;
-      final mediaToken = await tokenMgr.getToken(bookId, ttlSeconds: 3600);
-      if (_disposed) return;
-      await seedHtmlAuthCookie(
+      final seedFn = ref.read(seedHtmlAuthCookieProvider);
+      if (forceRefresh) {
+        tokenMgr.invalidate(bookId);
+      }
+      final mediaToken = await tokenMgr.getToken(
+        bookId,
+        ttlSeconds: 3600,
+        forceRefresh: forceRefresh,
+      );
+      if (_disposed) {
+        completer.complete(false);
+        return false;
+      }
+      await seedFn(
         serverBaseUrl: baseUrl,
         mediaJwt: mediaToken.token,
       );
+      if (_disposed) {
+        completer.complete(false);
+        return false;
+      }
       _cookieRefreshTimer?.cancel();
       final refreshIn = mediaToken.expiresAt
-          .toUtc()
-          .difference(DateTime.now().toUtc()) -
+              .toUtc()
+              .difference(DateTime.now().toUtc()) -
           const Duration(minutes: 5);
       final delay = refreshIn > const Duration(seconds: 30)
           ? refreshIn
           : const Duration(minutes: 5);
       _cookieRefreshTimer = Timer(delay, () {
-        if (!_disposed) unawaited(_refreshNativeCookie(bookId));
+        if (!_disposed) {
+          unawaited(_ensureNativeCookie(bookId, forceRefresh: true));
+        }
       });
+      completer.complete(true);
+      return true;
     } catch (_) {
-      // Cookie refresh failure surfaces naturally if the iframe returns 401.
+      completer.complete(false);
+      return false;
+    } finally {
+      if (identical(_cookieRefreshInFlight, completer.future)) {
+        _cookieRefreshInFlight = null;
+      }
+    }
+  }
+
+  Future<void> retryMediaCookie() async {
+    final book = state.book;
+    if (book == null || _disposed) return;
+    _lastAutoRecoveredChapter = null;
+    state = state.copyWith(
+      isMediaCookieReady: false,
+      clearMediaCookieError: true,
+    );
+    final ok = await _ensureNativeCookie(book.id, forceRefresh: true);
+    if (_disposed) return;
+    state = state.copyWith(
+      isMediaCookieReady: ok,
+      mediaCookieError: ok ? null : _cookieAuthErrorMessage,
+      clearMediaCookieError: ok,
+      mediaCookieEpoch: state.mediaCookieEpoch + (ok ? 1 : 0),
+    );
+  }
+
+  Future<void> ensureMediaCookieOnResume() async {
+    if (!ref.read(requiresNativeMediaCookieProvider) ||
+        state.mode != ReaderMode.fixedLayoutEpub ||
+        state.book == null ||
+        _disposed) {
+      return;
+    }
+    final book = state.book!;
+    final tokenMgr = ref.read(bookMediaTokenManagerProvider);
+    final ok = await _ensureNativeCookie(
+      book.id,
+      forceRefresh: !tokenMgr.hasFreshToken(book.id),
+    );
+    if (_disposed) return;
+    if (!state.isMediaCookieReady && ok) {
+      state = state.copyWith(
+        isMediaCookieReady: true,
+        clearMediaCookieError: true,
+        mediaCookieEpoch: state.mediaCookieEpoch + 1,
+      );
+    }
+  }
+
+  Future<void> handleFrameAuthError([int statusCode = 401]) async {
+    final book = state.book;
+    if (book == null ||
+        !ref.read(requiresNativeMediaCookieProvider) ||
+        _disposed) {
+      return;
+    }
+    if (_lastAutoRecoveredChapter == state.activeChapterIndex) {
+      state = state.copyWith(
+        isMediaCookieReady: false,
+        mediaCookieError:
+            'Book authorization expired or was rejected by the server. Tap Retry to re-authorize.',
+      );
+      return;
+    }
+    _lastAutoRecoveredChapter = state.activeChapterIndex;
+    final ok = await _ensureNativeCookie(book.id, forceRefresh: true);
+    if (_disposed) return;
+    if (ok) {
+      state = state.copyWith(
+        isMediaCookieReady: true,
+        clearMediaCookieError: true,
+        mediaCookieEpoch: state.mediaCookieEpoch + 1,
+      );
+    } else {
+      state = state.copyWith(
+        isMediaCookieReady: false,
+        mediaCookieError: _cookieAuthErrorMessage,
+      );
     }
   }
 
@@ -285,7 +463,12 @@ class ReadingSessionController extends Notifier<ReadingSessionState> {
   }) async {
     final book = state.book;
     if (book == null) return;
-    final clampedIndex = chapterIndex < 1 ? 1 : chapterIndex;
+    final minChapter =
+        (book.spine.isNotEmpty && book.spine.first.chapterIndex == 0) ? 0 : 1;
+    final clampedIndex = chapterIndex < minChapter ? minChapter : chapterIndex;
+    if (clampedIndex != state.activeChapterIndex) {
+      _lastAutoRecoveredChapter = null;
+    }
     final seq = ++_chapterSeq;
 
     final maxCount = book.spine.isNotEmpty ? book.spine.length : 1;
@@ -439,6 +622,14 @@ class ReadingSessionController extends Notifier<ReadingSessionState> {
           chapterIndex: chapterIndex,
           pageNumber: pageNumber,
         ));
+    _pendingProgress = (
+      format: format,
+      fileId: fileId,
+      chapterIndex: chapterIndex,
+      pageNumber: pageNumber,
+      totalPages: totalPages,
+      progress: progress,
+    );
     _dirtyProgress = true;
     _saveTimer?.cancel();
     _saveTimer = Timer(const Duration(seconds: 3), () {
@@ -449,20 +640,24 @@ class ReadingSessionController extends Notifier<ReadingSessionState> {
   Future<void> flushProgress() => _flushProgress();
 
   Future<void> _flushProgress({Object? readerApiOverride}) async {
-    if (!_dirtyProgress) return;
+    final pending = _pendingProgress;
+    if (!_dirtyProgress || pending == null) return;
     _dirtyProgress = false;
+    _pendingProgress = null;
     _saveTimer?.cancel();
-    final isPdf = state.mode == ReaderMode.pdf;
+    final isPdf = pending.format == 'pdf';
     try {
       final api = (readerApiOverride ?? ref.read(readerApiProvider)) as dynamic;
       await api.saveReadingProgress(
             args.bookId,
-            format: isPdf ? 'pdf' : 'epub',
-            fileId: isPdf ? state.pdfFileId : null,
-            chapterIndex: isPdf ? null : state.activeChapterIndex,
-            pageNumber: isPdf ? state.activePageNumber : null,
-            totalPages: (isPdf && state.totalPages > 0) ? state.totalPages : null,
-            progress: state.progress,
+            format: pending.format,
+            fileId: isPdf ? pending.fileId : null,
+            chapterIndex: isPdf ? null : pending.chapterIndex,
+            pageNumber: isPdf ? pending.pageNumber : null,
+            totalPages: (isPdf && (pending.totalPages ?? 0) > 0)
+                ? pending.totalPages
+                : null,
+            progress: pending.progress,
           );
     } catch (_) {
       // Progress remains patched in bookStoreProvider and retries on next change.

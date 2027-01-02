@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
@@ -12,13 +13,16 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shelf/data/http/shelfd_http_client.dart';
 import 'package:shelf/data/storage/app_storage.dart';
 import 'package:shelf/domain/plugins.dart';
+import 'package:shelf/platform/html_frame/html_frame.dart';
 import 'package:shelf/state/activity_controller.dart';
+import 'package:shelf/state/reading_session.dart';
 import 'package:shelf/state/session_controller.dart';
 import 'package:shelf/ui/design/primitives.dart';
 import 'package:shelf/ui/design/theme.dart';
 import 'package:shelf/ui/design/typography.dart';
 import 'package:shelf/ui/features/book_detail/book_detail_screen.dart';
 import 'package:shelf/ui/features/plugins/schema_form.dart';
+import 'package:shelf/ui/features/reader/reader_shell.dart';
 import 'package:shelf/ui/features/reader/reflowable/markdown_ast.dart';
 import 'package:shelf/ui/features/settings/settings_screen.dart';
 import 'package:shelf/ui/features/uploads/uploads_screen.dart';
@@ -503,6 +507,172 @@ void main() {
         reason: 'Loaded font render for "$label" kept stale narrow fallback width.',
       );
     }
+  });
+
+  testWidgets(
+      'ReaderShell gates fixed-layout HtmlPageFrame on cookie readiness, preserves slot State on page turns, and retries errors',
+      (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final storage = await _makeStorage();
+    final seedCompleter = Completer<void>();
+    var mintCount = 0;
+
+    final mock = MockClient((req) async {
+      if (req.url.path == '/api/v1/books/b-fxl') {
+        return http.Response(
+          jsonEncode({
+            'id': 'b-fxl',
+            'title': 'Fixed Layout Test',
+            'layout': 'pre-paginated',
+            'spine': [
+              {'id': 'p1', 'book_id': 'b-fxl', 'chapter_index': 1, 'title': 'Page 1'},
+              {'id': 'p2', 'book_id': 'b-fxl', 'chapter_index': 2, 'title': 'Page 2'},
+            ],
+          }),
+          200,
+        );
+      }
+      if (req.url.path == '/api/v1/books/b-fxl/media-token') {
+        mintCount++;
+        return http.Response(
+          jsonEncode({
+            'token': 'jwt-$mintCount',
+            'expires_at': DateTime.now().toUtc().add(const Duration(hours: 1)).toIso8601String(),
+          }),
+          200,
+        );
+      }
+      if (req.url.path == '/api/v1/books/b-fxl-err') {
+        return http.Response(
+          jsonEncode({
+            'id': 'b-fxl-err',
+            'title': 'Fixed Layout Retry',
+            'layout': 'pre-paginated',
+            'spine': [
+              {'id': 'p1', 'book_id': 'b-fxl-err', 'chapter_index': 1, 'title': 'Page 1'},
+            ],
+          }),
+          200,
+        );
+      }
+      if (req.url.path == '/api/v1/books/b-fxl-err/media-token') {
+        mintCount++;
+        return http.Response(
+          jsonEncode({
+            'token': 'jwt-err-$mintCount',
+            'expires_at': DateTime.now().toUtc().add(const Duration(hours: 1)).toIso8601String(),
+          }),
+          200,
+        );
+      }
+      return http.Response('{}', 200);
+    });
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          appStorageProvider.overrideWithValue(storage),
+          enableLiveSseProvider.overrideWithValue(false),
+          requiresNativeMediaCookieProvider.overrideWithValue(true),
+          seedHtmlAuthCookieProvider.overrideWithValue(({
+            required serverBaseUrl,
+            required mediaJwt,
+          }) async {
+            await seedCompleter.future;
+          }),
+          httpClientFactoryProvider.overrideWithValue(
+            ({required baseUrl, token, onUnauthorized}) => ShelfdHttpClient(
+              baseUrl: baseUrl,
+              token: token,
+              client: mock,
+              onUnauthorized: onUnauthorized,
+            ),
+          ),
+        ],
+        child: MaterialApp(
+          theme: buildShelfdTheme(ReadingPaletteMode.bone),
+          home: const ReaderShell(bookId: 'b-fxl'),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.byType(HtmlPageFrame), findsNothing);
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+
+    seedCompleter.complete();
+    await tester.pumpAndSettle();
+
+    final frameFinder = find.byType(HtmlPageFrame);
+    expect(frameFinder, findsOneWidget);
+    expect(
+      tester.widget<HtmlPageFrame>(frameFinder).url,
+      endsWith('/api/v1/books/b-fxl/chapters/1/html?fit=scale'),
+    );
+    final initialFrameState = tester.state(frameFinder);
+
+    await tester.tap(find.byTooltip('Next page'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<HtmlPageFrame>(frameFinder).url,
+      endsWith('/api/v1/books/b-fxl/chapters/2/html?fit=scale'),
+    );
+    expect(identical(tester.state(frameFinder), initialFrameState), isTrue);
+
+    await tester.tap(find.byTooltip('Previous page'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<HtmlPageFrame>(frameFinder).url,
+      endsWith('/api/v1/books/b-fxl/chapters/1/html?fit=scale'),
+    );
+    expect(identical(tester.state(frameFinder), initialFrameState), isTrue);
+
+    // Phase B: failed cookie seeding displays Retry and recovers on tap.
+    var failSeed = true;
+    await tester.pumpWidget(
+      ProviderScope(
+        key: const ValueKey('retry-scope'),
+        overrides: [
+          appStorageProvider.overrideWithValue(storage),
+          enableLiveSseProvider.overrideWithValue(false),
+          requiresNativeMediaCookieProvider.overrideWithValue(true),
+          seedHtmlAuthCookieProvider.overrideWithValue(({
+            required serverBaseUrl,
+            required mediaJwt,
+          }) async {
+            if (failSeed) throw StateError('cookie denied');
+          }),
+          httpClientFactoryProvider.overrideWithValue(
+            ({required baseUrl, token, onUnauthorized}) => ShelfdHttpClient(
+              baseUrl: baseUrl,
+              token: token,
+              client: mock,
+              onUnauthorized: onUnauthorized,
+            ),
+          ),
+        ],
+        child: MaterialApp(
+          theme: buildShelfdTheme(ReadingPaletteMode.bone),
+          home: const ReaderShell(bookId: 'b-fxl-err'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byType(HtmlPageFrame), findsNothing);
+    expect(find.text('Unable to Authorize Book Pages'), findsOneWidget);
+    expect(find.text('Retry'), findsOneWidget);
+
+    failSeed = false;
+    await tester.tap(find.text('Retry'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(HtmlPageFrame), findsOneWidget);
   });
 }
 

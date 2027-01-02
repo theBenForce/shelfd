@@ -44,121 +44,148 @@ func CurrentUser(ctx context.Context) *repository.User {
 func AuthMiddleware(repo repository.StorageEngine, jwtSecret string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			rawToken := ""
-			authSource := "none"
+			type tokenCandidate struct {
+				token  string
+				source string
+			}
+
+			var candidates []tokenCandidate
 
 			authHeader := r.Header.Get("Authorization")
 			if authHeader != "" {
 				parts := strings.SplitN(authHeader, " ", 2)
 				if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
-					rawToken = strings.TrimSpace(parts[1])
+					rawToken := strings.TrimSpace(parts[1])
 					if rawToken != "" {
+						authSource := "bearer_jwt"
 						if strings.HasPrefix(rawToken, "shelfd_") {
 							authSource = "bearer_api_token"
-						} else {
-							authSource = "bearer_jwt"
 						}
+						candidates = append(candidates, tokenCandidate{
+							token:  rawToken,
+							source: authSource,
+						})
 					}
 				}
 			}
 
-			if rawToken == "" {
-				if cookie, err := r.Cookie("shelfd_token"); err == nil && cookie.Value != "" {
-					rawToken = strings.TrimSpace(cookie.Value)
-					if rawToken != "" {
-						authSource = "cookie"
+			if len(candidates) == 0 {
+				for _, cookie := range r.Cookies() {
+					if cookie.Name != "shelfd_token" {
+						continue
+					}
+					val := strings.TrimSpace(cookie.Value)
+					if val != "" {
+						candidates = append(candidates, tokenCandidate{
+							token:  val,
+							source: "cookie",
+						})
 					}
 				}
-			}
-
-			if rawToken == "" {
-				rawToken = strings.TrimSpace(r.URL.Query().Get("token"))
-				if rawToken != "" {
-					authSource = "query"
+				if q := strings.TrimSpace(r.URL.Query().Get("token")); q != "" {
+					candidates = append(candidates, tokenCandidate{
+						token:  q,
+						source: "query",
+					})
 				}
 			}
 
 			diag := getAuthLogDiagnostics(r.Context())
-			if diag != nil {
-				diag.source = authSource
-			}
-
-			if rawToken == "" {
+			if len(candidates) == 0 {
 				if diag != nil {
+					diag.source = "none"
 					diag.errorReason = "missing_token"
 				}
 				writeJSONError(w, http.StatusUnauthorized, "Missing authorization token")
 				return
 			}
 
-			var user *repository.User
+			sawScopeDenied := false
+			scopeDeniedSource := ""
+			for _, cand := range candidates {
+				rawToken := cand.token
+				authSource := cand.source
+				var user *repository.User
 
-			if strings.HasPrefix(rawToken, "shelfd_") {
-				tokenHash := mcp.HashToken(rawToken)
-				apiToken, err := repo.GetAPITokenByHash(r.Context(), tokenHash)
-				if err == nil && apiToken != nil && subtle.ConstantTimeCompare([]byte(apiToken.TokenHash), []byte(tokenHash)) == 1 {
-					u, err := repo.GetUserByID(r.Context(), apiToken.UserID)
-					if err == nil && u != nil {
-						user = u
+				if strings.HasPrefix(rawToken, "shelfd_") {
+					tokenHash := mcp.HashToken(rawToken)
+					apiToken, err := repo.GetAPITokenByHash(r.Context(), tokenHash)
+					if err == nil && apiToken != nil && subtle.ConstantTimeCompare([]byte(apiToken.TokenHash), []byte(tokenHash)) == 1 {
+						u, err := repo.GetUserByID(r.Context(), apiToken.UserID)
+						if err == nil && u != nil {
+							user = u
+						}
 					}
 				}
-			}
 
-			var jwtClaims *UserClaims
-			if user == nil && jwtSecret != "" {
-				claims, err := ValidateJWT(rawToken, jwtSecret)
-				if err == nil && claims != nil {
-					u, err := repo.GetUserByID(r.Context(), claims.UserID)
-					if err == nil && u != nil {
-						user = u
-						jwtClaims = claims
+				var jwtClaims *UserClaims
+				if user == nil && jwtSecret != "" {
+					claims, err := ValidateJWT(rawToken, jwtSecret)
+					if err == nil && claims != nil {
+						u, err := repo.GetUserByID(r.Context(), claims.UserID)
+						if err == nil && u != nil {
+							user = u
+							jwtClaims = claims
+						}
 					}
 				}
-			}
 
-			if user == nil {
-				tokenHash := mcp.HashToken(rawToken)
-				apiToken, err := repo.GetAPITokenByHash(r.Context(), tokenHash)
-				if err == nil && apiToken != nil && subtle.ConstantTimeCompare([]byte(apiToken.TokenHash), []byte(tokenHash)) == 1 {
-					u, err := repo.GetUserByID(r.Context(), apiToken.UserID)
-					if err == nil && u != nil {
-						user = u
-						if authSource == "bearer_jwt" {
-							authSource = "bearer_api_token"
-							if diag != nil {
-								diag.source = authSource
+				if user == nil {
+					tokenHash := mcp.HashToken(rawToken)
+					apiToken, err := repo.GetAPITokenByHash(r.Context(), tokenHash)
+					if err == nil && apiToken != nil && subtle.ConstantTimeCompare([]byte(apiToken.TokenHash), []byte(tokenHash)) == 1 {
+						u, err := repo.GetUserByID(r.Context(), apiToken.UserID)
+						if err == nil && u != nil {
+							user = u
+							if authSource == "bearer_jwt" {
+								authSource = "bearer_api_token"
 							}
 						}
 					}
 				}
-			}
 
-			if user == nil {
-				if diag != nil {
-					diag.errorReason = "invalid_token"
+				if user == nil {
+					continue
 				}
-				writeJSONError(w, http.StatusUnauthorized, "Invalid or expired authorization token")
+
+				if jwtClaims != nil && (jwtClaims.PluginName != "" || len(jwtClaims.Scopes) > 0) {
+					allowed := false
+					if jwtClaims.PluginName != "" {
+						allowed = PluginScopeAllowsRequest(jwtClaims.Scopes, r.Method, r.URL.Path)
+					} else {
+						allowed = CastScopeAllowsRequest(jwtClaims.Scopes, r.Method, r.URL.Path)
+					}
+					if !allowed {
+						if !sawScopeDenied {
+							sawScopeDenied = true
+							scopeDeniedSource = authSource
+						}
+						continue
+					}
+				}
+
+				if diag != nil {
+					diag.source = authSource
+				}
+				ctx := context.WithValue(r.Context(), UserContextKey, user)
+				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}
 
-			if jwtClaims != nil && (jwtClaims.PluginName != "" || len(jwtClaims.Scopes) > 0) {
-				allowed := false
-				if jwtClaims.PluginName != "" {
-					allowed = PluginScopeAllowsRequest(jwtClaims.Scopes, r.Method, r.URL.Path)
-				} else {
-					allowed = CastScopeAllowsRequest(jwtClaims.Scopes, r.Method, r.URL.Path)
+			if sawScopeDenied {
+				if diag != nil {
+					diag.source = scopeDeniedSource
+					diag.errorReason = "insufficient_scope"
 				}
-				if !allowed {
-					if diag != nil {
-						diag.errorReason = "insufficient_scope"
-					}
-					writeJSONError(w, http.StatusForbidden, "Insufficient token scope for requested endpoint")
-					return
-				}
+				writeJSONError(w, http.StatusForbidden, "Insufficient token scope for requested endpoint")
+				return
 			}
 
-			ctx := context.WithValue(r.Context(), UserContextKey, user)
-			next.ServeHTTP(w, r.WithContext(ctx))
+			if diag != nil {
+				diag.source = candidates[0].source
+				diag.errorReason = "invalid_token"
+			}
+			writeJSONError(w, http.StatusUnauthorized, "Invalid or expired authorization token")
 		})
 	}
 }
