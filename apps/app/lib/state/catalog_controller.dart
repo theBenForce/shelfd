@@ -97,11 +97,15 @@ class CatalogController extends Notifier<CatalogState> {
       },
     );
     if (!isAuth) return const CatalogState();
-    Future.microtask(refresh);
+    ref.onDispose(() => ++_requestSeq);
+    Future.microtask(() {
+      if (ref.mounted) unawaited(refresh());
+    });
     return const CatalogState(isLoading: true);
   }
 
   Future<void> refresh({bool includeFacets = true}) async {
+    if (!ref.mounted) return;
     final seq = ++_requestSeq;
     final api = ref.read(catalogApiProvider);
     final parsed = ParsedLibraryQuery.parse(state.searchQuery);
@@ -127,7 +131,7 @@ class CatalogController extends Notifier<CatalogState> {
 
       final page = await booksFuture;
       final facets = facetsFuture != null ? await facetsFuture : null;
-      if (seq != _requestSeq) return;
+      if (!ref.mounted || seq != _requestSeq) return;
       ref.read(bookStoreProvider.notifier).upsertAll(page.books);
 
       state = state.copyWith(
@@ -146,14 +150,15 @@ class CatalogController extends Notifier<CatalogState> {
         await _ensureUnreadFilled(seq);
       }
     } catch (e) {
-      if (seq != _requestSeq) return;
+      if (!ref.mounted || seq != _requestSeq) return;
       state = state.copyWith(isLoading: false, errorMessage: e.toString());
     }
   }
 
   Future<void> _ensureUnreadFilled(int seq) async {
     var safety = 0;
-    while (seq == _requestSeq &&
+    while (ref.mounted &&
+        seq == _requestSeq &&
         state.hasMore &&
         state.filteredBooks.length < 12 &&
         safety < 5) {
@@ -163,7 +168,7 @@ class CatalogController extends Notifier<CatalogState> {
   }
 
   Future<void> loadMore() async {
-    if (state.isLoading || state.isLoadingMore || !state.hasMore) return;
+    if (!ref.mounted || state.isLoading || state.isLoadingMore || !state.hasMore) return;
     final seq = _requestSeq;
     final api = ref.read(catalogApiProvider);
     final parsed = ParsedLibraryQuery.parse(state.searchQuery);
@@ -177,7 +182,7 @@ class CatalogController extends Notifier<CatalogState> {
         topicName: parsed.topicQuery,
         search: parsed.titleQuery.isNotEmpty ? parsed.titleQuery : null,
       );
-      if (seq != _requestSeq) return;
+      if (!ref.mounted || seq != _requestSeq) return;
       ref.read(bookStoreProvider.notifier).upsertAll(next.books);
       final seen = <String>{for (final b in state.books) b.id};
       final merged = [
@@ -193,7 +198,7 @@ class CatalogController extends Notifier<CatalogState> {
         isLoadingMore: false,
       );
     } catch (_) {
-      if (seq != _requestSeq) return;
+      if (!ref.mounted || seq != _requestSeq) return;
       state = state.copyWith(isLoadingMore: false);
     }
   }

@@ -780,15 +780,13 @@ class _BookHeroMeta extends StatelessWidget {
           ),
         if (series != null) ...[
           const SizedBox(height: AppTokens.space2),
-          ActionChip(
+          ShelfdActionChip(
             avatar: Icon(Icons.layers_outlined, size: 15, color: c.accentPrimary),
-            label: Text(
-              '${series.name}${seq != null ? ' #$seqStr' : ''}',
-              style: ShelfdTypography.sans(
-                12,
-                color: c.accentPrimary,
-                weight: FontWeight.w600,
-              ),
+            label: '${series.name}${seq != null ? ' #$seqStr' : ''}',
+            labelStyle: ShelfdTypography.sans(
+              12,
+              color: c.accentPrimary,
+              weight: FontWeight.w600,
             ),
             backgroundColor: c.accentContainer,
             side: BorderSide(color: c.accentPrimary.withValues(alpha: 0.3)),
@@ -926,13 +924,13 @@ class _OverviewTab extends StatelessWidget {
               runSpacing: AppTokens.space2,
               children: [
                 for (final g in book.genres)
-                  ActionChip(
-                    label: Text(g.name),
+                  ShelfdActionChip(
+                    label: g.name,
                     onPressed: () => context.go('/genres/${g.id}'),
                   ),
                 for (final t in book.topics)
-                  ActionChip(
-                    label: Text(t.name),
+                  ShelfdActionChip(
+                    label: t.name,
                     backgroundColor: c.container,
                     onPressed: () => context.go('/topics/${t.id}'),
                   ),

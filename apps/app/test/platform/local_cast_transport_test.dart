@@ -786,6 +786,14 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           appStorageProvider.overrideWithValue(storage),
+          httpClientFactoryProvider.overrideWithValue(
+            ({required baseUrl, token, onUnauthorized}) => ShelfdHttpClient(
+              baseUrl: baseUrl,
+              token: token,
+              client: mockClient,
+              onUnauthorized: onUnauthorized,
+            ),
+          ),
           shelfdHttpClientProvider.overrideWithValue(httpClient),
           audioPlayerEngineProvider.overrideWithValue(SimulatedAudioPlayerEngine()),
           localCastTransportProvider.overrideWith(
@@ -1044,6 +1052,14 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           appStorageProvider.overrideWithValue(storage),
+          httpClientFactoryProvider.overrideWithValue(
+            ({required baseUrl, token, onUnauthorized}) => ShelfdHttpClient(
+              baseUrl: baseUrl,
+              token: token,
+              client: mockClient,
+              onUnauthorized: onUnauthorized,
+            ),
+          ),
           shelfdHttpClientProvider.overrideWithValue(httpClient),
           audioPlayerEngineProvider.overrideWithValue(SimulatedAudioPlayerEngine()),
           localCastTransportProvider.overrideWith(
@@ -1213,6 +1229,14 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           appStorageProvider.overrideWithValue(storage),
+          httpClientFactoryProvider.overrideWithValue(
+            ({required baseUrl, token, onUnauthorized}) => ShelfdHttpClient(
+              baseUrl: baseUrl,
+              token: token,
+              client: mockClient,
+              onUnauthorized: onUnauthorized,
+            ),
+          ),
           shelfdHttpClientProvider.overrideWithValue(httpClient),
           audioPlayerEngineProvider.overrideWithValue(SimulatedAudioPlayerEngine()),
           localCastTransportProvider.overrideWith(
@@ -1452,6 +1476,14 @@ void main() {
         final container = ProviderContainer(
           overrides: [
             appStorageProvider.overrideWithValue(storage),
+            httpClientFactoryProvider.overrideWithValue(
+              ({required baseUrl, token, onUnauthorized}) => ShelfdHttpClient(
+                baseUrl: baseUrl,
+                token: token,
+                client: mockClient,
+                onUnauthorized: onUnauthorized,
+              ),
+            ),
             shelfdHttpClientProvider.overrideWithValue(httpClient),
             audioPlayerEngineProvider.overrideWithValue(SimulatedAudioPlayerEngine()),
             localCastTransportProvider.overrideWith(

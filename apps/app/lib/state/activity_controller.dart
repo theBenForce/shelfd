@@ -71,7 +71,9 @@ class ActivityController extends Notifier<ActivityState> {
     });
 
     Future.microtask(() {
-      if (!cancelToken.isCancelled) unawaited(_bootstrap(cancelToken, userId));
+      if (ref.mounted && !cancelToken.isCancelled) {
+        unawaited(_bootstrap(cancelToken, userId));
+      }
     });
 
     if (enableSse) {
@@ -80,13 +82,15 @@ class ActivityController extends Notifier<ActivityState> {
           .connectEvents(
             cancelToken: cancelToken,
             onConnectionChanged: (connected) {
-              if (!cancelToken.isCancelled && state.sseConnected != connected) {
+              if (ref.mounted &&
+                  !cancelToken.isCancelled &&
+                  state.sseConnected != connected) {
                 state = state.copyWith(sseConnected: connected);
               }
             },
           )
           .listen((event) {
-        if (!cancelToken.isCancelled) _handleEvent(event, userId);
+        if (ref.mounted && !cancelToken.isCancelled) _handleEvent(event, userId);
       });
     }
 
@@ -99,13 +103,14 @@ class ActivityController extends Notifier<ActivityState> {
   }
 
   Future<void> _bootstrap(SseCancellationToken token, String userId) async {
+    if (!ref.mounted || token.isCancelled) return;
     final api = ref.read(activityApiProvider);
     try {
       final results = await Future.wait([
         api.getQueueStatus().catchError((_) => const QueueStatus()),
         api.listJobs().catchError((_) => const <BackgroundJob>[]),
       ]);
-      if (token.isCancelled) return;
+      if (!ref.mounted || token.isCancelled) return;
       final queue = results[0] as QueueStatus;
       final jobs = (results[1] as List<BackgroundJob>)
           .where((j) => _visibleToUser(j.userId, userId))
@@ -170,7 +175,7 @@ class ActivityController extends Notifier<ActivityState> {
     try {
       await ref.read(activityApiProvider).triggerLibraryScan();
     } catch (_) {
-      state = state.copyWith(isScanning: false);
+      if (ref.mounted) state = state.copyWith(isScanning: false);
       rethrow;
     }
   }

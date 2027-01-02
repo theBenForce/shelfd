@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../domain/annotations.dart';
 import '../domain/book.dart';
@@ -44,17 +45,22 @@ class BookDetailController extends Notifier<BookDetailState> {
   BookDetailState build() {
     ref.watch(activeScopeKeyProvider);
     final cached = ref.read(bookStoreProvider)[bookId];
-    Future.microtask(refresh);
+    Future.microtask(() {
+      if (ref.mounted) unawaited(refresh());
+    });
     return BookDetailState(book: cached, isLoading: true);
   }
 
   Future<void> refresh() async {
+    if (!ref.mounted) return;
     state = state.copyWith(isLoading: true, clearError: true);
     try {
       final book = await ref.read(catalogApiProvider).getBook(bookId);
+      if (!ref.mounted) return;
       ref.read(bookStoreProvider.notifier).upsert(book);
       state = BookDetailState(book: book, isLoading: false);
     } catch (e) {
+      if (!ref.mounted) return;
       state = state.copyWith(isLoading: false, errorMessage: e.toString());
     }
   }
@@ -78,6 +84,7 @@ class BookDetailController extends Notifier<BookDetailState> {
           title: title,
           progress: progress,
         );
+    if (!ref.mounted) return created;
     final book = state.book;
     if (book != null) {
       final updated = book.copyWith(bookmarks: [created, ...book.bookmarks]);
@@ -89,6 +96,7 @@ class BookDetailController extends Notifier<BookDetailState> {
 
   Future<void> deleteBookmark(String bookmarkId) async {
     await ref.read(readerApiProvider).deleteBookmark(bookmarkId, bookId: bookId);
+    if (!ref.mounted) return;
     final book = state.book;
     if (book != null) {
       final updated = book.copyWith(
@@ -128,6 +136,7 @@ class BookDetailController extends Notifier<BookDetailState> {
           endParagraph: endParagraph,
           location: location,
         );
+    if (!ref.mounted) return created;
     final book = state.book;
     if (book != null) {
       final updated = book.copyWith(highlights: [created, ...book.highlights]);
@@ -141,6 +150,7 @@ class BookDetailController extends Notifier<BookDetailState> {
     await ref
         .read(readerApiProvider)
         .deleteHighlight(highlightId, bookId: bookId);
+    if (!ref.mounted) return;
     final book = state.book;
     if (book != null) {
       final updated = book.copyWith(
@@ -156,11 +166,14 @@ class BookDetailController extends Notifier<BookDetailState> {
     try {
       final updated =
           await ref.read(catalogApiProvider).updateBookMetadata(bookId, metadata);
+      if (!ref.mounted) return updated;
       ref.read(bookStoreProvider.notifier).upsert(updated);
       state = state.copyWith(book: updated, isSaving: false);
       return updated;
     } catch (e) {
-      state = state.copyWith(isSaving: false, errorMessage: e.toString());
+      if (ref.mounted) {
+        state = state.copyWith(isSaving: false, errorMessage: e.toString());
+      }
       rethrow;
     }
   }
@@ -171,11 +184,14 @@ class BookDetailController extends Notifier<BookDetailState> {
       final updated = await ref
           .read(catalogApiProvider)
           .uploadBookCover(bookId, bytes: bytes, filename: filename);
+      if (!ref.mounted) return updated;
       ref.read(bookStoreProvider.notifier).upsert(updated);
       state = state.copyWith(book: updated, isSaving: false);
       return updated;
     } catch (e) {
-      state = state.copyWith(isSaving: false, errorMessage: e.toString());
+      if (ref.mounted) {
+        state = state.copyWith(isSaving: false, errorMessage: e.toString());
+      }
       rethrow;
     }
   }
@@ -184,29 +200,32 @@ class BookDetailController extends Notifier<BookDetailState> {
     state = state.copyWith(isSaving: true, clearError: true);
     try {
       final updated = await ref.read(catalogApiProvider).fetchBookCover(bookId, url);
+      if (!ref.mounted) return updated;
       ref.read(bookStoreProvider.notifier).upsert(updated);
       state = state.copyWith(book: updated, isSaving: false);
       return updated;
     } catch (e) {
-      state = state.copyWith(isSaving: false, errorMessage: e.toString());
+      if (ref.mounted) {
+        state = state.copyWith(isSaving: false, errorMessage: e.toString());
+      }
       rethrow;
     }
   }
 
   Future<void> deleteFile(String fileId) async {
     await ref.read(catalogApiProvider).deleteBookFile(bookId, fileId);
-    await refresh();
+    if (ref.mounted) await refresh();
   }
 
   Future<void> reparse() async {
     await ref.read(catalogApiProvider).reparseBook(bookId);
-    await refresh();
+    if (ref.mounted) await refresh();
   }
 
   Future<ReadalongManifest?> regenerateReadalong() async {
     final manifest =
         await ref.read(readerApiProvider).regenerateBookReadalong(bookId);
-    await refresh();
+    if (ref.mounted) await refresh();
     return manifest;
   }
 }
@@ -249,6 +268,7 @@ class BookChatController extends Notifier<BookChatState> {
       final res = await ref
           .read(searchApiProvider)
           .chatWithBook(bookId, message: trimmed, history: history);
+      if (!ref.mounted) return;
       final assistant = BookChatMessage(
         role: 'assistant',
         content: res.reply,
@@ -259,6 +279,7 @@ class BookChatController extends Notifier<BookChatState> {
         isSending: false,
       );
     } catch (e) {
+      if (!ref.mounted) return;
       state = BookChatState(
         messages: [...history, userMsg],
         isSending: false,

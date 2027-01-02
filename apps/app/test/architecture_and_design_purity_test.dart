@@ -101,6 +101,9 @@ void main() {
     final hexColorRe = RegExp(r'\bColor\s*\(\s*0x');
     final rgbColorRe = RegExp(r'\bColor\.(fromARGB|fromRGBO)\b');
     final swatchRe = RegExp(r'\bColors\.([A-Za-z0-9_]+)');
+    final rawChipRe = RegExp(
+      "\\b(ChoiceChip|FilterChip|ActionChip|InputChip|Chip)\\s*\\(",
+    );
 
     final violations = <String>[];
     for (final file in _dartFiles(libDir)) {
@@ -136,6 +139,32 @@ void main() {
             '$rel uses Colors.$name. Use context.shelfdColors from lib/ui/design/tokens.dart.',
           );
         }
+      }
+      if (rawChipRe.hasMatch(src)) {
+        violations.add(
+          '$rel uses a raw Material chip widget. Use FilterPillsRow, ShelfdFilterChip, or ShelfdActionChip from lib/ui/design/primitives.dart.',
+        );
+      }
+    }
+
+    expect(
+      violations,
+      isEmpty,
+      reason: violations.join('\n'),
+    );
+  });
+
+  test('state controllers scheduling microtasks guard disposal with ref.mounted or ref.onDispose', () {
+    final stateDir = Directory('${libDir.path}${Platform.pathSeparator}state');
+    final violations = <String>[];
+    for (final file in _dartFiles(stateDir)) {
+      final rel = _relativePath(appDir, file);
+      final src = file.readAsStringSync();
+      if (!src.contains('Future.microtask(')) continue;
+      if (!src.contains('ref.mounted') && !src.contains('ref.onDispose')) {
+        violations.add(
+          '$rel schedules Future.microtask without ref.mounted or ref.onDispose disposal guards.',
+        );
       }
     }
 

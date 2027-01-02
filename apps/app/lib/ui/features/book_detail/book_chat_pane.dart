@@ -141,8 +141,8 @@ class _BookChatPaneState extends ConsumerState<BookChatPane> {
             runSpacing: AppTokens.space2,
             children: [
               for (final prompt in _starterPrompts)
-                ActionChip(
-                  label: Text(prompt),
+                ShelfdActionChip(
+                  label: prompt,
                   onPressed: () => _send(prompt),
                 ),
             ],
@@ -320,15 +320,13 @@ class _CitationChip extends StatelessWidget {
 
     return Tooltip(
       message: citation.summary.isNotEmpty ? citation.summary : label,
-      child: ActionChip(
+      child: ShelfdActionChip(
         avatar: Icon(Icons.bookmark_outline_rounded, size: 15, color: c.accentPrimary),
-        label: Text(
-          label,
-          style: ShelfdTypography.sans(
-            12,
-            color: c.accentPrimary,
-            weight: FontWeight.w600,
-          ),
+        label: label,
+        labelStyle: ShelfdTypography.sans(
+          12,
+          color: c.accentPrimary,
+          weight: FontWeight.w600,
         ),
         backgroundColor: c.surface,
         side: BorderSide(color: c.accentPrimary.withValues(alpha: 0.35)),

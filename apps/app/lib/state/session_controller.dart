@@ -74,9 +74,13 @@ class AuthSessionNotifier extends Notifier<AuthSession> {
         : null;
 
     _autoRestorePending = hasCreds;
+    ref.onDispose(() {
+      _autoRestorePending = false;
+      ++_authSeq;
+    });
     if (hasCreds) {
       Future.microtask(() {
-        if (_autoRestorePending) unawaited(restoreSession());
+        if (_autoRestorePending && ref.mounted) unawaited(restoreSession());
       });
     }
 
@@ -97,6 +101,7 @@ class AuthSessionNotifier extends Notifier<AuthSession> {
   }
 
   Future<void> restoreSession() async {
+    if (!ref.mounted) return;
     _autoRestorePending = false;
     final seq = ++_authSeq;
     final storage = ref.read(appStorageProvider);
@@ -116,13 +121,14 @@ class AuthSessionNotifier extends Notifier<AuthSession> {
           authApi.getConnectInfo().then<ServerConnectInfo?>((v) => v).catchError((_) => null);
       final user = await meFuture;
       final info = await infoFuture;
-      if (seq != _authSeq) return;
+      if (!ref.mounted || seq != _authSeq) return;
       final hasUser = user.id.isNotEmpty || user.username.isNotEmpty;
       if (hasUser) {
         if (user.id.isNotEmpty) await storage.setSavedUserId(user.id);
         if (user.username.isNotEmpty) {
           await storage.setSavedUsername(user.username);
         }
+        if (!ref.mounted || seq != _authSeq) return;
       }
       state = AuthSession(
         serverUrl: url,
@@ -133,9 +139,10 @@ class AuthSessionNotifier extends Notifier<AuthSession> {
         isLoading: false,
       );
     } on ApiException catch (e) {
-      if (seq != _authSeq) return;
+      if (!ref.mounted || seq != _authSeq) return;
       if (e.isUnauthorized) {
         await storage.clearAuthSession();
+        if (!ref.mounted || seq != _authSeq) return;
         state = AuthSession(serverUrl: url, isLoading: false);
         return;
       }
@@ -145,7 +152,7 @@ class AuthSessionNotifier extends Notifier<AuthSession> {
         errorMessage: e.message,
       );
     } catch (_) {
-      if (seq != _authSeq) return;
+      if (!ref.mounted || seq != _authSeq) return;
       // Preserve saved credentials across transient offline startups.
       final savedId = storage.savedUserId;
       final savedName = storage.savedUsername;
@@ -184,16 +191,18 @@ class AuthSessionNotifier extends Notifier<AuthSession> {
     try {
       final authApi = AuthApi(client);
       final info = await authApi.getConnectInfo();
+      if (!ref.mounted || seq != _authSeq) return false;
       final resolvedDeviceName = deviceName ??
           (!kIsWeb
               ? await ref.read(devicePairingBridgeProvider).getDeviceTokenLabel()
               : null);
+      if (!ref.mounted || seq != _authSeq) return false;
       final result = await authApi.login(
         username: username,
         password: password,
         deviceName: resolvedDeviceName,
       );
-      if (seq != _authSeq) return false;
+      if (!ref.mounted || seq != _authSeq) return false;
       await storage.setServerUrl(normalizedUrl);
       await storage.setAuthCredentials(
         token: result.token,
@@ -201,6 +210,7 @@ class AuthSessionNotifier extends Notifier<AuthSession> {
       );
       await storage.setSavedUsername(result.user.username);
       await storage.setSavedUserId(result.user.id);
+      if (!ref.mounted || seq != _authSeq) return false;
       state = AuthSession(
         serverUrl: normalizedUrl,
         token: result.token,
@@ -211,7 +221,7 @@ class AuthSessionNotifier extends Notifier<AuthSession> {
       );
       return true;
     } catch (e) {
-      if (seq != _authSeq) return false;
+      if (!ref.mounted || seq != _authSeq) return false;
       final diag = ConnectDiagnostics.fromError(e, serverUrl: normalizedUrl);
       state = state.copyWith(isLoading: false, errorMessage: diag.message);
       return false;
@@ -246,13 +256,15 @@ class AuthSessionNotifier extends Notifier<AuthSession> {
     try {
       final authApi = AuthApi(client);
       final info = await authApi.getConnectInfo();
+      if (!ref.mounted || seq != _authSeq) return false;
       final deviceLabel = deviceName ??
           await ref.read(devicePairingBridgeProvider).getDeviceTokenLabel();
+      if (!ref.mounted || seq != _authSeq) return false;
       final result = await authApi.exchangePairing(
         code: parsed.code,
         deviceName: deviceLabel,
       );
-      if (seq != _authSeq) return false;
+      if (!ref.mounted || seq != _authSeq) return false;
       await storage.setServerUrl(parsed.serverUrl);
       await storage.setAuthCredentials(
         token: result.token,
@@ -260,6 +272,7 @@ class AuthSessionNotifier extends Notifier<AuthSession> {
       );
       await storage.setSavedUsername(result.user.username);
       await storage.setSavedUserId(result.user.id);
+      if (!ref.mounted || seq != _authSeq) return false;
       state = AuthSession(
         serverUrl: parsed.serverUrl,
         token: result.token,
@@ -270,7 +283,7 @@ class AuthSessionNotifier extends Notifier<AuthSession> {
       );
       return true;
     } catch (e) {
-      if (seq != _authSeq) return false;
+      if (!ref.mounted || seq != _authSeq) return false;
       final diag = ConnectDiagnostics.fromError(e, serverUrl: parsed.serverUrl);
       state = state.copyWith(isLoading: false, errorMessage: diag.message);
       return false;
@@ -284,10 +297,11 @@ class AuthSessionNotifier extends Notifier<AuthSession> {
     if (!state.isAuthenticated && (state.token == null || state.token!.isEmpty)) {
       return;
     }
-    ++_authSeq;
+    final seq = ++_authSeq;
     final storage = ref.read(appStorageProvider);
     final url = state.serverUrl;
     await storage.clearAuthSession();
+    if (!ref.mounted || seq != _authSeq) return;
     state = AuthSession(
       serverUrl: url,
       errorMessage: 'Your session expired. Please sign in again.',
@@ -296,7 +310,7 @@ class AuthSessionNotifier extends Notifier<AuthSession> {
 
   Future<void> logout() async {
     _autoRestorePending = false;
-    ++_authSeq;
+    final seq = ++_authSeq;
     final url = state.serverUrl;
     final token = state.token;
     if (url.isNotEmpty) {
@@ -309,7 +323,9 @@ class AuthSessionNotifier extends Notifier<AuthSession> {
         client.dispose();
       }
     }
+    if (!ref.mounted || seq != _authSeq) return;
     await ref.read(appStorageProvider).clearAuthSession();
+    if (!ref.mounted || seq != _authSeq) return;
     state = AuthSession(serverUrl: url);
   }
 

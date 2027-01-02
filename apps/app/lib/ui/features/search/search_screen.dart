@@ -262,30 +262,9 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                 runSpacing: AppTokens.space2,
                 children: [
                   for (final book in books.take(24))
-                    FilterChip(
-                      label: Text(
-                        book.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
+                    ShelfdFilterChip(
+                      label: book.title,
                       selected: _selectedBookIds.contains(book.id),
-                      showCheckmark: false,
-                      selectedColor: c.accentContainer,
-                      backgroundColor: c.containerLow,
-                      side: BorderSide(
-                        color: _selectedBookIds.contains(book.id)
-                            ? c.accentPrimary
-                            : c.border,
-                      ),
-                      labelStyle: ShelfdTypography.sans(
-                        12,
-                        color: _selectedBookIds.contains(book.id)
-                            ? c.accentPrimary
-                            : c.secondaryInk,
-                        weight: _selectedBookIds.contains(book.id)
-                            ? FontWeight.w600
-                            : FontWeight.w500,
-                      ),
                       onSelected: (selected) => setState(() {
                         if (selected) {
                           _selectedBookIds.add(book.id);
@@ -543,8 +522,8 @@ class _SynopticPointsCard extends StatelessWidget {
                 children: [
                   for (final idx in points[i].citationIndices)
                     if (idx >= 0 && idx < citations.length)
-                      ActionChip(
-                        label: Text(citations[idx].chipLabel),
+                      ShelfdActionChip(
+                        label: citations[idx].chipLabel,
                         labelStyle: ShelfdTypography.mono(10, color: c.accentPrimary),
                         backgroundColor: c.accentContainer,
                         side: BorderSide(color: c.border),
