@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../domain/plugin_forms.dart';
 import '../domain/plugins.dart';
@@ -50,15 +51,20 @@ class PluginsController extends Notifier<PluginsState> {
     final isAuth =
         ref.watch(authSessionProvider.select((s) => s.isAuthenticated));
     if (!isAuth) return const PluginsState();
-    Future.microtask(refresh);
+    Future.microtask(() {
+      if (ref.mounted) unawaited(refresh());
+    });
     return const PluginsState(isLoading: true);
   }
 
   Future<void> refresh() async {
+    if (!ref.mounted) return;
     try {
       final list = await ref.read(pluginsApiProvider).listPlugins();
+      if (!ref.mounted) return;
       state = state.copyWith(plugins: list, isLoading: false, clearError: true);
     } catch (e) {
+      if (!ref.mounted) return;
       state = state.copyWith(isLoading: false, errorMessage: e.toString());
     }
   }
@@ -67,8 +73,10 @@ class PluginsController extends Notifier<PluginsState> {
     state = state.copyWith(isBusy: true, clearError: true);
     try {
       final list = await ref.read(pluginsApiProvider).discoverPlugins();
+      if (!ref.mounted) return;
       state = state.copyWith(plugins: list, isBusy: false, lastNotice: 'Plugins refreshed.');
     } catch (e) {
+      if (!ref.mounted) return;
       state = state.copyWith(isBusy: false, errorMessage: e.toString());
     }
   }
@@ -79,14 +87,18 @@ class PluginsController extends Notifier<PluginsState> {
       final res = await ref
           .read(pluginsApiProvider)
           .installPluginZip(bytes: bytes, filename: filename);
+      if (!ref.mounted) return res;
       await refresh();
+      if (!ref.mounted) return res;
       state = state.copyWith(
         isBusy: false,
         lastNotice: 'Installed ${res.plugin.displayName} ${res.plugin.version}.',
       );
       return res;
     } catch (e) {
-      state = state.copyWith(isBusy: false, errorMessage: e.toString());
+      if (ref.mounted) {
+        state = state.copyWith(isBusy: false, errorMessage: e.toString());
+      }
       rethrow;
     }
   }
@@ -101,14 +113,18 @@ class PluginsController extends Notifier<PluginsState> {
       final res = await ref
           .read(pluginsApiProvider)
           .updatePluginZip(name, bytes: bytes, filename: filename);
+      if (!ref.mounted) return res;
       await refresh();
+      if (!ref.mounted) return res;
       state = state.copyWith(
         isBusy: false,
         lastNotice: 'Updated ${res.plugin.displayName} to ${res.plugin.version}.',
       );
       return res;
     } catch (e) {
-      state = state.copyWith(isBusy: false, errorMessage: e.toString());
+      if (ref.mounted) {
+        state = state.copyWith(isBusy: false, errorMessage: e.toString());
+      }
       rethrow;
     }
   }
@@ -116,6 +132,7 @@ class PluginsController extends Notifier<PluginsState> {
   Future<void> setEnabled(String name, bool enabled) async {
     final updated =
         await ref.read(pluginsApiProvider).setPluginEnabled(name, enabled);
+    if (!ref.mounted) return;
     state = state.copyWith(
       plugins: [
         for (final p in state.plugins)
@@ -200,6 +217,7 @@ class StorefrontController extends Notifier<StorefrontState> {
   @override
   StorefrontState build() {
     ref.watch(activeScopeKeyProvider);
+    ref.onDispose(() => ++_seq);
     return const StorefrontState();
   }
 
@@ -237,7 +255,7 @@ class StorefrontController extends Notifier<StorefrontState> {
             query: nextQuery,
             group: nextGroup,
           );
-      if (seq != _seq) return;
+      if (!ref.mounted || seq != _seq) return;
       state = state.copyWith(
         groups: page.groups.isNotEmpty ? page.groups : state.groups,
         items: page.items,
@@ -246,7 +264,7 @@ class StorefrontController extends Notifier<StorefrontState> {
         isLoading: false,
       );
     } catch (e) {
-      if (seq != _seq) return;
+      if (!ref.mounted || seq != _seq) return;
       state = state.copyWith(isLoading: false, errorMessage: e.toString());
     }
   }
@@ -267,7 +285,7 @@ class StorefrontController extends Notifier<StorefrontState> {
             group: state.activeGroup,
             cursor: cursor,
           );
-      if (seq != _seq) return;
+      if (!ref.mounted || seq != _seq) return;
       state = state.copyWith(
         items: [...state.items, ...page.items],
         nextCursor: page.nextCursor,
@@ -275,7 +293,7 @@ class StorefrontController extends Notifier<StorefrontState> {
         isLoadingMore: false,
       );
     } catch (_) {
-      if (seq != _seq) return;
+      if (!ref.mounted || seq != _seq) return;
       state = state.copyWith(isLoadingMore: false);
     }
   }
@@ -292,6 +310,7 @@ class StorefrontController extends Notifier<StorefrontState> {
     try {
       final res =
           await ref.read(pluginsApiProvider).stageCatalogItems(plugin, items);
+      if (!ref.mounted) return res;
       final stagedByExt = {
         for (final r in res.results)
           if (!r.isFailed) r.externalId: r,
@@ -315,7 +334,9 @@ class StorefrontController extends Notifier<StorefrontState> {
       );
       return res;
     } catch (e) {
-      state = state.copyWith(errorMessage: e.toString());
+      if (ref.mounted) {
+        state = state.copyWith(errorMessage: e.toString());
+      }
       return null;
     }
   }

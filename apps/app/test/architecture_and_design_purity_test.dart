@@ -153,6 +153,27 @@ void main() {
       reason: violations.join('\n'),
     );
   });
+
+  test('state controllers scheduling microtasks guard disposal with ref.mounted or ref.onDispose', () {
+    final stateDir = Directory('${libDir.path}${Platform.pathSeparator}state');
+    final violations = <String>[];
+    for (final file in _dartFiles(stateDir)) {
+      final rel = _relativePath(appDir, file);
+      final src = file.readAsStringSync();
+      if (!src.contains('Future.microtask(')) continue;
+      if (!src.contains('ref.mounted') && !src.contains('ref.onDispose')) {
+        violations.add(
+          '$rel schedules Future.microtask without ref.mounted or ref.onDispose disposal guards.',
+        );
+      }
+    }
+
+    expect(
+      violations,
+      isEmpty,
+      reason: violations.join('\n'),
+    );
+  });
 }
 
 Directory _resolveAppDir() {

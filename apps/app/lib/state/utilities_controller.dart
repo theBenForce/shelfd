@@ -44,11 +44,14 @@ class UtilitiesController extends Notifier<UtilitiesState> {
   }
 
   Future<void> scanDuplicates() async {
+    if (!ref.mounted) return;
     state = state.copyWith(isScanning: true, clearError: true, clearNotice: true);
     try {
       final result = await ref.read(activityApiProvider).findDuplicates();
+      if (!ref.mounted) return;
       state = UtilitiesState(scanResult: result, isScanning: false);
     } catch (e) {
+      if (!ref.mounted) return;
       state = state.copyWith(isScanning: false, errorMessage: e.toString());
     }
   }
@@ -58,6 +61,7 @@ class UtilitiesController extends Notifier<UtilitiesState> {
     required List<String> duplicateBookIds,
     required MergeOptions options,
   }) async {
+    if (!ref.mounted) return;
     state = state.copyWith(isMerging: true, clearError: true, clearNotice: true);
     try {
       await ref.read(activityApiProvider).mergeBooks(
@@ -65,12 +69,14 @@ class UtilitiesController extends Notifier<UtilitiesState> {
             duplicateBookIds: duplicateBookIds,
             options: options,
           );
+      if (!ref.mounted) return;
       state = state.copyWith(
         isMerging: false,
         lastNotice: 'Merged ${duplicateBookIds.length} duplicate book(s).',
       );
       await scanDuplicates();
     } catch (e) {
+      if (!ref.mounted) return;
       state = state.copyWith(isMerging: false, errorMessage: e.toString());
     }
   }

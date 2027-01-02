@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -111,5 +112,48 @@ void main() {
     expect(s.token, 'tok-offline');
     expect(s.user?.id, 'u-99');
     expect(storage.authToken, 'tok-offline');
+  });
+
+  test('restoreSession ignores late 401 response after ProviderContainer disposal', () async {
+    SharedPreferences.setMockInitialValues({
+      'shelfd_server_url': 'https://books.example.com',
+    });
+    final prefs = await SharedPreferences.getInstance();
+    final vault = InMemorySecureTokenVault();
+    await vault.write('shelfd_auth_token', 'tok-stale');
+    final storage = AppStorage(prefs, vault: vault);
+    await storage.hydrateSecrets();
+
+    final meCompleter = Completer<http.Response>();
+    final mock = MockClient((req) async {
+      if (req.url.path == '/api/v1/auth/me') {
+        return meCompleter.future;
+      }
+      return http.Response('{}', 200);
+    });
+
+    final container = ProviderContainer(
+      overrides: [
+        appStorageProvider.overrideWithValue(storage),
+        httpClientFactoryProvider.overrideWithValue(
+          ({required baseUrl, token, onUnauthorized}) => ShelfdHttpClient(
+            baseUrl: baseUrl,
+            token: token,
+            client: mock,
+            onUnauthorized: onUnauthorized,
+          ),
+        ),
+      ],
+    );
+
+    container.read(activeScopeKeyProvider);
+    await Future<void>.delayed(Duration.zero);
+    container.dispose();
+
+    meCompleter.complete(
+      http.Response(jsonEncode({'error': 'unauthorized'}), 401),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(storage.authToken, 'tok-stale');
   });
 }
