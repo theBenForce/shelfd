@@ -1,3 +1,10 @@
+## [1.45.1](https://github.com/theBenForce/shelfd/compare/v1.45.0...v1.45.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **app:** invalidate chip dry-layout cache on dynamic font load ([#145](https://github.com/theBenForce/shelfd/issues/145)) ([b7919d7](https://github.com/theBenForce/shelfd/commit/b7919d7b7589e2dd72b5119ddfccf4d44be4989d))
+
 # [1.45.0](https://github.com/theBenForce/shelfd/compare/v1.44.3...v1.45.0) (2027-01-01)
 
 
