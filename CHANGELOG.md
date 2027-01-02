@@ -1,3 +1,10 @@
+## [1.45.2](https://github.com/theBenForce/shelfd/compare/v1.45.1...v1.45.2) (2027-01-02)
+
+
+### Bug Fixes
+
+* **reader:** gate fixed-layout WebView on media cookie and stabilize slot keys ([#146](https://github.com/theBenForce/shelfd/issues/146)) ([ed3a80b](https://github.com/theBenForce/shelfd/commit/ed3a80b54b2ed7d2f6da2a1d96f96446821072ca))
+
 ## [1.45.1](https://github.com/theBenForce/shelfd/compare/v1.45.0...v1.45.1) (2027-01-02)
 
 
