@@ -17,17 +17,21 @@ ReadalongFrameHighlight? _lastHighlight;
 class _WebFrameRecord {
   final String slotId;
   String viewKey;
+  String url;
   String expectedOrigin;
+  Object? activeOwner;
   web.HTMLIFrameElement? iframe;
   OnReadalongClick? onReadalongClick;
   OnToggleControls? onToggleControls;
   OnPageTap? onPageTap;
   OnSwipePage? onSwipePage;
   OnPageDimensions? onPageDimensions;
+  OnFrameAuthError? onAuthError;
 
   _WebFrameRecord({
     required this.slotId,
     required this.viewKey,
+    required this.url,
     required this.expectedOrigin,
   });
 }
@@ -64,6 +68,18 @@ void simulateHtmlFrameReadalongClickForTest(
   for (final record in _mountedFrames.values) {
     if (record.viewKey == viewKey) {
       record.onReadalongClick?.call(fragmentId, relX, candidateFragmentIds);
+      return;
+    }
+  }
+}
+
+void simulateHtmlFrameAuthErrorForTest(
+  String viewKey, [
+  int statusCode = 401,
+]) {
+  for (final record in _mountedFrames.values) {
+    if (record.viewKey == viewKey) {
+      record.onAuthError?.call(statusCode);
       return;
     }
   }
@@ -224,11 +240,13 @@ class HtmlPageFrame extends StatefulWidget {
   final String url;
   final double width;
   final double height;
+  final int authEpoch;
   final OnReadalongClick? onReadalongClick;
   final OnToggleControls? onToggleControls;
   final OnPageTap? onPageTap;
   final OnSwipePage? onSwipePage;
   final OnPageDimensions? onPageDimensions;
+  final OnFrameAuthError? onAuthError;
 
   const HtmlPageFrame({
     super.key,
@@ -237,11 +255,13 @@ class HtmlPageFrame extends StatefulWidget {
     required this.url,
     required this.width,
     required this.height,
+    this.authEpoch = 0,
     this.onReadalongClick,
     this.onToggleControls,
     this.onPageTap,
     this.onSwipePage,
     this.onPageDimensions,
+    this.onAuthError,
   });
 
   @override
@@ -261,6 +281,7 @@ class _HtmlPageFrameState extends State<HtmlPageFrame> {
         _WebFrameRecord(
           slotId: widget.slotId,
           viewKey: widget.viewKey,
+          url: widget.url,
           expectedOrigin: _resolveOrigin(widget.url),
         );
     _syncRecord();
@@ -291,7 +312,9 @@ class _HtmlPageFrameState extends State<HtmlPageFrame> {
           );
           if (current != null) {
             current.iframe = iframe;
-            iframe.src = widget.url;
+            if (current.url.isNotEmpty) {
+              iframe.src = current.url;
+            }
           }
           return iframe;
         },
@@ -302,6 +325,8 @@ class _HtmlPageFrameState extends State<HtmlPageFrame> {
   }
 
   void _syncRecord() {
+    _record.activeOwner = this;
+    _record.url = widget.url;
     _record.viewKey = widget.viewKey;
     _record.expectedOrigin = _resolveOrigin(widget.url);
     _record.onReadalongClick = widget.onReadalongClick;
@@ -309,6 +334,7 @@ class _HtmlPageFrameState extends State<HtmlPageFrame> {
     _record.onPageTap = widget.onPageTap;
     _record.onSwipePage = widget.onSwipePage;
     _record.onPageDimensions = widget.onPageDimensions;
+    _record.onAuthError = widget.onAuthError;
   }
 
   @override
@@ -316,17 +342,22 @@ class _HtmlPageFrameState extends State<HtmlPageFrame> {
     super.didUpdateWidget(oldWidget);
     _syncRecord();
     final iframe = _record.iframe;
-    if (iframe != null && oldWidget.url != widget.url) {
+    if (iframe != null &&
+        (oldWidget.url != widget.url ||
+            oldWidget.authEpoch != widget.authEpoch)) {
       iframe.src = widget.url;
     }
   }
 
   @override
   void dispose() {
-    final current = _mountedFrames[widget.slotId];
-    if (identical(current, _record)) {
+    if (identical(_record.activeOwner, this)) {
+      _record.activeOwner = null;
       _record.iframe = null;
-      _mountedFrames.remove(widget.slotId);
+      final current = _mountedFrames[widget.slotId];
+      if (identical(current, _record)) {
+        _mountedFrames.remove(widget.slotId);
+      }
     }
     if (_mountedFrames.isEmpty && _windowMessageListener != null) {
       web.window.removeEventListener('message', _windowMessageListener);

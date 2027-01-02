@@ -7,6 +7,7 @@ bool get requiresNativeMediaCookie => false;
 
 ReadalongFrameHighlight? _lastHighlight;
 final Map<String, OnReadalongClick?> _clickCallbacks = {};
+final Map<String, OnFrameAuthError?> _authErrorCallbacks = {};
 
 ReadalongFrameHighlight? get lastReadalongHighlight => _lastHighlight;
 
@@ -20,6 +21,7 @@ String activeFragmentForViewKey(String viewKey) {
 void resetHtmlFrameHighlightsForTest() {
   _lastHighlight = null;
   _clickCallbacks.clear();
+  _authErrorCallbacks.clear();
 }
 
 void simulateHtmlFrameReadalongClickForTest(
@@ -29,6 +31,13 @@ void simulateHtmlFrameReadalongClickForTest(
   List<String>? candidateFragmentIds,
 }) {
   _clickCallbacks[viewKey]?.call(fragmentId, relX, candidateFragmentIds);
+}
+
+void simulateHtmlFrameAuthErrorForTest(
+  String viewKey, [
+  int statusCode = 401,
+]) {
+  _authErrorCallbacks[viewKey]?.call(statusCode);
 }
 
 Future<void> seedHtmlAuthCookie({
@@ -64,11 +73,13 @@ class HtmlPageFrame extends StatefulWidget {
   final String url;
   final double width;
   final double height;
+  final int authEpoch;
   final OnReadalongClick? onReadalongClick;
   final OnToggleControls? onToggleControls;
   final OnPageTap? onPageTap;
   final OnSwipePage? onSwipePage;
   final OnPageDimensions? onPageDimensions;
+  final OnFrameAuthError? onAuthError;
 
   const HtmlPageFrame({
     super.key,
@@ -77,11 +88,13 @@ class HtmlPageFrame extends StatefulWidget {
     required this.url,
     required this.width,
     required this.height,
+    this.authEpoch = 0,
     this.onReadalongClick,
     this.onToggleControls,
     this.onPageTap,
     this.onSwipePage,
     this.onPageDimensions,
+    this.onAuthError,
   });
 
   @override
@@ -93,6 +106,7 @@ class _HtmlPageFrameState extends State<HtmlPageFrame> {
   void initState() {
     super.initState();
     _clickCallbacks[widget.viewKey] = widget.onReadalongClick;
+    _authErrorCallbacks[widget.viewKey] = widget.onAuthError;
   }
 
   @override
@@ -100,13 +114,16 @@ class _HtmlPageFrameState extends State<HtmlPageFrame> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.viewKey != widget.viewKey) {
       _clickCallbacks.remove(oldWidget.viewKey);
+      _authErrorCallbacks.remove(oldWidget.viewKey);
     }
     _clickCallbacks[widget.viewKey] = widget.onReadalongClick;
+    _authErrorCallbacks[widget.viewKey] = widget.onAuthError;
   }
 
   @override
   void dispose() {
     _clickCallbacks.remove(widget.viewKey);
+    _authErrorCallbacks.remove(widget.viewKey);
     super.dispose();
   }
 

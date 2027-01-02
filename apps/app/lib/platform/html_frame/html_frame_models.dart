@@ -9,6 +9,7 @@ typedef OnToggleControls = VoidCallback;
 typedef OnPageTap = void Function(double relX);
 typedef OnSwipePage = void Function(int delta);
 typedef OnPageDimensions = void Function(double width, double height);
+typedef OnFrameAuthError = void Function(int statusCode);
 
 class ReadalongFrameHighlight {
   final String? targetViewKey;

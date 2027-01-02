@@ -120,9 +120,9 @@ class MainActivity : AudioServiceActivity() {
                 }
                 val cookieManager = CookieManager.getInstance()
                 cookieManager.setAcceptCookie(true)
-                cookieManager.setCookie(url, cookie) {
+                cookieManager.setCookie(url, cookie) { applied ->
                     cookieManager.flush()
-                    result.success(true)
+                    result.success(applied)
                 }
             }
             "clearWebViewCookies" -> {

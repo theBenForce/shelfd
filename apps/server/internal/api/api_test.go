@@ -3223,6 +3223,97 @@ func TestAPI_Auth_DeviceLoginAndMeCookieContainment(t *testing.T) {
 	}
 }
 
+func TestAPI_Auth_MultipleCookieAndQueryFallback(t *testing.T) {
+	f := setupAPITest(t)
+	defer f.db.Close()
+	defer f.repo.Close()
+
+	expiredJWT, _, err := api.GenerateJWT(f.user.ID, f.user.Username, f.jwtSecret, -1*time.Minute)
+	if err != nil {
+		t.Fatalf("GenerateJWT expired: %v", err)
+	}
+	validMediaJWT, _, err := api.GenerateCastMediaJWT(f.user.ID, f.user.Username, "book-1", f.jwtSecret, time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCastMediaJWT book-1: %v", err)
+	}
+	otherMediaJWT, _, err := api.GenerateCastMediaJWT(f.user.ID, f.user.Username, "book-2", f.jwtSecret, time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCastMediaJWT book-2: %v", err)
+	}
+
+	mw := api.AuthMiddleware(f.repo, f.jwtSecret)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u := api.CurrentUser(r.Context())
+		if u == nil {
+			t.Fatalf("expected authenticated user in context")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// 1. Expired shelfd_token cookie followed by valid shelfd_token cookie -> 200
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/books/book-1", nil)
+	req.AddCookie(&http.Cookie{Name: "shelfd_token", Value: expiredJWT})
+	req.AddCookie(&http.Cookie{Name: "shelfd_token", Value: validMediaJWT})
+	rec := httptest.NewRecorder()
+	mw.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 when expired cookie precedes valid cookie, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Expired shelfd_token cookie with valid ?token= query param -> 200
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/books/book-1?token="+validMediaJWT, nil)
+	req.AddCookie(&http.Cookie{Name: "shelfd_token", Value: expiredJWT})
+	rec = httptest.NewRecorder()
+	mw.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 when expired cookie falls back to valid query token, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Only expired cookie(s) -> 401
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/books/book-1", nil)
+	req.AddCookie(&http.Cookie{Name: "shelfd_token", Value: expiredJWT})
+	rec = httptest.NewRecorder()
+	mw.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when only expired cookie present, got %d", rec.Code)
+	}
+
+	// 4. Valid scoped cookie for a different book -> 403
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/books/book-1", nil)
+	req.AddCookie(&http.Cookie{Name: "shelfd_token", Value: otherMediaJWT})
+	rec = httptest.NewRecorder()
+	mw.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-book scoped media cookie, got %d", rec.Code)
+	}
+
+	// 5. /api/v1/auth/me aligns Set-Cookie Expires with short-lived JWT exp
+	shortJWT, shortExp, err := api.GenerateJWT(f.user.ID, f.user.Username, f.jwtSecret, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("GenerateJWT short: %v", err)
+	}
+	meReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	meReq.Header.Set("Authorization", "Bearer "+shortJWT)
+	meRec := httptest.NewRecorder()
+	f.handler.ServeHTTP(meRec, meReq)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /auth/me with short JWT, got %d", meRec.Code)
+	}
+	var setCookie *http.Cookie
+	for _, c := range meRec.Result().Cookies() {
+		if c.Name == "shelfd_token" {
+			setCookie = c
+			break
+		}
+	}
+	if setCookie == nil {
+		t.Fatalf("expected shelfd_token cookie from /auth/me")
+	}
+	diff := setCookie.Expires.Sub(shortExp)
+	if diff < -5*time.Second || diff > 5*time.Second {
+		t.Fatalf("expected cookie Expires (%v) to match JWT exp (%v)", setCookie.Expires, shortExp)
+	}
+}
+
 func TestAPI_Auth_PairBeginExchangeReplayExpiryAndRateLimit(t *testing.T) {
 	f := setupAPITest(t)
 	defer f.db.Close()

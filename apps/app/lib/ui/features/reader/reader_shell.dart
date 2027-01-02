@@ -229,7 +229,9 @@ class _ReaderShellState extends ConsumerState<ReaderShell> {
             : book.title);
     final canReadAlong = book.canReadAlong || book.hasReadalong;
 
-    Widget readerBody = switch (session.mode) {
+    Widget readerBody = session.isLoading
+        ? Center(child: CircularProgressIndicator(color: c.accentPrimary))
+        : switch (session.mode) {
       ReaderMode.reflowableEpub => ReflowableEpubReader(
           sessionArgs: _sessionArgs,
           session: session,

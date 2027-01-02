@@ -37,6 +37,11 @@ class BookMediaTokenManager {
     return fresh;
   }
 
+  bool hasFreshToken(String bookId) {
+    final cached = _cache[bookId];
+    return cached != null && !cached.isExpiringSoon();
+  }
+
   void invalidate(String bookId) => _cache.remove(bookId);
 
   void clear() => _cache.clear();

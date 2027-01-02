@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
@@ -15,6 +16,21 @@ export 'html_frame_models.dart';
 const int _maxSlotControllers = 2;
 final LinkedHashMap<String, _SlotWebViewEntry> _slotControllers =
     LinkedHashMap<String, _SlotWebViewEntry>();
+
+Future<void> _cookieOpChain = Future<void>.value();
+int _cookieSeedRevision = 0;
+
+Future<T> _runSerializedCookieOp<T>(Future<T> Function() action) {
+  final completer = Completer<T>();
+  _cookieOpChain = _cookieOpChain.catchError((_) {}).then((_) async {
+    try {
+      completer.complete(await action());
+    } catch (e, st) {
+      completer.completeError(e, st);
+    }
+  });
+  return completer.future;
+}
 
 @visibleForTesting
 final Set<Factory<OneSequenceGestureRecognizer>> webViewGestureRecognizers = {
@@ -74,6 +90,22 @@ void simulateHtmlFrameReadalongClickForTest(
   }
 }
 
+void simulateHtmlFrameAuthErrorForTest(
+  String viewKey, [
+  int statusCode = 401,
+]) {
+  if (shouldUseHtmlViewStubForCurrentEnvironment()) {
+    stub.simulateHtmlFrameAuthErrorForTest(viewKey, statusCode);
+    return;
+  }
+  for (final entry in _slotControllers.values) {
+    if (entry.viewKey == viewKey) {
+      entry.onAuthError?.call(statusCode);
+      return;
+    }
+  }
+}
+
 Future<void> seedHtmlAuthCookie({
   required String serverBaseUrl,
   required String mediaJwt,
@@ -85,50 +117,73 @@ Future<void> seedHtmlAuthCookie({
   final uri = Uri.tryParse(trimmedBase);
   if (uri == null || !uri.hasScheme || uri.host.isEmpty) return;
 
-  final isSecure = uri.scheme.toLowerCase() == 'https';
-  final origin = '${uri.scheme}://${uri.authority}';
-  final cookieHeader =
-      'shelfd_token=${Uri.encodeComponent(trimmedJwt)}; Path=/; HttpOnly; SameSite=Lax${isSecure ? '; Secure' : ''}';
+  await _runSerializedCookieOp(() async {
+    final isSecure = uri.scheme.toLowerCase() == 'https';
+    final origin = '${uri.scheme}://${uri.authority}';
+    final cookieHeader =
+        'shelfd_token=${Uri.encodeComponent(trimmedJwt)}; Path=/; HttpOnly; SameSite=Lax${isSecure ? '; Secure' : ''}';
 
-  if (Platform.isAndroid) {
-    final bridge = DevicePairingBridge();
-    try {
-      final applied =
-          await bridge.setWebViewCookie(url: origin, cookie: cookieHeader);
-      if (!applied) {
-        throw StateError('Failed to apply HttpOnly media cookie on Android WebView.');
+    if (Platform.isAndroid) {
+      final bridge = DevicePairingBridge();
+      bool applied = false;
+      try {
+        applied =
+            await bridge.setWebViewCookie(url: origin, cookie: cookieHeader);
+      } finally {
+        bridge.dispose();
       }
-    } finally {
-      bridge.dispose();
+      if (!applied) {
+        try {
+          await WebViewCookieManager().setCookie(
+            WebViewCookie(
+              name: 'shelfd_token',
+              value: trimmedJwt,
+              domain: uri.host,
+              path: '/',
+            ),
+          );
+        } catch (_) {
+          throw StateError(
+            'Failed to apply HttpOnly media cookie on Android WebView.',
+          );
+        }
+      }
+      _cookieSeedRevision++;
+      return;
     }
-    return;
-  }
 
-  await WebViewCookieManager().setCookie(
-    WebViewCookie(
-      name: 'shelfd_token',
-      value: trimmedJwt,
-      domain: uri.host,
-      path: '/',
-    ),
-  );
+    await WebViewCookieManager().setCookie(
+      WebViewCookie(
+        name: 'shelfd_token',
+        value: trimmedJwt,
+        domain: uri.host,
+        path: '/',
+      ),
+    );
+    _cookieSeedRevision++;
+  });
 }
 
 Future<void> clearHtmlAuthCookies() async {
   if (Platform.environment.containsKey('FLUTTER_TEST')) return;
-  if (Platform.isAndroid) {
-    final bridge = DevicePairingBridge();
-    try {
-      await bridge.clearWebViewCookies();
-    } finally {
-      bridge.dispose();
+  await _runSerializedCookieOp(() async {
+    _slotControllers.clear();
+    _cookieSeedRevision++;
+    if (Platform.isAndroid) {
+      final bridge = DevicePairingBridge();
+      try {
+        await bridge.clearWebViewCookies();
+      } finally {
+        bridge.dispose();
+      }
     }
-  }
-  if ((Platform.isAndroid || Platform.isIOS) && WebViewPlatform.instance != null) {
-    try {
-      await WebViewCookieManager().clearCookies();
-    } catch (_) {}
-  }
+    if ((Platform.isAndroid || Platform.isIOS) &&
+        WebViewPlatform.instance != null) {
+      try {
+        await WebViewCookieManager().clearCookies();
+      } catch (_) {}
+    }
+  });
 }
 
 void highlightHtmlFrame({
@@ -350,8 +405,12 @@ String buildViewportFitScript(double targetWidth, double targetHeight) {
 class _SlotWebViewEntry {
   final String slotId;
   final WebViewController controller;
+  Object? activeOwner;
   String viewKey;
   String loadedUrl;
+  int loadedCookieRevision;
+  int loadedAuthEpoch;
+  bool hasError = false;
   double targetWidth;
   double targetHeight;
   OnReadalongClick? onReadalongClick;
@@ -359,12 +418,16 @@ class _SlotWebViewEntry {
   OnPageTap? onPageTap;
   OnSwipePage? onSwipePage;
   OnPageDimensions? onPageDimensions;
+  OnFrameAuthError? onAuthError;
 
   _SlotWebViewEntry({
     required this.slotId,
     required this.controller,
+    this.activeOwner,
     required this.viewKey,
     required this.loadedUrl,
+    required this.loadedCookieRevision,
+    required this.loadedAuthEpoch,
     required this.targetWidth,
     required this.targetHeight,
   });
@@ -401,11 +464,13 @@ class HtmlPageFrame extends StatefulWidget {
   final String url;
   final double width;
   final double height;
+  final int authEpoch;
   final OnReadalongClick? onReadalongClick;
   final OnToggleControls? onToggleControls;
   final OnPageTap? onPageTap;
   final OnSwipePage? onSwipePage;
   final OnPageDimensions? onPageDimensions;
+  final OnFrameAuthError? onAuthError;
 
   const HtmlPageFrame({
     super.key,
@@ -414,11 +479,13 @@ class HtmlPageFrame extends StatefulWidget {
     required this.url,
     required this.width,
     required this.height,
+    this.authEpoch = 0,
     this.onReadalongClick,
     this.onToggleControls,
     this.onPageTap,
     this.onSwipePage,
     this.onPageDimensions,
+    this.onAuthError,
   });
 
   @override
@@ -446,8 +513,15 @@ class _HtmlPageFrameState extends State<HtmlPageFrame> {
         (oldWidget.height - widget.height).abs() > 0.5;
     entry.targetWidth = widget.width;
     entry.targetHeight = widget.height;
-    if (entry.loadedUrl != widget.url && widget.url.isNotEmpty) {
+    final needsReload = widget.url.isNotEmpty &&
+        (entry.loadedUrl != widget.url ||
+            entry.loadedAuthEpoch != widget.authEpoch ||
+            entry.loadedCookieRevision != _cookieSeedRevision);
+    if (needsReload) {
       entry.loadedUrl = widget.url;
+      entry.loadedAuthEpoch = widget.authEpoch;
+      entry.loadedCookieRevision = _cookieSeedRevision;
+      entry.hasError = false;
       final parsed = Uri.tryParse(widget.url);
       if (parsed != null && parsed.hasScheme) entry.controller.loadRequest(parsed);
     } else if (sizeChanged) {
@@ -458,12 +532,14 @@ class _HtmlPageFrameState extends State<HtmlPageFrame> {
   @override
   void dispose() {
     final entry = _entry;
-    if (entry != null) {
+    if (entry != null && identical(entry.activeOwner, this)) {
+      entry.activeOwner = null;
       entry.onReadalongClick = null;
       entry.onToggleControls = null;
       entry.onPageTap = null;
       entry.onSwipePage = null;
       entry.onPageDimensions = null;
+      entry.onAuthError = null;
     }
     super.dispose();
   }
@@ -475,19 +551,30 @@ class _HtmlPageFrameState extends State<HtmlPageFrame> {
     entry.onPageTap = widget.onPageTap;
     entry.onSwipePage = widget.onSwipePage;
     entry.onPageDimensions = widget.onPageDimensions;
+    entry.onAuthError = widget.onAuthError;
   }
 
   _SlotWebViewEntry _acquireSlotEntry() {
-    final existing = _slotControllers.remove(widget.slotId);
-    if (existing != null) {
+    final candidate = _slotControllers[widget.slotId];
+    if (candidate != null && candidate.activeOwner == null) {
+      final existing = _slotControllers.remove(widget.slotId)!;
+      existing.activeOwner = this;
       _syncCallbacks(existing);
       final sizeChanged = (existing.targetWidth - widget.width).abs() > 0.5 ||
           (existing.targetHeight - widget.height).abs() > 0.5;
       existing.targetWidth = widget.width;
       existing.targetHeight = widget.height;
       _slotControllers[widget.slotId] = existing;
-      if (existing.loadedUrl != widget.url && widget.url.isNotEmpty) {
+      final needsReload = widget.url.isNotEmpty &&
+          (existing.loadedUrl != widget.url ||
+              existing.loadedCookieRevision != _cookieSeedRevision ||
+              existing.loadedAuthEpoch != widget.authEpoch ||
+              existing.hasError);
+      if (needsReload) {
         existing.loadedUrl = widget.url;
+        existing.loadedCookieRevision = _cookieSeedRevision;
+        existing.loadedAuthEpoch = widget.authEpoch;
+        existing.hasError = false;
         final parsed = Uri.tryParse(widget.url);
         if (parsed != null && parsed.hasScheme) {
           existing.controller.loadRequest(parsed);
@@ -499,7 +586,11 @@ class _HtmlPageFrameState extends State<HtmlPageFrame> {
     }
 
     while (_slotControllers.length >= _maxSlotControllers) {
-      _slotControllers.remove(_slotControllers.keys.first);
+      final idleKey = _slotControllers.entries
+          .where((e) => e.value.activeOwner == null)
+          .map((e) => e.key)
+          .firstOrNull;
+      _slotControllers.remove(idleKey ?? _slotControllers.keys.first);
     }
 
     final controller = WebViewController()
@@ -527,8 +618,11 @@ class _HtmlPageFrameState extends State<HtmlPageFrame> {
     final created = _SlotWebViewEntry(
       slotId: widget.slotId,
       controller: controller,
+      activeOwner: this,
       viewKey: widget.viewKey,
       loadedUrl: widget.url,
+      loadedCookieRevision: _cookieSeedRevision,
+      loadedAuthEpoch: widget.authEpoch,
       targetWidth: widget.width,
       targetHeight: widget.height,
     );
@@ -593,6 +687,23 @@ class _HtmlPageFrameState extends State<HtmlPageFrame> {
           final hl = _lastHighlight;
           if (hl != null) created.applyHighlight(hl);
         },
+        onHttpError: (HttpResponseError error) {
+          final status = error.response?.statusCode ?? 0;
+          if (status == 401 || status == 403) {
+            final reqUri = error.request?.uri;
+            if (reqUri == null ||
+                reqUri.toString() == created.loadedUrl ||
+                reqUri.path.endsWith('/html')) {
+              created.hasError = true;
+              created.onAuthError?.call(status);
+            }
+          }
+        },
+        onWebResourceError: (WebResourceError error) {
+          if (error.isForMainFrame ?? true) {
+            created.hasError = true;
+          }
+        },
         onNavigationRequest: (NavigationRequest req) {
           if (req.url == created.loadedUrl || req.url == 'about:blank') {
             return NavigationDecision.navigate;
@@ -618,11 +729,13 @@ class _HtmlPageFrameState extends State<HtmlPageFrame> {
         url: widget.url,
         width: widget.width,
         height: widget.height,
+        authEpoch: widget.authEpoch,
         onReadalongClick: widget.onReadalongClick,
         onToggleControls: widget.onToggleControls,
         onPageTap: widget.onPageTap,
         onSwipePage: widget.onSwipePage,
         onPageDimensions: widget.onPageDimensions,
+        onAuthError: widget.onAuthError,
       );
     }
     return SizedBox(
